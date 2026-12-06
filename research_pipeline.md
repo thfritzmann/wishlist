@@ -9,6 +9,7 @@
 
 ## Research each product
 
+- Use the selected provider's live web-research capability. In NVIDIA mode, call the app's web-search and product-page inspection tools to gather evidence; never rely on model memory for current price or stock.
 - Check the original product and find its current price and availability.
 - When possible, find a cheaper listing for the exact same product from another source and a separate, cheaper alternative product. Both must be real, currently available product listings and cheaper than the original product.
 - Label options clearly as "Same product from another source" or "Cheaper alternative". Add only options you verified; do not add empty, unavailable, or "not found" bullets.
@@ -29,3 +30,4 @@
 - Return the complete updated Markdown only, without a code fence or a preface.
 - Create one top-level product entry per in-scope input URL; put verified options as indented bullets beneath it.
 - Keep every in-scope input URL exactly as supplied on its product entry.
+

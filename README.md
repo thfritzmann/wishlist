@@ -6,7 +6,7 @@ Wishlist Researcher is a small desktop app for Windows and Linux. Paste or open 
 
 - Accepts pasted URLs and Markdown, plain-text, or CSV lists of links. It uses nearby labels for names and infers a name from the product page when a link has no label. A separate entry is created for every in-scope URL.
 - Offers public web searches without an API key, with product-page structured price and availability data when published by the retailer.
-- Optionally uses the OpenAI Responses API for automated research and complete Markdown drafting.
+- Optionally uses OpenAI web search or NVIDIA Nemotron with app-provided web-search and product-page tools for automated research and complete Markdown drafting.
 - Starts with the wishlist pipeline in the app and lets you edit and save it locally.
 - Keeps input Markdown separate from the generated result.
 - Checks that every supplied product URL remains on a top-level product entry and flags search-result links or empty “no alternative” bullets.
@@ -18,6 +18,8 @@ Wishlist Researcher is a small desktop app for Windows and Linux. Paste or open 
 No API key is required for **Public web search** mode. It searches DuckDuckGo's HTML results and reads structured product data from the original product pages when available. Results are research leads, not verified offers: confirm the product match, current price, stock, shipping, tax, and any EWG Verified record at the source before using them. Public search can be throttled, and some retailers block page requests.
 
 For automated research and complete Markdown drafting, select **Automated research (OpenAI API)** and enter an OpenAI API key or set `OPENAI_API_KEY` before launching. The key is kept only in memory for that run and is not written to settings. API requests and model usage are billed to the API account separately from ChatGPT subscriptions. The app itself is free and open source.
+
+To use NVIDIA, select **Automated research (NVIDIA Nemotron)** and enter an NVIDIA API key or set `NVIDIA_API_KEY` before launching. The default model is `nvidia/nemotron-3.5-super-vl-120b-a12b`. Nemotron can call the app's DuckDuckGo web-search and public product-page inspection tools while it researches, then draft the Markdown. NVIDIA endpoint availability, quotas, and trial terms depend on your NVIDIA account; NVIDIA states trial prompts and responses may be recorded. API keys are used only in memory for a run and are never saved in app settings. The model field can be changed to another NVIDIA-hosted model that supports tool calling.
 
 The app starts with ZIP code `60646`, a 10.5% estimated tax rate, and Chicago, Illinois as the search area. Change these in the Research tab for the delivery location. Tax and undisclosed shipping are estimates; review retailer checkout before buying.
 
@@ -57,3 +59,4 @@ Web search and model results can be incomplete or stale. No-key mode exports res
 ## License
 
 MIT. See [LICENSE](LICENSE).
+
