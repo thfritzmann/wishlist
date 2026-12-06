@@ -21,7 +21,7 @@ from web_research import duckduckgo_search, fetch_product_page, run_public_web_r
 
 
 APP_NAME = "Wishlist Researcher"
-APP_VERSION = "0.3.0"
+APP_VERSION = "0.4.0"
 MODE_WEB = "Public web search (no API key)"
 MODE_OPENAI = "Automated research (OpenAI API)"
 MODE_NVIDIA = "Automated research (NVIDIA Nemotron)"
@@ -261,6 +261,55 @@ def run_research(api_key: str, model: str, zipcode: str, tax_rate: str, location
         detail = exc.read().decode("utf-8", errors="replace")[:1200]
         raise RuntimeError(f"Research request failed (HTTP {exc.code}): {detail}") from exc
     return response_text(payload)
+
+
+def test_provider_connection(provider: str, api_key: str, model: str) -> str:
+    """Send a tiny, product-free request to verify the selected AI endpoint and model."""
+    if provider == MODE_OPENAI:
+        request_body = {
+            "model": model or "gpt-6.2-astra",
+            "input": "Reply with OK.",
+            "max_output_tokens": 16,
+        }
+        endpoint = "https://api.openai.com/v1/responses"
+    elif provider == MODE_NVIDIA:
+        request_body = {
+            "model": model or NVIDIA_MODEL_DEFAULT,
+            "messages": [{"role": "user", "content": "Reply with OK."}],
+            "max_tokens": 32,
+            "temperature": 0.1,
+            "reasoning_effort": "none",
+            "stream": False,
+        }
+        endpoint = "https://integrate.api.nvidia.com/v1/chat/completions"
+    else:
+        raise ValueError("Choose OpenAI or NVIDIA Nemotron before testing a key.")
+
+    request = urllib.request.Request(
+        endpoint,
+        data=json.dumps(request_body).encode("utf-8"),
+        headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json", "Accept": "application/json"},
+        method="POST",
+    )
+    provider_name = "OpenAI" if provider == MODE_OPENAI else "NVIDIA"
+    try:
+        with urllib.request.urlopen(request, timeout=60) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace")[:900]
+        raise RuntimeError(f"{provider_name} rejected the connection (HTTP {exc.code}): {detail}") from exc
+    except (urllib.error.URLError, TimeoutError) as exc:
+        raise RuntimeError(f"Could not reach {provider_name}: {exc}") from exc
+
+    if provider == MODE_OPENAI:
+        answer = response_text(payload).strip()
+    else:
+        choices = payload.get("choices", [])
+        content = choices[0].get("message", {}).get("content") if choices else ""
+        answer = content.strip() if isinstance(content, str) else ""
+    if not answer:
+        raise RuntimeError(f"{provider_name} accepted the request but returned no model text. Check the selected model name.")
+    return answer[:120]
 
 
 NVIDIA_TOOLS = [
@@ -530,6 +579,7 @@ class WishlistApp:
         self.bus: queue.Queue = queue.Queue()
         self.document_path: Path | None = None
         self.research_running = False
+        self.test_running = False
         self.output_mode = "markdown"
         saved_mode = self.settings.get("research_method")
         default_mode = (
@@ -602,11 +652,26 @@ class WishlistApp:
         settings.pack(fill="x", pady=(0, 10))
         self.api_key_var = tk.StringVar(value=self._provider_api_keys.get(self._active_provider, ""))
         self.model_var = tk.StringVar(value=self._provider_models.get(self._active_provider, NVIDIA_MODEL_DEFAULT))
+
+        row_method = ttk.Frame(settings)
+        row_method.pack(fill="x", pady=(0, 7))
+        ttk.Label(row_method, text="Research method", style="Card.TLabel", width=22).pack(side="left")
+        self.research_method_combo = ttk.Combobox(
+            row_method, textvariable=self.research_method_var, values=(MODE_WEB, MODE_OPENAI, MODE_NVIDIA), state="readonly", width=40
+        )
+        self.research_method_combo.pack(side="left")
+        self.method_description = ttk.Label(row_method, text="", style="Sub.TLabel", wraplength=430)
+        self.method_description.pack(side="left", padx=(10, 0))
+        self.research_method_combo.bind("<<ComboboxSelected>>", self._on_research_method_changed)
+
         row1 = ttk.Frame(settings)
         row1.pack(fill="x", pady=(0, 7))
         self.api_key_label = ttk.Label(row1, text="API key (not saved)", style="Card.TLabel", width=22)
         self.api_key_label.pack(side="left")
-        ttk.Entry(row1, textvariable=self.api_key_var, show="•").pack(side="left", fill="x", expand=True)
+        self.api_key_entry = ttk.Entry(row1, textvariable=self.api_key_var, show="•")
+        self.api_key_entry.pack(side="left", fill="x", expand=True)
+        self.test_api_button = ttk.Button(row1, text="Test connection", command=self.test_api_connection)
+        self.test_api_button.pack(side="left", padx=(8, 0))
 
         row_model = ttk.Frame(settings)
         row_model.pack(fill="x", pady=(0, 7))
@@ -626,21 +691,11 @@ class WishlistApp:
         ttk.Entry(row2, textvariable=self.tax_var, width=7).pack(side="left", padx=(6, 14))
         ttk.Label(row2, text="Search area", style="Card.TLabel").pack(side="left")
         ttk.Entry(row2, textvariable=self.location_var, width=25).pack(side="left", padx=(6, 0))
-        row3 = ttk.Frame(settings)
-        row3.pack(fill="x", pady=(7, 0))
-        ttk.Label(row3, text="Research method", style="Card.TLabel", width=22).pack(side="left")
-        self.research_method_combo = ttk.Combobox(
-            row3, textvariable=self.research_method_var, values=(MODE_WEB, MODE_OPENAI, MODE_NVIDIA), state="readonly", width=40
-        )
-        self.research_method_combo.pack(side="left")
-        self.method_description = ttk.Label(row3, text="", style="Sub.TLabel", wraplength=430)
-        self.method_description.pack(side="left", padx=(10, 0))
-        self.research_method_combo.bind("<<ComboboxSelected>>", self._on_research_method_changed)
-        self._update_provider_fields()
         row4 = ttk.Frame(settings)
         row4.pack(fill="x", pady=(7, 0))
         ttk.Label(row4, text="GitHub updates repo", style="Card.TLabel", width=22).pack(side="left")
         ttk.Entry(row4, textvariable=self.repo_var).pack(side="left", fill="x", expand=True)
+        self._update_provider_fields()
 
         pathrow = ttk.Frame(self.research_tab)
         pathrow.pack(fill="x", pady=(0, 8))
@@ -696,15 +751,21 @@ class WishlistApp:
         if provider == MODE_OPENAI:
             self.api_key_label.configure(text="OpenAI API key (not saved)")
             self.method_description.configure(text="Uses OpenAI web search; OpenAI API billing applies.")
+            self.api_key_entry.configure(state="normal")
             self.model_entry.configure(state="normal")
+            self.test_api_button.configure(text="Test OpenAI key", state="normal")
         elif provider == MODE_NVIDIA:
             self.api_key_label.configure(text="NVIDIA API key (not saved)")
             self.method_description.configure(text="Nemotron searches with app web tools; NVIDIA API limits/terms apply.")
+            self.api_key_entry.configure(state="normal")
             self.model_entry.configure(state="normal")
+            self.test_api_button.configure(text="Test NVIDIA key", state="normal")
         else:
-            self.api_key_label.configure(text="API key (not needed)")
-            self.method_description.configure(text="Searches the public web; results need review.")
+            self.api_key_label.configure(text="API key")
+            self.method_description.configure(text="Public search only; no AI model is called. Select NVIDIA or OpenAI to use a model.")
+            self.api_key_entry.configure(state="disabled")
             self.model_entry.configure(state="disabled")
+            self.test_api_button.configure(text="Test connection", state="disabled")
 
     def _on_research_method_changed(self, _event=None) -> None:
         if self._active_provider in self._provider_api_keys:
@@ -715,6 +776,38 @@ class WishlistApp:
         self.api_key_var.set(self._provider_api_keys.get(self._active_provider, ""))
         self.model_var.set(self._provider_models.get(self._active_provider, NVIDIA_MODEL_DEFAULT))
         self._update_provider_fields()
+
+    def test_api_connection(self) -> None:
+        if self.test_running:
+            return
+        if self.research_running:
+            messagebox.showinfo("Research in progress", "Wait for the current research run to finish before testing the connection.")
+            return
+        provider = self.research_method_var.get()
+        if provider == MODE_WEB:
+            messagebox.showinfo("Choose an AI provider", "Public web search does not call an AI model. Select NVIDIA Nemotron or OpenAI first.")
+            return
+        api_key = self.api_key_var.get().strip()
+        if not api_key:
+            provider_name = "OpenAI" if provider == MODE_OPENAI else "NVIDIA"
+            messagebox.showwarning("API key required", f"Enter your {provider_name} API key, then test the connection.")
+            return
+        model = self.model_var.get().strip()
+        self.test_running = True
+        self.test_api_button.configure(state="disabled")
+        self.research_method_combo.configure(state="disabled")
+        self.api_key_entry.configure(state="disabled")
+        self.model_entry.configure(state="disabled")
+        self.status_var.set(f"Testing {provider} key and model connection…")
+
+        def worker() -> None:
+            try:
+                answer = test_provider_connection(provider, api_key, model)
+                self.bus.put(("api_test_done", provider, model, answer))
+            except Exception as exc:
+                self.bus.put(("api_test_error", provider, str(exc)))
+
+        threading.Thread(target=worker, daemon=True).start()
 
     def restore_pipeline(self) -> None:
         if messagebox.askyesno("Restore default", "Replace the edited pipeline with the built-in rules?"):
@@ -802,7 +895,7 @@ class WishlistApp:
         elif use_nvidia:
             self.status_var.set(f"Researching {link_count} product link(s) with NVIDIA Nemotron and app web tools.")
         else:
-            self.status_var.set(f"Searching the public web for {link_count} product link(s), without an API key. Results need review.")
+            self.status_var.set(f"Public web research for {link_count} product link(s); no AI model will be called. Results need review.")
 
         def worker() -> None:
             try:
@@ -823,7 +916,7 @@ class WishlistApp:
                         progress=lambda done, total, name: self.bus.put(("research_progress", done, total, name)),
                     )
                     output_mode = "web_research"
-                self.bus.put(("research_done", output, warnings, output_mode))
+                self.bus.put(("research_done", output, warnings, output_mode, method))
             except Exception as exc:
                 self.bus.put(("error", str(exc)))
 
@@ -955,7 +1048,7 @@ class WishlistApp:
                 item = self.bus.get_nowait()
                 kind = item[0]
                 if kind == "research_done":
-                    _, output, warnings, output_mode = item
+                    _, output, warnings, output_mode, method = item
                     self.research_running = False
                     self.research_button.configure(state="normal")
                     self.output_text.delete("1.0", "end")
@@ -963,15 +1056,40 @@ class WishlistApp:
                     self._set_output_mode(output_mode)
                     self.last_warnings = warnings
                     if warnings:
-                        self.status_var.set("Web research finished; verify the source pages before using the leads.") if output_mode == "web_research" else self.status_var.set("Research finished; review validation warnings before export.")
+                        if output_mode == "web_research":
+                            self.status_var.set("Public web research finished; no AI model was used. Verify source pages before using the leads.")
+                        else:
+                            provider = "NVIDIA Nemotron" if method == MODE_NVIDIA else "OpenAI" if method == MODE_OPENAI else "AI provider"
+                            self.status_var.set(f"{provider} finished; review validation warnings before export.")
                         messagebox.showwarning("Review research output", "\n".join(warnings))
                     else:
-                        self.status_var.set("Research finished · original links and product page links passed basic checks.")
+                        if output_mode == "web_research":
+                            self.status_var.set("Public web research finished · no AI model was used; review the leads.")
+                        else:
+                            provider = "NVIDIA Nemotron" if method == MODE_NVIDIA else "OpenAI" if method == MODE_OPENAI else "AI provider"
+                            self.status_var.set(f"{provider} finished · original links and product page links passed basic checks.")
                 elif kind == "research_progress":
                     _, done, total, name = item
                     self.status_var.set(f"Web search progress: {done}/{total} products · {name[:60]}")
                 elif kind == "agent_progress":
                     self.status_var.set(item[1])
+                elif kind == "api_test_done":
+                    _, provider, model, answer = item
+                    self.test_running = False
+                    self.research_method_combo.configure(state="readonly")
+                    self._update_provider_fields()
+                    provider_name = "NVIDIA Nemotron" if provider == MODE_NVIDIA else "OpenAI"
+                    resolved_model = model or (NVIDIA_MODEL_DEFAULT if provider == MODE_NVIDIA else "gpt-6.2-astra")
+                    self.status_var.set(f"{provider_name} connection confirmed · {resolved_model}")
+                    messagebox.showinfo("Connection successful", f"{provider_name} accepted the API key and the selected model responded.\n\nModel: {resolved_model}\nResponse: {answer}")
+                elif kind == "api_test_error":
+                    _, provider, detail = item
+                    self.test_running = False
+                    self.research_method_combo.configure(state="readonly")
+                    self._update_provider_fields()
+                    provider_name = "NVIDIA" if provider == MODE_NVIDIA else "OpenAI"
+                    self.status_var.set(f"{provider_name} connection test failed.")
+                    messagebox.showerror("Connection failed", detail)
                 elif kind == "error":
                     self.research_running = False
                     self.research_button.configure(state="normal")
