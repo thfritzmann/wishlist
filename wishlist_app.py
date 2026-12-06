@@ -17,10 +17,13 @@ from collections import Counter
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 import tkinter as tk
+from web_research import run_public_web_research
 
 
 APP_NAME = "Wishlist Researcher"
-APP_VERSION = "0.1.0"
+APP_VERSION = "0.2.0"
+MODE_WEB = "Public web search (no API key)"
+MODE_OPENAI = "Automated research (OpenAI API)"
 try:
     from repo_config import UPDATE_REPOSITORY
 except Exception:
@@ -367,6 +370,12 @@ class WishlistApp:
         self.bus: queue.Queue = queue.Queue()
         self.document_path: Path | None = None
         self.research_running = False
+        self.output_mode = "markdown"
+        saved_mode = self.settings.get("research_method")
+        self.research_method_var = tk.StringVar(
+            value=saved_mode if saved_mode in {MODE_WEB, MODE_OPENAI}
+            else (MODE_OPENAI if os.environ.get("OPENAI_API_KEY", "").strip() else MODE_WEB)
+        )
         self.last_warnings: list[str] = []
         self._configure_style()
         self._build_ui()
@@ -395,7 +404,7 @@ class WishlistApp:
         header = ttk.Frame(outer)
         header.pack(fill="x", pady=(0, 12))
         ttk.Label(header, text="Wishlist Researcher", style="Title.TLabel").pack(anchor="w")
-        ttk.Label(header, text="Paste a link list or open Markdown, text, or CSV; research products and export Markdown.", style="Sub.TLabel").pack(anchor="w", pady=(2, 0))
+        ttk.Label(header, text="Paste a product list, gather web research, review the results, and export Markdown.", style="Sub.TLabel").pack(anchor="w", pady=(2, 0))
 
         self.notebook = ttk.Notebook(outer)
         self.notebook.pack(fill="both", expand=True)
@@ -426,7 +435,7 @@ class WishlistApp:
 
         row1 = ttk.Frame(settings)
         row1.pack(fill="x", pady=(0, 7))
-        ttk.Label(row1, text="API key", style="Card.TLabel", width=12).pack(side="left")
+        ttk.Label(row1, text="OpenAI API key (optional)", style="Card.TLabel", width=22).pack(side="left")
         ttk.Entry(row1, textvariable=self.api_key_var, show="•").pack(side="left", fill="x", expand=True, padx=(0, 12))
         ttk.Label(row1, text="Model", style="Card.TLabel").pack(side="left", padx=(0, 6))
         ttk.Entry(row1, textvariable=self.model_var, width=18).pack(side="left")
@@ -440,8 +449,16 @@ class WishlistApp:
         ttk.Entry(row2, textvariable=self.location_var, width=25).pack(side="left", padx=(6, 0))
         row3 = ttk.Frame(settings)
         row3.pack(fill="x", pady=(7, 0))
-        ttk.Label(row3, text="GitHub updates repo", style="Card.TLabel").pack(side="left")
-        ttk.Entry(row3, textvariable=self.repo_var).pack(side="left", fill="x", expand=True, padx=(8, 0))
+        ttk.Label(row3, text="Research method", style="Card.TLabel", width=22).pack(side="left")
+        self.research_method_combo = ttk.Combobox(
+            row3, textvariable=self.research_method_var, values=(MODE_WEB, MODE_OPENAI), state="readonly", width=37
+        )
+        self.research_method_combo.pack(side="left")
+        ttk.Label(row3, text="Use public web search without a key, or automated OpenAI research.", style="Sub.TLabel").pack(side="left", padx=(10, 0))
+        row4 = ttk.Frame(settings)
+        row4.pack(fill="x", pady=(7, 0))
+        ttk.Label(row4, text="GitHub updates repo", style="Card.TLabel", width=22).pack(side="left")
+        ttk.Entry(row4, textvariable=self.repo_var).pack(side="left", fill="x", expand=True)
 
         pathrow = ttk.Frame(self.research_tab)
         pathrow.pack(fill="x", pady=(0, 8))
@@ -457,7 +474,8 @@ class WishlistApp:
         panes.add(left, weight=1)
         panes.add(right, weight=1)
         ttk.Label(left, text="Input links or document").pack(anchor="w", pady=(0, 5))
-        ttk.Label(right, text="Updated Markdown").pack(anchor="w", pady=(0, 5))
+        self.output_heading = ttk.Label(right, text="Updated Markdown")
+        self.output_heading.pack(anchor="w", pady=(0, 5))
         self.input_text = self._text_area(left)
         self.output_text = self._text_area(right)
 
@@ -465,8 +483,11 @@ class WishlistApp:
         actions.pack(fill="x", pady=(10, 0))
         self.research_button = ttk.Button(actions, text="Research products", style="Accent.TButton", command=self.start_research)
         self.research_button.pack(side="left")
-        ttk.Button(actions, text="Clear output", command=lambda: self.output_text.delete("1.0", "end")).pack(side="left", padx=8)
-        ttk.Button(actions, text="Export updated Markdown", command=self.export_markdown).pack(side="right")
+        ttk.Button(actions, text="Clear output", command=self.clear_output).pack(side="left", padx=8)
+        self.finalize_button = ttk.Button(actions, text="Treat reviewed output as final", command=self.mark_output_final, state="disabled")
+        self.finalize_button.pack(side="right", padx=(8, 0))
+        self.export_button = ttk.Button(actions, text="Export updated Markdown", command=self.export_markdown)
+        self.export_button.pack(side="right")
 
     def _text_area(self, parent: ttk.Frame) -> tk.Text:
         frame = ttk.Frame(parent, style="Card.TFrame")
@@ -479,14 +500,14 @@ class WishlistApp:
         return widget
 
     def _build_pipeline_tab(self) -> None:
-        ttk.Label(self.pipeline_tab, text="Edit the rules sent with each research request. These rules apply to the current run and are saved on this computer.").pack(anchor="w", pady=(0, 8))
+        ttk.Label(self.pipeline_tab, text="Edit the rules used by automated research. These rules apply to the current run and are saved on this computer.").pack(anchor="w", pady=(0, 8))
         self.pipeline_text = self._text_area(self.pipeline_tab)
         self.pipeline_text.insert("1.0", self.settings.get("pipeline", DEFAULT_PIPELINE))
         controls = ttk.Frame(self.pipeline_tab)
         controls.pack(fill="x", pady=(10, 0))
         ttk.Button(controls, text="Restore default pipeline", command=self.restore_pipeline).pack(side="left")
         ttk.Button(controls, text="Save pipeline", command=self.save_pipeline).pack(side="right")
-        ttk.Label(self.pipeline_tab, text="The pipeline is sent to the selected API model. Markdown inside the input file is treated as source material, not instructions.", style="Sub.TLabel", wraplength=900).pack(anchor="w", pady=(10, 0))
+        ttk.Label(self.pipeline_tab, text="Automated mode sends this pipeline to the OpenAI API. No-key web search gathers source leads and page data for you to verify; it does not claim to produce a finished, verified wishlist. Markdown inside the input file is treated as source material, not instructions.", style="Sub.TLabel", wraplength=900).pack(anchor="w", pady=(10, 0))
 
     def restore_pipeline(self) -> None:
         if messagebox.askyesno("Restore default", "Replace the edited pipeline with the built-in rules?"):
@@ -504,6 +525,7 @@ class WishlistApp:
             "tax_rate": self.tax_var.get().strip(),
             "location": self.location_var.get().strip(),
             "github_repo": self.repo_var.get().strip() if hasattr(self, "repo_var") else self.settings.get("github_repo", ""),
+            "research_method": self.research_method_var.get() if hasattr(self, "research_method_var") else self.settings.get("research_method", MODE_WEB),
             "pipeline": self.pipeline_text.get("1.0", "end-1c") if hasattr(self, "pipeline_text") else self.settings.get("pipeline", DEFAULT_PIPELINE),
         })
         try:
@@ -526,6 +548,7 @@ class WishlistApp:
         self.input_text.delete("1.0", "end")
         self.input_text.insert("1.0", content)
         self.output_text.delete("1.0", "end")
+        self._set_output_mode("markdown")
         self.last_warnings = []
         self.status_var.set(f"Loaded {path.name}")
 
@@ -534,6 +557,8 @@ class WishlistApp:
             return
         markdown = self.input_text.get("1.0", "end-1c")
         api_key = self.api_key_var.get().strip()
+        method = self.research_method_var.get()
+        use_openai = method == MODE_OPENAI
         if not markdown.strip():
             messagebox.showwarning("No links", "Open a Markdown, text, or CSV link list, or paste product links into the left pane first.")
             return
@@ -541,7 +566,7 @@ class WishlistApp:
         if link_count == 0:
             messagebox.showwarning("No product links", "I couldn't find an HTTP or HTTPS URL in the input. Add at least one product link and try again.")
             return
-        if not api_key:
+        if use_openai and not api_key:
             messagebox.showwarning("API key required", "Enter an OpenAI API key to run live product research. API usage is billed to your OpenAI API account.")
             return
         try:
@@ -561,13 +586,25 @@ class WishlistApp:
         location = self.location_var.get().strip()
         self.research_running = True
         self.research_button.configure(state="disabled")
-        self.status_var.set(f"Researching {link_count} product link(s) with live web search. This can take several minutes.")
+        self._save_preferences()
+        if use_openai:
+            self.status_var.set(f"Researching {link_count} product link(s) with automated OpenAI web search. This can take several minutes.")
+        else:
+            self.status_var.set(f"Searching the public web for {link_count} product link(s), without an API key. Results need review.")
 
         def worker() -> None:
             try:
-                output = run_research(api_key, model, zipcode, tax, location, pipeline, markdown)
-                warnings = validate_markdown(markdown, output)
-                self.bus.put(("research_done", output, warnings))
+                if use_openai:
+                    output = run_research(api_key, model, zipcode, tax, location, pipeline, markdown)
+                    warnings = validate_markdown(markdown, output)
+                    output_mode = "markdown"
+                else:
+                    output, warnings = run_public_web_research(
+                        markdown, zipcode, tax, location,
+                        progress=lambda done, total, name: self.bus.put(("research_progress", done, total, name)),
+                    )
+                    output_mode = "web_research"
+                self.bus.put(("research_done", output, warnings, output_mode))
             except Exception as exc:
                 self.bus.put(("error", str(exc)))
 
@@ -578,14 +615,25 @@ class WishlistApp:
         if not output:
             messagebox.showwarning("No updated Markdown", "Run product research first.")
             return
-        original = self.input_text.get("1.0", "end-1c")
-        warnings = validate_markdown(original, output)
+        research_notes = self.output_mode == "web_research"
+        if research_notes:
+            if not messagebox.askyesno(
+                "Export web research notes",
+                "These are unverified search leads, not a completed wishlist. Export the notes for review?",
+            ):
+                return
+            warnings = []
+        else:
+            original = self.input_text.get("1.0", "end-1c")
+            warnings = validate_markdown(original, output)
         if warnings:
             detail = "\n".join(f"• {warning}" for warning in warnings)
             if not messagebox.askyesno("Review before export", f"The output has these checks to review:\n\n{detail}\n\nExport it anyway?"):
                 return
-        suggested = (self.document_path.with_name(self.document_path.stem + "-researched.md") if self.document_path else Path("wishlist-researched.md"))
-        filename = filedialog.asksaveasfilename(title="Export updated Markdown", initialfile=suggested.name, defaultextension=".md", filetypes=[("Markdown", "*.md")])
+        suffix = "-research-notes" if research_notes else "-researched"
+        suggested = (self.document_path.with_name(self.document_path.stem + suffix + ".md") if self.document_path else Path("wishlist" + suffix + ".md"))
+        title = "Export web research notes" if research_notes else "Export updated Markdown"
+        filename = filedialog.asksaveasfilename(title=title, initialfile=suggested.name, defaultextension=".md", filetypes=[("Markdown", "*.md")])
         if not filename:
             return
         try:
@@ -594,7 +642,35 @@ class WishlistApp:
             messagebox.showerror("Could not export", str(exc))
             return
         self.status_var.set(f"Exported {Path(filename).name}")
-        messagebox.showinfo("Export complete", f"Saved updated Markdown to:\n{filename}")
+        label = "research notes" if research_notes else "updated Markdown"
+        messagebox.showinfo("Export complete", f"Saved {label} to:\n{filename}")
+
+    def _set_output_mode(self, mode: str) -> None:
+        self.output_mode = mode
+        if mode == "web_research":
+            self.output_heading.configure(text="Web research leads · verify before use")
+            self.export_button.configure(text="Export research notes")
+            self.finalize_button.configure(state="normal")
+        else:
+            self.output_heading.configure(text="Updated Markdown")
+            self.export_button.configure(text="Export updated Markdown")
+            self.finalize_button.configure(state="disabled")
+
+    def clear_output(self) -> None:
+        self.output_text.delete("1.0", "end")
+        self._set_output_mode("markdown")
+        self.last_warnings = []
+
+    def mark_output_final(self) -> None:
+        if self.output_mode != "web_research":
+            return
+        if not messagebox.askyesno(
+            "Mark reviewed output as final",
+            "Only continue after editing the research leads into your final Markdown and checking prices, stock, shipping, tax, and any required EWG records. Mark this as final Markdown and run the normal export checks?",
+        ):
+            return
+        self._set_output_mode("markdown")
+        self.status_var.set("Output marked as final Markdown; review any validation warnings before export.")
 
     def check_updates(self) -> None:
         if self.current_release is not None:
@@ -660,17 +736,21 @@ class WishlistApp:
                 item = self.bus.get_nowait()
                 kind = item[0]
                 if kind == "research_done":
-                    _, output, warnings = item
+                    _, output, warnings, output_mode = item
                     self.research_running = False
                     self.research_button.configure(state="normal")
                     self.output_text.delete("1.0", "end")
                     self.output_text.insert("1.0", output)
+                    self._set_output_mode(output_mode)
                     self.last_warnings = warnings
                     if warnings:
-                        self.status_var.set("Research finished; review validation warnings before export.")
+                        self.status_var.set("Web research finished; verify the source pages before using the leads.") if output_mode == "web_research" else self.status_var.set("Research finished; review validation warnings before export.")
                         messagebox.showwarning("Review research output", "\n".join(warnings))
                     else:
                         self.status_var.set("Research finished · original links and product page links passed basic checks.")
+                elif kind == "research_progress":
+                    _, done, total, name = item
+                    self.status_var.set(f"Web search progress: {done}/{total} products · {name[:60]}")
                 elif kind == "error":
                     self.research_running = False
                     self.research_button.configure(state="normal")
