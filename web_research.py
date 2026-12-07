@@ -1,14 +1,26 @@
-"""API-key-free web search and product-page metadata for research leads."""
+"""Public web search and product-page metadata for wishlist research.
+
+The module deliberately uses only the Python standard library.  Search and page
+inspection are best-effort: retailers change their markup and sometimes block
+automated requests, so every value returned here carries a source label.
+"""
 
 from __future__ import annotations
 
+import base64
+import html
+import http.cookiejar
 import ipaddress
 import json
+import os
 import re
 import socket
+import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from decimal import Decimal, InvalidOperation
 from html.parser import HTMLParser
@@ -16,7 +28,10 @@ from typing import Callable
 
 
 APP_NAME = "Wishlist Researcher"
-SEARCH_URL_RE = re.compile(r"(?:/search(?:/|\?|$)|/s\?|[?&](?:q|_nkw)=|/shop/[^\s?]*\?_nkw=)", re.IGNORECASE)
+SEARCH_URL_RE = re.compile(
+    r"(?:/search(?:/|\?|$)|/s/|/s\?|/sch/|/collections/|/category/|/b/|[?&](?:q|_nkw)=|/shop/[^\s?]*\?_nkw=)",
+    re.IGNORECASE,
+)
 PERSONAL_CARE_RE = re.compile(
     r"\b(?:toothpaste|toothbrush|floss|mouthwash|shampoo|conditioner|face wash|face cleanser|body wash|beard oil|deodorant|lotion|moisturizer|lip balm|styling gel)\b",
     re.IGNORECASE,
@@ -26,6 +41,88 @@ RAW_URL_RE = re.compile(r"(?<!\()https?://[^\s)>]+", re.IGNORECASE)
 LIST_ITEM_RE = re.compile(r"^( *)(?:[-*+]|\d+[.)])\s+(.+)$")
 HEADING_RE = re.compile(r"^ {0,3}(#{1,6})\s+(.+?)\s*#*\s*$")
 NEED_RESEARCH_RE = re.compile(r"\bneed\s+research\b", re.IGNORECASE)
+
+BROWSER_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    ),
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+    "Accept-Language": "en-US,en;q=0.9",
+    "Upgrade-Insecure-Requests": "1",
+    "Sec-Fetch-Dest": "document",
+    "Sec-Fetch-Mode": "navigate",
+    "Sec-Fetch-Site": "none",
+    "Sec-Fetch-User": "?1",
+    "Cache-Control": "no-cache",
+}
+MOBILE_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) "
+        "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
+    ),
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Accept-Language": "en-US,en;q=0.9",
+}
+READER_HEADERS = {
+    "User-Agent": BROWSER_HEADERS["User-Agent"],
+    "Accept": "text/plain,text/markdown;q=0.9,*/*;q=0.5",
+}
+
+TARGET_REDSKY_KEY = os.environ.get(
+    "TARGET_REDSKY_KEY", "9f36aeafbe60771e321a7cc95a78140772ab3e"
+)
+TARGET_DEFAULT_STORE = "3991"
+
+_SEARCH_CACHE: dict[tuple[str, int], tuple[float, list[dict[str, str]]]] = {}
+_SHOPPING_CACHE: dict[tuple[str, int], tuple[float, list[dict[str, str]]]] = {}
+_SEARCH_LOCK = threading.Lock()
+_LAST_SEARCH: dict[str, float] = {}
+_DDG_BLOCKED_UNTIL = 0.0
+
+_PAGE_CACHE: dict[tuple[str, str], tuple[float, dict[str, str]]] = {}
+_PAGE_LOCK = threading.Lock()
+_HOST_LOCKS: dict[str, threading.Lock] = {}
+_HOST_LOCKS_GUARD = threading.Lock()
+_HOST_SESSIONS: dict[str, urllib.request.OpenerDirector] = {}
+_HOST_SESSIONS_GUARD = threading.Lock()
+_TARGET_STORES: dict[str, str] = {}
+
+SEARCH_CACHE_SECONDS = 15 * 60
+PAGE_CACHE_SECONDS = 10 * 60
+
+
+class SearchBlocked(RuntimeError):
+    """Raised when a search provider returns its bot-challenge page."""
+
+
+def _host_lock(host: str) -> threading.Lock:
+    """Serialize requests to one retailer so parallel research does not trip rate limits."""
+    with _HOST_LOCKS_GUARD:
+        return _HOST_LOCKS.setdefault(host.removeprefix("www."), threading.Lock())
+
+
+def _session_opener(host: str) -> urllib.request.OpenerDirector:
+    """Return a cookie-aware opener primed by the retailer's home page."""
+    key = host.removeprefix("www.")
+    with _HOST_SESSIONS_GUARD:
+        opener = _HOST_SESSIONS.get(key)
+    if opener is not None:
+        return opener
+    jar = http.cookiejar.CookieJar()
+    opener = urllib.request.build_opener(
+        urllib.request.HTTPCookieProcessor(jar), _PublicRedirectHandler()
+    )
+    with _HOST_SESSIONS_GUARD:
+        _HOST_SESSIONS[key] = opener
+    try:
+        opener.open(
+            urllib.request.Request(f"https://{host}/", headers=BROWSER_HEADERS),
+            timeout=10,
+        ).close()
+    except (OSError, urllib.error.URLError, TimeoutError, ValueError):
+        pass
+    return opener
 
 
 def _is_public_http_url(url: str, *, resolve_host: bool = False) -> bool:
@@ -42,10 +139,16 @@ def _is_public_http_url(url: str, *, resolve_host: bool = False) -> bool:
         if not resolve_host:
             return True
         try:
-            addresses = socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme == "https" else 80), type=socket.SOCK_STREAM)
+            addresses = socket.getaddrinfo(
+                host,
+                parsed.port or (443 if parsed.scheme == "https" else 80),
+                type=socket.SOCK_STREAM,
+            )
         except OSError:
             return False
-        return bool(addresses) and all(ipaddress.ip_address(item[4][0].split("%", 1)[0]).is_global for item in addresses)
+        return bool(addresses) and all(
+            ipaddress.ip_address(item[4][0].split("%", 1)[0]).is_global for item in addresses
+        )
 
 
 class _PublicRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -55,22 +158,57 @@ class _PublicRedirectHandler(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
-def _open_public_url(url: str, *, timeout: int, limit: int = 2_000_000):
+def _open_public_url(
+    url: str,
+    *,
+    timeout: int,
+    limit: int = 2_000_000,
+    headers: dict[str, str] | None = None,
+    content_types: set[str] | None = None,
+    use_session: bool = False,
+):
     if not _is_public_http_url(url, resolve_host=True):
         raise ValueError("Only public HTTP and HTTPS product pages can be fetched.")
-    request = urllib.request.Request(
-        url,
-        headers={
-            "User-Agent": "WishlistResearcher/0.2 (product research; https://github.com/thfritzmann/wishlist)",
-            "Accept": "text/html,application/xhtml+xml;q=0.9,*/*;q=0.5",
-        },
-    )
-    opener = urllib.request.build_opener(_PublicRedirectHandler())
-    with opener.open(request, timeout=timeout) as response:
-        content_type = response.headers.get_content_type()
-        if content_type not in {"text/html", "application/xhtml+xml"}:
-            return response.geturl(), "", response.headers.get_content_charset() or "utf-8"
-        return response.geturl(), response.read(limit), response.headers.get_content_charset() or "utf-8"
+    request = urllib.request.Request(url, headers={**BROWSER_HEADERS, **(headers or {})})
+    host = (urllib.parse.urlsplit(url).hostname or "").lower()
+    opener = _session_opener(host) if use_session else urllib.request.build_opener(_PublicRedirectHandler())
+    for attempt in range(3):
+        try:
+            with opener.open(request, timeout=timeout) as response:
+                content_type = response.headers.get_content_type()
+                charset = response.headers.get_content_charset() or "utf-8"
+                if content_types and content_type not in content_types:
+                    return response.geturl(), b"", charset
+                return response.geturl(), response.read(limit), charset
+        except urllib.error.HTTPError as exc:
+            if exc.code not in {429, 503} or attempt >= 2:
+                raise
+            retry_after = (exc.headers.get("Retry-After") or "").strip() if exc.headers else ""
+            try:
+                delay = float(retry_after)
+            except ValueError:
+                delay = 1.5 * (attempt + 1)
+            time.sleep(min(delay, 8.0))
+
+
+def _decode(body: bytes, charset: str) -> str:
+    try:
+        return body.decode(charset, errors="replace")
+    except LookupError:
+        return body.decode("utf-8", errors="replace")
+
+
+def _strip_tags(value: str) -> str:
+    text = html.unescape(html.unescape(re.sub(r"<[^>]+>", " ", value)))
+    return " ".join(text.split())
+
+
+def _as_list(value: object) -> list[object]:
+    if value is None:
+        return []
+    if isinstance(value, list):
+        return value
+    return [value]
 
 
 def extract_product_links(markdown: str) -> list[dict[str, str]]:
@@ -104,14 +242,34 @@ def extract_product_links(markdown: str) -> list[dict[str, str]]:
         else:
             body = line
 
-        markdown_links = [(label.strip(), url.rstrip(".,;:)]}\"'")) for label, url in LINK_RE.findall(body)]
-        urls = [url for _, url in markdown_links]
-        for url in RAW_URL_RE.findall(body):
-            cleaned = url.rstrip(".,;:)]}\"'")
-            if cleaned not in urls:
-                urls.append(cleaned)
+        markdown_links = [
+            (label.strip(), url.rstrip(".,;:)]}\"'"))
+            for label, url in LINK_RE.findall(body)
+        ]
+        if markdown_links:
+            urls = []
+            for link_label, url in markdown_links:
+                # Keep multiple real product links, but skip labeled references
+                # such as an alternate retailer or an EWG record.
+                if urls and re.search(
+                    r"\b(?:alternate|retailer|ewg|source|reference|listing|catalog)\b",
+                    link_label,
+                    re.IGNORECASE,
+                ):
+                    continue
+                if url not in urls:
+                    urls.append(url)
+        else:
+            urls = []
+            for url in RAW_URL_RE.findall(body):
+                cleaned = url.rstrip(".,;:)]}\"'")
+                if cleaned not in urls:
+                    urls.append(cleaned)
         for url in urls:
-            label = next((text for text, linked_url in markdown_links if linked_url == url and text), "")
+            label = next(
+                (text for text, linked_url in markdown_links if linked_url == url and text),
+                "",
+            )
             fallback = re.sub(r"\[([^\]]*)\]\(https?://[^)\s]+\)", r"\1", body)
             fallback = RAW_URL_RE.sub("", fallback)
             fallback = LIST_ITEM_RE.sub("", fallback).strip(" -*+,:;()\t")
@@ -120,7 +278,14 @@ def extract_product_links(markdown: str) -> list[dict[str, str]]:
     return entries
 
 
+# ---------------------------------------------------------------------------
+# Search providers
+# ---------------------------------------------------------------------------
+
+
 class _SearchResultParser(HTMLParser):
+    """Parse DuckDuckGo's non-JavaScript result page."""
+
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
         self.results: list[dict[str, str]] = []
@@ -137,13 +302,6 @@ class _SearchResultParser(HTMLParser):
     def _finish_result(self) -> None:
         self._finish_capture()
         if self.current and self.current.get("title") and self.current.get("url"):
-            url = self.current["url"]
-            parsed = urllib.parse.urlsplit(url)
-            if parsed.hostname and parsed.hostname.lower().endswith("duckduckgo.com"):
-                target = urllib.parse.parse_qs(parsed.query).get("uddg", [""])[0]
-                if target:
-                    url = urllib.parse.unquote(target)
-            self.current["url"] = url
             self.results.append(self.current)
         self.current = None
 
@@ -181,32 +339,368 @@ class _SearchResultParser(HTMLParser):
         self._finish_result()
 
 
-def duckduckgo_search(query: str, limit: int = 4) -> list[dict[str, str]]:
-    url = "https://html.duckduckgo.com/html/?" + urllib.parse.urlencode({"q": query, "kl": "us-en"})
-    final_url, body, charset = _open_public_url(url, timeout=18, limit=3_000_000)
+def _decode_bing_redirect(url: str) -> str:
+    url = html.unescape(url).strip()
+    if url.startswith("//"):
+        url = "https:" + url
+    parsed = urllib.parse.urlsplit(url)
+    host = (parsed.hostname or "").lower()
+    if host.endswith("bing.com") and parsed.path.startswith("/ck/a"):
+        raw = urllib.parse.parse_qs(parsed.query).get("u", [""])[0]
+        if raw.startswith("a1"):
+            token = raw[2:]
+            token += "=" * ((4 - len(token) % 4) % 4)
+            try:
+                return base64.urlsafe_b64decode(token).decode("utf-8", errors="replace")
+            except (ValueError, UnicodeDecodeError):
+                return ""
+    return url
+
+
+SEARCH_STOPWORDS = {
+    "the", "and", "for", "with", "from", "that", "this", "site", "com", "www",
+    "http", "https", "buy", "price", "prices", "cheap", "cheaper", "alternative",
+    "product", "products", "online", "best", "new", "sale", "shop", "store",
+}
+
+
+def _query_tokens(value: str) -> set[str]:
+    tokens = re.findall(r"[a-z0-9]+", value.lower())
+    return {token for token in tokens if len(token) > 2 and token not in SEARCH_STOPWORDS}
+
+
+def _resolve_bing_offer(href: str) -> str:
+    """Follow a Bing Shopping ad link to the direct merchant product URL."""
+    href = html.unescape(href).strip()
+    if "bing.com/aclick" not in href:
+        return _clean_result_url(href)
+    parsed = urllib.parse.urlsplit(href)
+    raw = urllib.parse.parse_qs(parsed.query).get("u", [""])[0]
+    if not raw:
+        return ""
+    token = raw + "=" * ((4 - len(raw) % 4) % 4)
+    try:
+        target = base64.urlsafe_b64decode(token).decode("utf-8", errors="replace")
+    except (ValueError, UnicodeDecodeError):
+        return ""
+    target = urllib.parse.unquote(target)
+    if not _is_public_http_url(target):
+        return ""
+    try:
+        final_url, _, _ = _open_public_url(
+            target,
+            timeout=15,
+            limit=200_000,
+            content_types={"text/html", "application/xhtml+xml", "text/plain"},
+        )
+    except (OSError, urllib.error.URLError, TimeoutError, ValueError):
+        return ""
+    parsed_final = urllib.parse.urlsplit(final_url)
+    query = [
+        (key, value)
+        for key, value in urllib.parse.parse_qsl(parsed_final.query, keep_blank_values=True)
+        if key.lower() not in {"msclkid", "gclid", "gclsrc", "tcid", "fbclid"}
+    ]
+    return urllib.parse.urlunsplit(
+        (parsed_final.scheme, parsed_final.netloc, parsed_final.path, urllib.parse.urlencode(query), "")
+    )
+
+
+def bing_shopping_search(query: str, limit: int = 6) -> list[dict[str, str]]:
+    """Return merchant offers (title, price, seller, direct URL) from Bing Shopping."""
+    query = " ".join(query.split())
+    if not query:
+        return []
+    limit = max(1, min(10, int(limit)))
+    key = (query.lower(), limit)
+    with _SEARCH_LOCK:
+        cached = _SHOPPING_CACHE.get(key)
+        if cached and time.monotonic() - cached[0] < SEARCH_CACHE_SECONDS:
+            return [dict(item) for item in cached[1]]
+    _throttle("bing-shopping", 1.5)
+    url = "https://www.bing.com/shop?" + urllib.parse.urlencode(
+        {"q": query, "setlang": "en-us", "cc": "us"}
+    )
+    try:
+        _, body, charset = _open_public_url(
+            url,
+            timeout=20,
+            limit=4_000_000,
+            headers={"Accept": "text/html,application/xhtml+xml;q=0.9,*/*;q=0.5"},
+            content_types={"text/html", "application/xhtml+xml"},
+        )
+    except (OSError, urllib.error.URLError, TimeoutError, ValueError):
+        return []
     if not body:
         return []
-    parser = _SearchResultParser()
+    document = _decode(body, charset)
+    starts = [match.start() for match in re.finditer(r'data-offerId="\d+"', document)]
+    offers: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for index, start in enumerate(starts):
+        if len(offers) >= limit:
+            break
+        end = starts[index + 1] if index + 1 < len(starts) else min(len(document), start + 9_000)
+        card = document[start:end]
+        title_match = re.search(r'br-offTtl.*?<span title="([^"]+)"', card, re.S)
+        price_match = re.search(r'<div class="br-price">\s*\$([\d,]+\.\d{2})', card)
+        link_match = re.search(r'<a class="br-offLink"[^>]*href="([^"]+)"', card)
+        if not title_match or not price_match or not link_match:
+            continue
+        title = html.unescape(title_match.group(1)).strip()
+        price_value = price_match.group(1).replace(",", "")
+        seller_match = re.search(r'br-offSlrTxt">([^<]+)', card)
+        seller = html.unescape(seller_match.group(1)).strip() if seller_match else ""
+        product_url = _resolve_bing_offer(link_match.group(1))
+        if not product_url or product_url in seen:
+            continue
+        seen.add(product_url)
+        offers.append(
+            {
+                "title": title,
+                "price": f"${float(price_value):,.2f}",
+                "price_value": f"{float(price_value):.2f}",
+                "seller": seller,
+                "url": product_url,
+                "engine": "Bing Shopping",
+            }
+        )
+    with _SEARCH_LOCK:
+        _SHOPPING_CACHE[key] = (time.monotonic(), [dict(item) for item in offers])
+    return offers
+
+
+def _result_relevant(query: str, title: str, snippet: str, url: str) -> bool:
+    """Reject search-engine filler results that do not mention the query."""
+    site_match = re.search(r"\bsite:([a-z0-9.-]+)", query, re.IGNORECASE)
+    if site_match:
+        host = (urllib.parse.urlsplit(url).hostname or "").lower()
+        if not host.endswith(site_match.group(1).lower().strip(".")):
+            return False
+    query_tokens = _query_tokens(query)
+    if not query_tokens:
+        return True
+    result_tokens = _query_tokens(f"{title} {snippet} {url}")
+    overlap = query_tokens & result_tokens
+    required = 2 if len(query_tokens) >= 3 else 1
+    return len(overlap) >= required
+
+
+def _clean_result_url(url: str) -> str:
+    url = html.unescape(url).strip()
+    if url.startswith("//"):
+        url = "https:" + url
+    parsed = urllib.parse.urlsplit(url)
+    host = (parsed.hostname or "").lower()
+    if host.endswith("duckduckgo.com"):
+        target = urllib.parse.parse_qs(parsed.query).get("uddg", [""])[0]
+        if target:
+            url = urllib.parse.unquote(target)
+        else:
+            return ""
+        parsed = urllib.parse.urlsplit(url)
+        host = (parsed.hostname or "").lower()
+    url = _decode_bing_redirect(url)
+    if not url:
+        return ""
+    parsed = urllib.parse.urlsplit(url)
+    if not _is_public_http_url(url):
+        return ""
+    if SEARCH_URL_RE.search(parsed.path + "?" + parsed.query):
+        return ""
+    return url
+
+
+def _bing_results(document: str, query: str, limit: int) -> list[dict[str, str]]:
+    results: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for block in re.findall(r'<li class="b_algo[^"]*".*?</li>', document, re.S):
+        heading = re.search(r"<h2[^>]*>(.*?)</h2>", block, re.S)
+        if not heading:
+            continue
+        link = re.search(r'<a[^>]+href="([^"]+)"', heading.group(1), re.S)
+        if not link:
+            continue
+        title = _strip_tags(heading.group(1))
+        url = _clean_result_url(link.group(1))
+        if not title or not url or url in seen:
+            continue
+        snippet_match = re.search(r"<p[^>]*>(.*?)</p>", block, re.S)
+        snippet = _strip_tags(snippet_match.group(1))[:280] if snippet_match else ""
+        if not _result_relevant(query, title, snippet, url):
+            continue
+        seen.add(url)
+        results.append({"title": title, "url": url, "snippet": snippet, "engine": "Bing"})
+        if len(results) >= limit:
+            break
+    return results
+
+
+def _bing_rss_results(document: str, query: str, limit: int) -> list[dict[str, str]]:
+    results: list[dict[str, str]] = []
+    seen: set[str] = set()
     try:
-        document = body.decode(charset, errors="replace")
-    except LookupError:
-        document = body.decode("utf-8", errors="replace")
+        root = ET.fromstring(document)
+    except ET.ParseError:
+        return results
+    for item in root.iter("item"):
+        title = (item.findtext("title") or "").strip()
+        url = _clean_result_url(item.findtext("link") or "")
+        snippet = _strip_tags(item.findtext("description") or "")[:280]
+        if not title or not url or url in seen:
+            continue
+        if not _result_relevant(query, title, snippet, url):
+            continue
+        seen.add(url)
+        results.append({"title": html.unescape(title), "url": url, "snippet": snippet, "engine": "Bing RSS"})
+        if len(results) >= limit:
+            break
+    return results
+
+
+def _throttle(name: str, minimum_interval: float) -> None:
+    with _SEARCH_LOCK:
+        now = time.monotonic()
+        wait = _LAST_SEARCH.get(name, 0.0) + minimum_interval - now
+        if wait > 0:
+            time.sleep(wait)
+        _LAST_SEARCH[name] = time.monotonic()
+
+
+def _search_duckduckgo(query: str, limit: int) -> list[dict[str, str]]:
+    # The former html.duckduckgo.com host now returns a 202 bot challenge.
+    # duckduckgo.com/html/ still serves the same non-JavaScript results.
+    _throttle("duckduckgo", 2.0)
+    url = "https://duckduckgo.com/html/?" + urllib.parse.urlencode({"q": query, "kl": "us-en"})
+    _, body, charset = _open_public_url(
+        url,
+        timeout=20,
+        limit=3_000_000,
+        headers={
+            "Accept": "text/html,application/xhtml+xml;q=0.9,*/*;q=0.5",
+            "Referer": "https://duckduckgo.com/",
+        },
+        content_types={"text/html", "application/xhtml+xml"},
+    )
+    if not body:
+        return []
+    document = _decode(body, charset)
+    if "anomaly" in document.lower() and "result__a" not in document:
+        raise SearchBlocked("DuckDuckGo returned a bot challenge.")
+    parser = _SearchResultParser()
     parser.feed(document)
     parser.close()
     results: list[dict[str, str]] = []
     seen: set[str] = set()
     for result in parser.results:
-        target = result["url"]
-        if not _is_public_http_url(target) or SEARCH_URL_RE.search(urllib.parse.urlsplit(target).path + "?" + urllib.parse.urlsplit(target).query):
+        url = _clean_result_url(result["url"])
+        if not url or url in seen:
             continue
-        if target in seen:
+        snippet = result.get("snippet", "")[:280]
+        if not _result_relevant(query, result["title"], snippet, url):
             continue
-        seen.add(target)
-        result["snippet"] = result.get("snippet", "")[:280]
-        results.append(result)
+        seen.add(url)
+        results.append(
+            {
+                "title": result["title"],
+                "url": url,
+                "snippet": snippet,
+                "engine": "DuckDuckGo",
+            }
+        )
         if len(results) >= limit:
             break
     return results
+
+
+def _search_bing(query: str, limit: int) -> list[dict[str, str]]:
+    _throttle("bing", 1.2)
+    url = "https://www.bing.com/search?" + urllib.parse.urlencode(
+        {"q": query, "count": str(max(limit, 10)), "setlang": "en-us", "cc": "us"}
+    )
+    _, body, charset = _open_public_url(
+        url,
+        timeout=20,
+        limit=2_000_000,
+        headers={"Accept": "text/html,application/xhtml+xml;q=0.9,*/*;q=0.5"},
+        content_types={"text/html", "application/xhtml+xml"},
+    )
+    if not body:
+        return []
+    return _bing_results(_decode(body, charset), query, limit)
+
+
+def _search_bing_rss(query: str, limit: int) -> list[dict[str, str]]:
+    _throttle("bing-rss", 1.0)
+    url = "https://www.bing.com/search?" + urllib.parse.urlencode(
+        {"q": query, "format": "rss", "count": str(max(limit, 10)), "setlang": "en-us", "cc": "us"}
+    )
+    _, body, charset = _open_public_url(
+        url,
+        timeout=20,
+        limit=1_500_000,
+        headers={"Accept": "application/rss+xml,application/xml,text/xml;q=0.9,*/*;q=0.5"},
+        content_types={"application/rss+xml", "application/xml", "text/xml", "text/html"},
+    )
+    if not body:
+        return []
+    return _bing_rss_results(_decode(body, charset), query, limit)
+
+
+def duckduckgo_search(query: str, limit: int = 4) -> list[dict[str, str]]:
+    """Search the public web, falling back across providers when one is blocked.
+
+    DuckDuckGo is preferred because it returns direct result URLs.  Its HTML
+    endpoint rate-limits aggressive automated use, so a temporary block switches
+    to Bing (HTML, then RSS) instead of silently returning no results.
+    """
+    query = " ".join(query.split())
+    if not query:
+        return []
+    limit = max(1, min(5, int(limit)))
+    key = (query.lower(), limit)
+    now = time.monotonic()
+    with _SEARCH_LOCK:
+        cached = _SEARCH_CACHE.get(key)
+        if cached and now - cached[0] < SEARCH_CACHE_SECONDS:
+            return [dict(item) for item in cached[1]]
+
+    global _DDG_BLOCKED_UNTIL
+    results: list[dict[str, str]] = []
+    errors: list[str] = []
+
+    if now >= _DDG_BLOCKED_UNTIL:
+        try:
+            results = _search_duckduckgo(query, limit)
+        except SearchBlocked:
+            _DDG_BLOCKED_UNTIL = time.monotonic() + 90
+            errors.append("DuckDuckGo rate-limited the search")
+        except (OSError, urllib.error.URLError, TimeoutError, ValueError) as exc:
+            errors.append(f"DuckDuckGo: {str(exc)[:120]}")
+    else:
+        errors.append("DuckDuckGo temporarily rate-limited")
+
+    if not results:
+        for provider in (_search_bing, _search_bing_rss):
+            try:
+                results = provider(query, limit)
+            except (OSError, urllib.error.URLError, TimeoutError, ValueError) as exc:
+                errors.append(f"{provider.__name__}: {str(exc)[:120]}")
+            if results:
+                break
+
+    if not results and errors:
+        # Returning the explanation is more useful than an empty list, but keep
+        # the public function's list contract and let callers report no results.
+        pass
+    with _SEARCH_LOCK:
+        _SEARCH_CACHE[key] = (time.monotonic(), [dict(item) for item in results])
+    return results
+
+
+# ---------------------------------------------------------------------------
+# Product-page parsing
+# ---------------------------------------------------------------------------
 
 
 class _ProductPageParser(HTMLParser):
@@ -263,7 +757,7 @@ def _format_price(value: object, currency: str = "USD") -> str | None:
     if value is None:
         return None
     try:
-        number = Decimal(str(value).replace(",", "").strip())
+        number = Decimal(str(value).replace(",", "").replace("$", "").strip())
     except (InvalidOperation, ValueError):
         return None
     if not number.is_finite() or number <= 0:
@@ -271,6 +765,16 @@ def _format_price(value: object, currency: str = "USD") -> str | None:
     if currency.upper() == "USD":
         return f"${number:,.2f} USD"
     return f"{currency.upper()} {number:,.2f}"
+
+
+def _price_number(value: object) -> float | None:
+    if value is None:
+        return None
+    try:
+        number = float(str(value).replace(",", "").replace("$", "").strip())
+    except ValueError:
+        return None
+    return number if number > 0 else None
 
 
 def _availability(value: object) -> str | None:
@@ -286,61 +790,649 @@ def _availability(value: object) -> str | None:
     return "Availability shown on page; status unclear"
 
 
-def fetch_product_page(url: str) -> dict[str, str]:
-    final_url, body, charset = _open_public_url(url, timeout=16)
+def _condition(value: object) -> str | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    tail = value.rstrip("/").rsplit("/", 1)[-1].lower()
+    if "used" in tail:
+        return "Used"
+    if "refurbished" in tail:
+        return "Refurbished"
+    if "new" in tail:
+        return "New"
+    return None
+
+
+def _clean_title(value: str) -> str:
+    title = " ".join(html.unescape(value).split())
+    title = re.sub(r"^Amazon\.com\s*[:\-]\s*", "", title, flags=re.IGNORECASE)
+    title = re.sub(r"\s*[:\-]\s*(?:Beauty|Health|Home|Electronics|Tools|Camera|Sports).*$", "", title, flags=re.IGNORECASE)
+    title = re.sub(r"\s*-\s*(?:Walmart|Target|eBay|Etsy|B&H Photo Video)\.com?\s*$", "", title, flags=re.IGNORECASE)
+    return title.strip()
+
+
+def _product_id(title: str, url: str) -> str:
+    for candidate in (title, urllib.parse.urlsplit(url).path):
+        cleaned = re.sub(r"[^a-z0-9]+", " ", candidate.lower()).strip()
+        if cleaned:
+            return cleaned[:80]
+    return url
+
+
+def _extract_jsonld(page: _ProductPageParser, page_title: str) -> dict[str, str]:
+    candidates: list[dict[str, object]] = []
+    wanted = _product_id(page_title, "")
+
+    for root in page.jsonld:
+        for item in _walk_dicts(root):
+            type_value = item.get("@type", "")
+            type_names = type_value if isinstance(type_value, list) else [type_value]
+            types = {str(name).lower().rsplit("/", 1)[-1] for name in type_names}
+            if "product" in types:
+                name = str(item.get("name") or "")
+                offers = item.get("offers")
+                for offer in _as_list(offers):
+                    if not isinstance(offer, dict):
+                        continue
+                    price = offer.get("price") or offer.get("lowPrice")
+                    currency = str(offer.get("priceCurrency") or "USD")
+                    if price is None:
+                        spec = offer.get("priceSpecification")
+                        if isinstance(spec, dict):
+                            price = spec.get("price") or spec.get("minPrice")
+                            currency = str(spec.get("priceCurrency") or currency)
+                    if price is None:
+                        continue
+                    score = 3
+                    name_id = _product_id(name, "")
+                    if wanted and (wanted in name_id or name_id in wanted):
+                        score += 3
+                    if offer.get("availability"):
+                        score += 1
+                    candidates.append(
+                        {
+                            "score": score,
+                            "price": price,
+                            "currency": currency,
+                            "availability": _availability(offer.get("availability")) or "",
+                            "condition": _condition(offer.get("itemCondition")) or "",
+                            "title": name,
+                        }
+                    )
+            elif "offer" in types:
+                price = item.get("price") or item.get("lowPrice")
+                if price is None:
+                    continue
+                candidates.append(
+                    {
+                        "score": 1,
+                        "price": price,
+                        "currency": str(item.get("priceCurrency") or "USD"),
+                        "availability": _availability(item.get("availability")) or "",
+                        "condition": _condition(item.get("itemCondition")) or "",
+                        "title": "",
+                    }
+                )
+
+    if not candidates:
+        return {}
+    best = max(candidates, key=lambda candidate: int(candidate["score"]))
+    number = _price_number(best["price"])
+    formatted = _format_price(best["price"], str(best["currency"]))
+    if not formatted or number is None:
+        return {}
+    return {
+        "price": formatted,
+        "price_value": f"{number:.2f}",
+        "currency": str(best["currency"]).upper(),
+        "availability": str(best["availability"]),
+        "condition": str(best["condition"]),
+        "title": str(best["title"]),
+    }
+
+
+def _extract_meta(page: _ProductPageParser) -> dict[str, str]:
+    result: dict[str, str] = {}
+    raw_price = (
+        page.meta.get("product:price:amount")
+        or page.meta.get("og:price:amount")
+        or page.meta.get("product:price")
+    )
+    currency = page.meta.get("product:price:currency") or page.meta.get("og:price:currency") or "USD"
+    if raw_price:
+        formatted = _format_price(raw_price, currency)
+        if formatted:
+            result["price"] = formatted
+            result["price_value"] = f"{_price_number(raw_price):.2f}"
+            result["currency"] = currency.upper()
+    availability = _availability(
+        page.meta.get("product:availability") or page.meta.get("og:availability")
+    )
+    if availability:
+        result["availability"] = availability
+    if page.meta.get("og:title"):
+        result["title"] = _clean_title(page.meta["og:title"])
+    return result
+
+
+def _extract_embedded_price(document: str) -> dict[str, str]:
+    patterns = [
+        r'"currentPrice"\s*:\s*\{[^{}]*?"price"\s*:\s*"?([\d,]+(?:\.\d{2})?)',
+        r'"priceAmount"\s*:\s*([\d,]+(?:\.\d{2})?)',
+        r'"displayPrice"\s*:\s*"\$([\d,]+(?:\.\d{2})?)"',
+        r'"price"\s*:\s*"?(?:\$)?([\d,]+\.\d{2})"?',
+    ]
+    for pattern in patterns:
+        match = re.search(pattern, document)
+        if not match:
+            continue
+        formatted = _format_price(match.group(1), "USD")
+        if formatted:
+            return {"price": formatted, "price_value": f"{_price_number(match.group(1)):.2f}", "currency": "USD"}
+    return {}
+
+
+def _page_result(
+    *,
+    url: str,
+    title: str = "",
+    price: str = "",
+    price_value: str = "",
+    currency: str = "USD",
+    availability: str = "",
+    condition: str = "",
+    source: str = "",
+    error: str = "",
+) -> dict[str, str]:
+    return {
+        "url": url,
+        "title": _clean_title(title),
+        "price": price,
+        "price_value": price_value,
+        "currency": currency,
+        "availability": availability,
+        "condition": condition,
+        "source": source,
+        "error": error,
+    }
+
+
+def _fetch_generic_page(url: str) -> dict[str, str]:
+    final_url, body, charset = _open_public_url(url, timeout=16, use_session=True)
     if not body:
-        return {"url": final_url}
+        return _page_result(url=final_url, error="The page returned no HTML content.")
+    document = _decode(body, charset)
     parser = _ProductPageParser()
-    try:
-        document = body.decode(charset, errors="replace")
-    except LookupError:
-        document = body.decode("utf-8", errors="replace")
     parser.feed(document)
     parser.close()
 
-    title = parser.meta.get("og:title") or parser.meta.get("twitter:title") or " ".join(" ".join(parser.title_parts).split())
-    price = None
-    currency = "USD"
-    availability = None
-    for root in parser.jsonld:
-        for item in _walk_dicts(root):
-            item_type = item.get("@type", "")
-            type_names = item_type if isinstance(item_type, list) else [item_type]
-            if not any(str(name).lower().rsplit("/", 1)[-1] in {"product", "offer", "aggregateoffer"} for name in type_names):
-                continue
-            currency = str(item.get("priceCurrency") or currency)
-            raw_price = item.get("price") or item.get("lowPrice")
-            if raw_price is None:
-                spec = item.get("priceSpecification")
-                if isinstance(spec, dict):
-                    raw_price = spec.get("price") or spec.get("minPrice")
-                    currency = str(spec.get("priceCurrency") or currency)
-            price = _format_price(raw_price, currency)
-            availability = _availability(item.get("availability"))
-            if price or availability:
-                break
-        if price or availability:
+    meta = _extract_meta(parser)
+    title = (
+        meta.get("title")
+        or parser.meta.get("twitter:title")
+        or " ".join(" ".join(parser.title_parts).split())
+    )
+    data = _extract_jsonld(parser, title)
+    if not data.get("price"):
+        data.update(_extract_embedded_price(document))
+    availability = data.get("availability") or meta.get("availability", "")
+
+    if not title:
+        title = data.get("title", "")
+    return _page_result(
+        url=final_url,
+        title=title,
+        price=data.get("price", ""),
+        price_value=data.get("price_value", ""),
+        currency=data.get("currency", "USD"),
+        availability=availability,
+        condition=data.get("condition", ""),
+        source="Retailer page data" if data.get("price") or availability else "Retailer page",
+    )
+
+
+def _target_store(zipcode: str) -> str:
+    zipcode = (zipcode or "").strip()
+    if not re.fullmatch(r"\d{5}", zipcode):
+        return TARGET_DEFAULT_STORE
+    with _PAGE_LOCK:
+        cached = _TARGET_STORES.get(zipcode)
+    if cached:
+        return cached
+    url = "https://redsky.target.com/redsky_aggregations/v1/web/nearby_stores_v1?" + urllib.parse.urlencode(
+        {"key": TARGET_REDSKY_KEY, "limit": "1", "within": "50", "unit": "miles", "place": zipcode}
+    )
+    try:
+        _, body, charset = _open_public_url(
+            url,
+            timeout=12,
+            limit=500_000,
+            headers={"Accept": "application/json", "Origin": "https://www.target.com", "Referer": "https://www.target.com/"},
+            content_types={"application/json", "text/json", "text/plain"},
+        )
+        payload = json.loads(_decode(body, charset))
+        store = payload["data"]["nearby_stores"]["stores"][0]["store_id"]
+        if store:
+            with _PAGE_LOCK:
+                _TARGET_STORES[zipcode] = str(store)
+            return str(store)
+    except (OSError, urllib.error.URLError, TimeoutError, ValueError, KeyError, IndexError, TypeError):
+        pass
+    return TARGET_DEFAULT_STORE
+
+
+def _fetch_target_page(url: str, zipcode: str) -> dict[str, str]:
+    match = re.search(r"/A-(\d+)", urllib.parse.urlsplit(url).path)
+    if not match:
+        raise ValueError("Could not find a Target TCIN in the URL.")
+    tcin = match.group(1)
+    store = _target_store(zipcode)
+    visitor = "0194A5B2C0C0203E8F9D8B7A6E5D4C3B"
+    pdp_url = "https://redsky.target.com/redsky_aggregations/v1/web/pdp_client_v1?" + urllib.parse.urlencode(
+        {
+            "key": TARGET_REDSKY_KEY,
+            "tcin": tcin,
+            "store_id": store,
+            "pricing_store_id": store,
+            "has_pricing_store_id": "true",
+            "has_financing_options": "true",
+            "include_obfuscation": "true",
+            "visitor_id": visitor,
+        }
+    )
+    headers = {"Accept": "application/json", "Origin": "https://www.target.com", "Referer": "https://www.target.com/"}
+    _, body, charset = _open_public_url(
+        pdp_url,
+        timeout=18,
+        limit=2_000_000,
+        headers=headers,
+        content_types={"application/json", "text/json", "text/plain"},
+    )
+    payload = json.loads(_decode(body, charset))
+    product = payload.get("data", {}).get("product", {})
+    item = product.get("item", {})
+    description = item.get("product_description", {}) if isinstance(item, dict) else {}
+    title = _strip_tags(str(description.get("title") or ""))
+    price_info = product.get("price", {}) if isinstance(product.get("price"), dict) else {}
+    price = str(price_info.get("formatted_current_price") or "")
+    price_value = price_info.get("current_retail")
+    if not price and price_value is not None:
+        price = _format_price(price_value) or ""
+    if not price_value and price:
+        price_value = _price_number(price)
+
+    availability = ""
+    try:
+        fulfillment_url = "https://redsky.target.com/redsky_aggregations/v1/web/product_fulfillment_v1?" + urllib.parse.urlencode(
+            {"key": TARGET_REDSKY_KEY, "tcin": tcin, "store_id": store, "zip": zipcode or "", "scheduled_delivery_store_id": store}
+        )
+        _, fulfillment_body, fulfillment_charset = _open_public_url(
+            fulfillment_url,
+            timeout=12,
+            limit=1_000_000,
+            headers=headers,
+            content_types={"application/json", "text/json", "text/plain"},
+        )
+        fulfillment = (
+            json.loads(_decode(fulfillment_body, fulfillment_charset))
+            .get("data", {})
+            .get("product", {})
+            .get("fulfillment", {})
+        )
+        shipping = fulfillment.get("shipping_options", {}) if isinstance(fulfillment, dict) else {}
+        if fulfillment.get("sold_out") or fulfillment.get("is_out_of_stock_in_all_store_locations"):
+            availability = "Out of stock (page data)"
+        elif str(shipping.get("availability_status", "")).upper() == "IN_STOCK":
+            availability = "In stock for shipping (page data)"
+        elif str(shipping.get("availability_status", "")).upper() in {"OUT_OF_STOCK", "UNAVAILABLE"}:
+            availability = "Out of stock for shipping (page data)"
+    except (OSError, urllib.error.URLError, TimeoutError, ValueError, KeyError, TypeError):
+        pass
+
+    return _page_result(
+        url=url,
+        title=title,
+        price=price,
+        price_value=f"{float(price_value):.2f}" if price_value not in (None, "") else "",
+        currency="USD",
+        availability=availability,
+        source="Target product API",
+    )
+
+
+def _fetch_walmart_page(url: str) -> dict[str, str]:
+    final_url, body, charset = _open_public_url(url, timeout=20, limit=4_000_000, use_session=True)
+    if not body:
+        return _page_result(url=final_url, error="Walmart returned no HTML content.")
+    document = _decode(body, charset)
+    match = re.search(r'<script[^>]*id="__NEXT_DATA__"[^>]*>(.*?)</script>', document, re.S)
+    if not match:
+        raise ValueError("Walmart page did not include its product data.")
+    payload = json.loads(match.group(1))
+    item_id_match = re.search(r"/ip/(?:[^/]+/)?(\d+)", urllib.parse.urlsplit(url).path)
+    wanted_id = item_id_match.group(1) if item_id_match else ""
+
+    candidates: list[dict[str, object]] = []
+    for value in _walk_dicts(payload):
+        if "priceInfo" in value and ("usItemId" in value or "name" in value):
+            candidates.append(value)
+    if not candidates:
+        raise ValueError("Walmart product data was empty.")
+    product = next(
+        (candidate for candidate in candidates if str(candidate.get("usItemId", "")) == wanted_id),
+        None,
+    )
+    if product is None:
+        product = next(
+            (candidate for candidate in candidates if candidate.get("canonicalUrl") and candidate.get("priceInfo")),
+            candidates[0],
+        )
+
+    price_info = product.get("priceInfo", {}) if isinstance(product.get("priceInfo"), dict) else {}
+    current = price_info.get("currentPrice", {}) if isinstance(price_info.get("currentPrice"), dict) else {}
+    price_value = current.get("price")
+    price = str(current.get("priceString") or current.get("priceDisplay") or "")
+    if not price and price_value is not None:
+        price = _format_price(price_value) or ""
+    status = str(product.get("availabilityStatus") or "").upper()
+    availability = {
+        "IN_STOCK": "In stock (page data)",
+        "OUT_OF_STOCK": "Out of stock (page data)",
+        "UNAVAILABLE": "Unavailable (page data)",
+    }.get(status, "")
+    return _page_result(
+        url=final_url,
+        title=str(product.get("name") or ""),
+        price=price,
+        price_value=f"{float(price_value):.2f}" if price_value is not None else "",
+        currency="USD",
+        availability=availability,
+        condition="Used" if product.get("isPreowned") else "",
+        source="Walmart product data",
+    )
+
+
+def _amazon_price(document: str) -> str:
+    # The first mobile buybox entry is the price the page is actually selling.
+    match = re.search(
+        r'"mobile_buybox_group_1"\s*:\s*\[\s*\{[^{}]*?"priceAmount"\s*:\s*([\d.]+)',
+        document,
+        re.S,
+    )
+    if match:
+        return match.group(1)
+    match = re.search(r'"displayPrice"\s*:\s*"\$([\d,]+\.\d{2})"', document)
+    if match:
+        return match.group(1).replace(",", "")
+    block = re.search(r"apex-pricetopay-value[^>]*>(.{0,900})", document, re.S)
+    if block:
+        visible = _strip_tags(block.group(1))
+        match = re.search(r"\$\s*([\d,]+)\s*\.\s*(\d{2})", visible)
+        if match:
+            return f"{match.group(1).replace(',', '')}.{match.group(2)}"
+    return ""
+
+
+def _fetch_amazon_page(url: str) -> dict[str, str]:
+    asin_match = re.search(r"/(?:dp|gp/(?:aw/)?d|gp/product)/([A-Z0-9]{10})", url, re.IGNORECASE)
+    if not asin_match:
+        raise ValueError("Could not find an Amazon ASIN in the URL.")
+    asin = asin_match.group(1).upper()
+    mobile_url = f"https://www.amazon.com/gp/aw/d/{asin}"
+    final_url, body, charset = _open_public_url(
+        mobile_url, timeout=24, limit=2_500_000, headers=MOBILE_HEADERS
+    )
+    if not body or len(body) < 20_000:
+        raise ValueError("Amazon returned a bot-check page instead of the product.")
+    document = _decode(body, charset)
+    title_match = re.search(r"<title[^>]*>(.*?)</title>", document, re.S | re.IGNORECASE)
+    title = _strip_tags(title_match.group(1)) if title_match else ""
+    if not title or title.lower() in {"amazon.com", "robot check"}:
+        raise ValueError("Amazon product title was not available.")
+    price_value = _amazon_price(document)
+    availability = ""
+    status = re.search(
+        r'primary-availability-message[^>]*>\s*([^<]+)', document, re.IGNORECASE
+    )
+    if status:
+        availability = f"{status.group(1).strip()} (page data)"
+    elif re.search(r'id="add-to-cart-button"', document) or re.search(r'name="submit.add-to-cart"', document):
+        availability = "In stock (page data)"
+    elif re.search(r"Currently unavailable", document, re.IGNORECASE):
+        availability = "Currently unavailable (page data)"
+    condition = ""
+    if re.search(r"\brenewed\b", title, re.IGNORECASE):
+        condition = "Renewed"
+    elif re.search(r"\bused\b", title, re.IGNORECASE):
+        condition = "Used"
+    return _page_result(
+        url=url,
+        title=title,
+        price=_format_price(price_value) or "" if price_value else "",
+        price_value=price_value,
+        currency="USD",
+        availability=availability,
+        condition=condition,
+        source="Amazon product page",
+    )
+
+
+def _parse_reader_text(text: str, url: str) -> dict[str, str]:
+    title = ""
+    match = re.search(r"^Title:\s*(.+)$", text, re.MULTILINE)
+    if match:
+        title = _clean_title(match.group(1))
+    price_value = ""
+    for pattern in (
+        r"Price\s*\(\s*\$([\d,]+\.\d{2})\s*x\s*\)",
+        r"\$\$([\d,]+\.\d{2})\s+\1",
+        r"\$([\d,]+\.\d{2})\s+per\s+ounce",
+    ):
+        match = re.search(pattern, text)
+        if match:
+            price_value = match.group(1).replace(",", "")
             break
+    if not price_value:
+        stock = re.search(r"(In Stock|Add to cart|Buy Now)", text, re.IGNORECASE)
+        window = text[max(0, stock.start() - 800): stock.start() + 800] if stock else text[:4000]
+        match = re.search(r"\$([\d,]+\.\d{2})", window)
+        if match:
+            price_value = match.group(1).replace(",", "")
+    availability = ""
+    if re.search(r"\bIn Stock\b", text, re.IGNORECASE):
+        availability = "In stock (page data)"
+    elif re.search(r"Currently unavailable|Out of [Ss]tock", text):
+        availability = "Out of stock (page data)"
+    elif re.search(r"\bAdd to cart\b", text, re.IGNORECASE):
+        availability = "In stock (page data)"
+    return _page_result(
+        url=url,
+        title=title,
+        price=_format_price(price_value) or "" if price_value else "",
+        price_value=price_value,
+        currency="USD",
+        availability=availability,
+        source="Jina Reader",
+    )
 
-    if not price:
-        raw_price = parser.meta.get("product:price:amount") or parser.meta.get("og:price:amount") or parser.meta.get("product:price")
-        currency = parser.meta.get("product:price:currency") or parser.meta.get("og:price:currency") or "USD"
-        price = _format_price(raw_price, currency)
-    if not availability:
-        availability = _availability(parser.meta.get("product:availability") or parser.meta.get("og:availability"))
-    return {"url": final_url, "title": title, "price": price or "", "availability": availability or ""}
+
+def _fetch_from_search_result(url: str) -> dict[str, str]:
+    """Use a matching search result when a retailer blocks the product page."""
+    parsed = urllib.parse.urlsplit(url)
+    host = (parsed.hostname or "").lower()
+    path = urllib.parse.unquote(parsed.path)
+    listing_id = ""
+    for pattern in (r"/listing/(\d+)", r"/itm/(\d+)"):
+        match = re.search(pattern, path)
+        if match:
+            listing_id = match.group(1)
+            break
+    slug = path.rstrip("/").rsplit("/", 1)[-1]
+    slug = re.sub(r"[^a-zA-Z0-9]+", " ", slug).strip()
+    queries = []
+    if host.endswith("etsy.com"):
+        queries = [f"site:etsy.com {slug}".strip(), slug]
+    elif host.endswith("ebay.com"):
+        queries = [f"site:ebay.com {listing_id}".strip(), listing_id]
+    else:
+        queries = [f"{slug} {listing_id}".strip() or url]
+    results: list[dict[str, str]] = []
+    for query in queries:
+        try:
+            results = duckduckgo_search(query, limit=5)
+        except (OSError, urllib.error.URLError, TimeoutError, ValueError):
+            results = []
+        if results:
+            break
+    match = next(
+        (
+            result
+            for result in results
+            if (urllib.parse.urlsplit(result["url"]).hostname or "").lower().endswith(host)
+            and (not listing_id or listing_id in result["url"])
+        ),
+        None,
+    )
+    if match is None:
+        match = next(
+            (
+                result
+                for result in results
+                if (urllib.parse.urlsplit(result["url"]).hostname or "").lower().endswith(host)
+            ),
+            None,
+        )
+    if match is None:
+        return {}
+    text = f"{match.get('title', '')} {match.get('snippet', '')}"
+    price_match = re.search(r"\$\s*([\d,]+(?:\.\d{2})?)", text)
+    price_value = price_match.group(1).replace(",", "") if price_match else ""
+    return _page_result(
+        url=url,
+        title=match.get("title", ""),
+        price=_format_price(price_value) or "" if price_value else "",
+        price_value=price_value,
+        currency="USD",
+        source="Search result snippet (not page-verified)",
+    )
 
 
-def _query_results(name: str, zipcode: str, personal_care: bool) -> list[tuple[str, str, list[dict[str, str]], str]]:
+def _fetch_via_reader(url: str) -> dict[str, str]:
+    reader_url = "https://r.jina.ai/" + url
+    _, body, charset = _open_public_url(
+        reader_url,
+        timeout=45,
+        limit=2_000_000,
+        headers=READER_HEADERS,
+        content_types={"text/plain", "text/markdown", "text/x-markdown"},
+    )
+    if not body:
+        raise ValueError("The reader returned no text.")
+    return _parse_reader_text(_decode(body, charset), url)
+
+
+def _fetch_product_page_uncached(url: str, host: str, zipcode: str) -> dict[str, str]:
+    result: dict[str, str]
+    try:
+        if host.endswith("target.com"):
+            result = _fetch_target_page(url, zipcode)
+        elif host.endswith("walmart.com"):
+            result = _fetch_walmart_page(url)
+            if not result.get("price"):
+                try:
+                    result = _fetch_via_reader(url)
+                except (OSError, urllib.error.URLError, TimeoutError, ValueError):
+                    pass
+        elif host.endswith("amazon.com"):
+            result = _fetch_amazon_page(url)
+        else:
+            result = _fetch_generic_page(url)
+            if not result.get("price") and host.endswith(("etsy.com", "ebay.com")):
+                try:
+                    result = _fetch_via_reader(url)
+                except (OSError, urllib.error.URLError, TimeoutError, ValueError):
+                    pass
+                if not result.get("price"):
+                    fallback = _fetch_from_search_result(url)
+                    if fallback.get("title") or fallback.get("price"):
+                        result = fallback
+    except (OSError, urllib.error.URLError, TimeoutError, ValueError, json.JSONDecodeError) as exc:
+        if host.endswith("amazon.com"):
+            try:
+                result = _fetch_via_reader(url)
+            except (OSError, urllib.error.URLError, TimeoutError, ValueError):
+                result = _page_result(url=url, error=str(exc)[:220])
+        elif host.endswith("walmart.com"):
+            try:
+                result = _fetch_via_reader(url)
+            except (OSError, urllib.error.URLError, TimeoutError, ValueError):
+                result = _page_result(url=url, error=str(exc)[:220])
+        elif host.endswith(("etsy.com", "ebay.com")):
+            fallback = _fetch_from_search_result(url)
+            result = fallback if fallback.get("title") or fallback.get("price") else _page_result(url=url, error=str(exc)[:220])
+        else:
+            result = _page_result(url=url, error=str(exc)[:220])
+    if not result.get("title"):
+        result["title"] = ""
+    return result
+
+
+def fetch_product_page(url: str, zipcode: str = "") -> dict[str, str]:
+    """Return title, price, availability, and source for a product page.
+
+    ``zipcode`` is used by retailer adapters that price against a local store
+    (currently Target).  Results are cached briefly so a research run does not
+    request the same page repeatedly.  Requests to one retailer are serialized
+    to avoid tripping per-site rate limits during a parallel preflight.
+    """
+    key = (url, zipcode or "")
+    with _PAGE_LOCK:
+        cached = _PAGE_CACHE.get(key)
+        if cached and time.monotonic() - cached[0] < PAGE_CACHE_SECONDS:
+            return dict(cached[1])
+
+    host = (urllib.parse.urlsplit(url).hostname or "").lower()
+    with _host_lock(host):
+        with _PAGE_LOCK:
+            cached = _PAGE_CACHE.get(key)
+            if cached and time.monotonic() - cached[0] < PAGE_CACHE_SECONDS:
+                return dict(cached[1])
+        result = _fetch_product_page_uncached(url, host, zipcode)
+        if result.get("error") and host.endswith(("target.com", "walmart.com", "amazon.com")):
+            # Retailers occasionally serve a bot/empty variant; retry with a
+            # fresh cookie session before giving up.
+            for attempt in range(2):
+                time.sleep(1.5 + attempt * 1.5)
+                with _HOST_SESSIONS_GUARD:
+                    _HOST_SESSIONS.pop(host.removeprefix("www."), None)
+                retry = _fetch_product_page_uncached(url, host, zipcode)
+                if retry.get("price") or not retry.get("error"):
+                    result = retry
+                    break
+        with _PAGE_LOCK:
+            _PAGE_CACHE[key] = (time.monotonic(), dict(result))
+    return result
+
+
+# ---------------------------------------------------------------------------
+# No-key research report
+# ---------------------------------------------------------------------------
+
+
+def _query_results(
+    name: str, zipcode: str, personal_care: bool
+) -> list[tuple[str, str, list[dict[str, str]], str]]:
     place = zipcode if zipcode else "United States"
     groups = [
-        ("Same product from another source — search leads", f'"{name}" product buy price {place}'),
+        ("Same product from another source — search leads", f'"{name}" price {place}'),
     ]
     if personal_care:
-        groups.extend([
-            ("Potential personal-care alternatives (confirm EWG Verified)", f'cheaper alternative to "{name}" EWG Verified buy {place}'),
-            ("EWG Verified record search leads", f'"{name}" EWG Verified site:ewg.org/ewgverified'),
-        ])
+        groups.extend(
+            [
+                ("Potential personal-care alternatives (confirm EWG Verified)", f'cheaper alternative to "{name}" EWG Verified {place}'),
+                ("EWG Verified record search leads", f'"{name}" EWG Verified site:ewg.org/ewgverified'),
+            ]
+        )
     else:
         groups.append(("Potential cheaper alternative search leads", f'cheaper alternative to "{name}" product price {place}'))
 
@@ -350,7 +1442,7 @@ def _query_results(name: str, zipcode: str, personal_care: bool) -> list[tuple[s
             results = duckduckgo_search(query)
             if results:
                 try:
-                    page = fetch_product_page(results[0]["url"])
+                    page = fetch_product_page(results[0]["url"], zipcode)
                     results[0]["page_price"] = page.get("price", "")
                     results[0]["page_availability"] = page.get("availability", "")
                 except (OSError, urllib.error.URLError, TimeoutError, ValueError):
@@ -375,7 +1467,7 @@ def run_public_web_research(
 
     def research_one(item: dict[str, str]) -> dict[str, object]:
         try:
-            page = fetch_product_page(item["url"])
+            page = fetch_product_page(item["url"], zipcode)
         except (OSError, urllib.error.URLError, TimeoutError, ValueError) as exc:
             page = {"url": item["url"], "error": str(exc)[:180]}
         name = item["name"]
@@ -383,7 +1475,11 @@ def run_public_web_research(
             name = str(page.get("title") or "").strip() or name
         if not name:
             name = urllib.parse.urlsplit(item["url"]).hostname or "Product link"
-        groups = _query_results(name, zipcode, bool(PERSONAL_CARE_RE.search(name)))
+        # Short input labels such as "floss" produce generic search results;
+        # prefer the verified page title for the actual search queries.
+        search_name = str(page.get("title") or name).strip() or name
+        personal_care = bool(PERSONAL_CARE_RE.search(name) or PERSONAL_CARE_RE.search(search_name))
+        groups = _query_results(search_name, zipcode, personal_care)
         return {"input": item, "name": name, "page": page, "groups": groups}
 
     completed: list[dict[str, object] | None] = [None] * len(products)
@@ -396,7 +1492,13 @@ def run_public_web_research(
                 completed[index] = future.result()
             except Exception as exc:
                 item = products[index]
-                completed[index] = {"input": item, "name": item["name"] or "Product link", "page": {}, "groups": [], "error": str(exc)[:180]}
+                completed[index] = {
+                    "input": item,
+                    "name": item["name"] or "Product link",
+                    "page": {},
+                    "groups": [],
+                    "error": str(exc)[:180],
+                }
             finished += 1
             if progress:
                 progress(finished, len(products), str(completed[index].get("name", "Product")))
@@ -423,8 +1525,13 @@ def run_public_web_research(
         url = item["url"]
         lines.append(f"- [{name}](<{url}>)")
         if page.get("price") or page.get("availability"):
-            details = "; ".join(value for value in (page.get("price"), page.get("availability")) if value)
-            lines.append(f"  - Original page structured data: {details}. Verify it on the page.")
+            details = "; ".join(
+                value
+                for value in (page.get("price"), page.get("availability"))
+                if value
+            )
+            source = f" ({page['source']})" if page.get("source") else ""
+            lines.append(f"  - Original page structured data: {details}{source}. Verify it on the page.")
         elif page.get("error"):
             lines.append(f"  - Original page details could not be read: {page['error']}")
         else:
@@ -436,7 +1543,11 @@ def run_public_web_research(
             for candidate in found:
                 title = str(candidate.get("title") or candidate["url"]).replace("[", "\\[").replace("]", "\\]")
                 snippet = " ".join(str(candidate.get("snippet", "")).split())
-                details = "; ".join(value for value in (candidate.get("page_price"), candidate.get("page_availability")) if value)
+                details = "; ".join(
+                    value
+                    for value in (candidate.get("page_price"), candidate.get("page_availability"))
+                    if value
+                )
                 entry = f"    - [{title}](<{candidate['url']}>)"
                 if details:
                     entry += f" — Page data: {details}. Verify it on the page."
@@ -445,5 +1556,7 @@ def run_public_web_research(
                 lines.append(entry)
         lines.append("")
 
-    warnings = ["Web results are leads. Review product pages and verify price, stock, shipping, tax, and required EWG records before treating any result as an alternative."]
+    warnings = [
+        "Web results are leads. Review product pages and verify price, stock, shipping, tax, and required EWG records before treating any result as an alternative."
+    ]
     return "\n".join(lines).rstrip() + "\n", warnings

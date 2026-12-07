@@ -1,0 +1,234 @@
+"""Regression tests for the research pipeline.
+
+These tests use small fixtures and do not make network requests.  Live retailer
+adapters are exercised separately by running the app.
+"""
+
+from __future__ import annotations
+
+import base64
+import sys
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+import web_research as wr
+
+try:
+    import wishlist_app as wa
+except Exception:  # Tkinter is unavailable on some headless test machines.
+    wa = None
+
+
+class LinkExtractionTests(unittest.TestCase):
+    def test_skips_need_research_and_reference_links(self):
+        markdown = """## need research
+- ef camera lenses
+
+## bathroom
+- [floss](https://www.target.com/p/-/A-1) — $9.99 ([alternate](https://www.iherb.com/c/attitude))
+- https://www.walmart.com/ip/2
+"""
+        entries = wr.extract_product_links(markdown)
+        self.assertEqual(
+            [entry["url"] for entry in entries],
+            ["https://www.target.com/p/-/A-1", "https://www.walmart.com/ip/2"],
+        )
+        self.assertEqual(entries[0]["section"], "bathroom")
+
+    def test_plain_url_list(self):
+        entries = wr.extract_product_links("https://a.example/1\nhttps://b.example/2\n")
+        self.assertEqual(
+            [entry["url"] for entry in entries],
+            ["https://a.example/1", "https://b.example/2"],
+        )
+
+    def test_keeps_multiple_products_but_skips_labeled_references(self):
+        entries = wr.extract_product_links(
+            "- [A](https://a.example/1) and [B](https://b.example/2) "
+            "([alternate retailer](https://c.example/3))"
+        )
+        self.assertEqual(
+            [entry["url"] for entry in entries],
+            ["https://a.example/1", "https://b.example/2"],
+        )
+
+
+class SearchResultTests(unittest.TestCase):
+    def test_rejects_unrelated_filler_results(self):
+        self.assertFalse(
+            wr._result_relevant(
+                "site:etsy.com hand carved mountain incense box",
+                "Hand - Wikipedia",
+                "The terminal part of the vertebrate forelimb.",
+                "https://en.wikipedia.org/wiki/Hand",
+            )
+        )
+
+    def test_rejects_wrong_domain_for_site_query(self):
+        self.assertFalse(
+            wr._result_relevant(
+                "site:ebay.com camera microphone 267823592825",
+                "Free Webcam Test Online",
+                "Test your camera and microphone.",
+                "https://webcam.org/test/",
+            )
+        )
+
+    def test_accepts_exact_product_result(self):
+        self.assertTrue(
+            wr._result_relevant(
+                "ATTITUDE Sensitive Natural Unscented Deodorant 2.64 oz",
+                "ATTITUDE Sensitive Natural Unscented Deodorant, 2.64 oz",
+                "Aluminum free deodorant.",
+                "https://www.walmart.com/ip/ATTITUDE-Sensitive-Natural-Unscented-Deodorant/20039221814",
+            )
+        )
+
+    def test_decodes_bing_redirect(self):
+        token = base64.urlsafe_b64encode(b"https://www.walmart.com/ip/20039221814").decode().rstrip("=")
+        redirect = f"https://www.bing.com/ck/a?u=a1{token}&x=1"
+        self.assertEqual(
+            wr._decode_bing_redirect(redirect),
+            "https://www.walmart.com/ip/20039221814",
+        )
+
+
+class ProductParsingTests(unittest.TestCase):
+    def test_jsonld_price_and_availability(self):
+        document = """
+        <html><head>
+        <meta property="og:title" content="Wein MRB625 1.35V Zinc-Air Battery">
+        <script type="application/ld+json">
+        {"@context":"https://schema.org","@type":"Product","name":"Wein MRB625 1.35V Zinc-Air Battery",
+         "offers":{"@type":"Offer","price":"6.99","priceCurrency":"USD",
+         "availability":"https://schema.org/InStock"}}
+        </script>
+        </head></html>
+        """
+        parser = wr._ProductPageParser()
+        parser.feed(document)
+        parser.close()
+        data = wr._extract_jsonld(parser, "Wein MRB625 1.35V Zinc-Air Battery")
+        self.assertEqual(data["price"], "$6.99 USD")
+        self.assertEqual(data["price_value"], "6.99")
+        self.assertIn("In stock", data["availability"])
+
+
+@unittest.skipIf(wa is None, "Tkinter is unavailable")
+class OutputCleanupTests(unittest.TestCase):
+    def test_removes_preface_and_placeholder_bullets(self):
+        output = wa.clean_model_markdown(
+            "Based on my research, here is the updated Markdown document.\n\n"
+            "## bathroom\n\n"
+            "- [floss](https://www.target.com/p/-/A-1) — $9.99\n"
+            "  - Same product from another source: not verified\n"
+            "  - Cheaper alternative: not verified\n"
+        )
+        self.assertTrue(output.startswith("## bathroom"))
+        self.assertNotIn("not verified", output)
+        self.assertIn("https://www.target.com/p/-/A-1", output)
+
+    def test_repairs_original_line_with_verified_price(self):
+        evidence = [
+            {
+                "url": "https://www.target.com/p/-/A-1",
+                "price_value": "10.59",
+                "price": "$10.59",
+                "availability": "In stock for shipping (page data)",
+                "delivered_estimate": {
+                    "item_price": 10.59,
+                    "tax": 1.11,
+                    "shipping": 5.99,
+                    "shipping_note": "estimated $5.99 standard shipping",
+                    "delivered_total": 17.69,
+                },
+            }
+        ]
+        output = wa.repair_original_entries(
+            "## bathroom\n\n- [floss](https://www.target.com/p/-/A-1) — $9.99 (supplied price; unverified)\n",
+            evidence,
+            10.5,
+        )
+        self.assertIn("$10.59 -> $17.69 delivered", output)
+        self.assertNotIn("supplied price", output)
+
+    def test_quantity_is_multiplied_in_delivered_total(self):
+        self.assertEqual(wa.quantity_from_name("light stand X 2"), 2)
+        self.assertEqual(wa.quantity_from_name("2x widget"), 2)
+        evidence = [
+            {
+                "url": "https://www.smallrig.com/RT190-Reversible-Portable-Studio-Light-Support-5475.html",
+                "price_value": "34.99",
+                "currency": "USD",
+                "quantity": 2,
+                "availability": "In stock (page data)",
+                "delivered_estimate": {
+                    "item_price": 34.99,
+                    "subtotal": 69.98,
+                    "tax": 7.35,
+                    "shipping": 0.0,
+                    "shipping_note": "free standard shipping on $35+",
+                    "delivered_total": 77.33,
+                },
+            }
+        ]
+        output = wa.repair_original_entries(
+            "- [light stand X 2](https://www.smallrig.com/RT190-Reversible-Portable-Studio-Light-Support-5475.html) — $34.99",
+            evidence,
+            10.5,
+        )
+        self.assertIn("$34.99 each -> $77.33 delivered", output)
+        self.assertIn("2 units", output)
+
+    def test_section_total_uses_cheapest_option_per_product(self):
+        markdown = (
+            "## bathroom\n\n"
+            "- [a](https://a.example/1) — $1.00 -> $10.00 delivered\n"
+            "  - Same product from another source: [b](https://b.example/2) — $1.00 -> $8.00 delivered\n"
+            "- [c](https://c.example/3) — $1.00 -> $20.00 delivered\n"
+        )
+        output = wa.add_section_totals(markdown)
+        self.assertIn("## bathroom — $28.00 total", output)
+
+    def test_repair_options_keeps_only_cheaper_same_and_alternative(self):
+        markdown = (
+            "## bathroom\n\n"
+            "- [a](https://a.example/1) — $1.00 -> $10.00 delivered\n"
+            "  - Same product from another source: [expensive](https://b.example/2) — $1.00 -> $12.00 delivered\n"
+            "  - Same product from another source: [cheap](https://c.example/3) — $1.00 -> $9.00 delivered\n"
+            "  - Cheaper alternative: [alt](https://d.example/4) — $1.00 -> $7.00 delivered\n"
+        )
+        output = wa.repair_options(markdown, 10.5, "60646")
+        self.assertIn("cheap", output)
+        self.assertIn("alt", output)
+        self.assertNotIn("expensive", output)
+        self.assertEqual(output.count("Same product from another source"), 1)
+        self.assertEqual(output.count("Cheaper alternative"), 1)
+
+    def test_brand_match_avoids_cross_brand_same_product(self):
+        self.assertTrue(
+            wa._brand_match(
+                "ATTITUDE Sensitive Natural Unscented Deodorant",
+                "ATTITUDE Sensitive Natural Deodorant Unscented",
+            )
+        )
+        self.assertFalse(
+            wa._brand_match(
+                "ATTITUDE Sensitive Natural Unscented Deodorant",
+                "Tom's of Maine Unscented Natural Deodorant",
+            )
+        )
+
+    def test_delivered_estimate_uses_retailer_shipping(self):
+        estimate = wa.delivered_estimate("https://www.target.com/p/-/A-1", 10.59, 10.5)
+        self.assertEqual(estimate["delivered_total"], 17.69)
+        self.assertEqual(estimate["shipping"], 5.99)
+
+        amazon = wa.delivered_estimate("https://www.amazon.com/dp/B0GYB2V3RC", 10.99, 10.5)
+        self.assertEqual(amazon["shipping"], 6.99)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -31,6 +31,8 @@ jobs:
           sudo apt-get install -y python3-tk
       - name: Install packager
         run: python -m pip install -r requirements-build.txt
+      - name: Run regression tests
+        run: python -m unittest discover -s tests -v
       - name: Configure update repository
         shell: python
         run: |

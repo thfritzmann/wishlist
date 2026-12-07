@@ -5,9 +5,11 @@ Wishlist Researcher is a small desktop app for Windows and Linux. Paste or open 
 ## What it does
 
 - Accepts pasted URLs and Markdown, plain-text, or CSV lists of links. It uses nearby labels for names and infers a name from the product page when a link has no label. A separate entry is created for every in-scope URL.
-- Offers public web searches without an API key, with product-page structured price and availability data when published by the retailer.
-- Optionally uses OpenAI web search or NVIDIA Nemotron with app-provided web-search and product-page tools for automated research and complete Markdown drafting.
+- Offers public web searches without an API key, with retailer-specific price and stock extraction for Target, Walmart, and Amazon plus structured page data for other retailers.
+- Adds a delivered-total sum to each section heading and, for each product, up to two verified cheaper options: an exact same product (used or refurbished allowed) and a different alternative product, both with tax and shipping calculated.
+- Optionally uses OpenAI web search or NVIDIA Nemotron with app-provided web-search, Bing Shopping, product-page, and cheaper-option tools for automated research and complete Markdown drafting.
 - Starts with the wishlist pipeline in the app and lets you edit and save it locally.
+- Pre-fetches each original product page before automated drafting, so verified prices and stock are written even when the model's draft is incomplete.
 - Keeps input Markdown separate from the generated result.
 - Checks that every supplied product URL remains on a top-level product entry and flags search-result links or empty “no alternative” bullets.
 - Exports updated Markdown after review.
@@ -15,11 +17,11 @@ Wishlist Researcher is a small desktop app for Windows and Linux. Paste or open 
 
 ## Requirements
 
-No API key is required for **Public web search** mode. It searches DuckDuckGo's HTML results and reads structured product data from the original product pages when available. Results are research leads, not verified offers: confirm the product match, current price, stock, shipping, tax, and any EWG Verified record at the source before using them. Public search can be throttled, and some retailers block page requests.
+No API key is required for **Public web search** mode. It searches DuckDuckGo's non-JavaScript results, falls back to Bing when DuckDuckGo rate-limits a run, compares merchant offers from Bing Shopping, and reads structured product data from the original product pages. Target, Walmart, and Amazon have dedicated price/stock readers; other retailers are read through JSON-LD and Open Graph data, with a read-only Jina Reader fallback for pages that block direct requests. Results are research leads, not verified offers: confirm the product match, current price, stock, shipping, tax, and any EWG Verified record at the source before using them. Public search can be throttled, and some retailers (notably Etsy and eBay) block automated page requests.
 
 For automated research and complete Markdown drafting, select **Automated research (OpenAI API)** and enter an OpenAI API key or set `OPENAI_API_KEY` before launching. The key is kept only in memory for that run and is not written to settings. API requests and model usage are billed to the API account separately from ChatGPT subscriptions. The app itself is free and open source.
 
-To use NVIDIA, first select **Automated research (NVIDIA Nemotron)**, then enter an NVIDIA API key or set `NVIDIA_API_KEY` before launching. The default model is `nvidia/nemotron-3.5-super-vl-120b-a12b`. Use **Test NVIDIA key** to check that the selected model accepts the key and responds. Nemotron can call the app's DuckDuckGo web-search and public product-page inspection tools while it researches, then draft the Markdown. NVIDIA endpoint availability, quotas, and trial terms depend on your NVIDIA account; NVIDIA states trial prompts and responses may be recorded. API keys are used only in memory for a run and are never saved in app settings. The model field can be changed to another NVIDIA-hosted model that supports tool calling.
+To use NVIDIA, first select **Automated research (NVIDIA Nemotron)**, then enter an NVIDIA API key or set `NVIDIA_API_KEY` before launching. The default model is `nvidia/nemotron-3.5-super-vl-120b-a12b`. Use **Test NVIDIA key** to check that the selected model accepts the key and responds. Nemotron can call the app's DuckDuckGo/Bing web-search, Bing Shopping, public product-page inspection, and cheaper-option tools while it researches, then draft the Markdown. NVIDIA endpoint availability, quotas, and trial terms depend on your NVIDIA account; NVIDIA states trial prompts and responses may be recorded. API keys are used only in memory for a run and are never saved in app settings. The model field can be changed to another NVIDIA-hosted model that supports tool calling.
 
 **Public web search (no API key)** does not call an AI model. Its method description and completion status say this explicitly. Select OpenAI or NVIDIA Nemotron to use an AI model; the **Test connection** button checks the currently selected provider.
 
@@ -39,6 +41,12 @@ python3 wishlist_app.py
 
 The runtime uses Python's standard library. `requirements-build.txt` is only needed to package a desktop release.
 
+Run the regression tests with:
+
+```bash
+python -m unittest discover -s tests -v
+```
+
 ## Build locally
 
 ```bash
@@ -56,7 +64,7 @@ The update checker reads public GitHub Releases. A GitHub repository must be cre
 
 ## Research review
 
-Web search and model results can be incomplete or stale. No-key mode exports research notes, not a completed wishlist; edit and verify the listings before marking the output as final Markdown. The output checks catch common formatting and link problems but cannot prove a product's live stock, exact price, EWG status, or compatibility. Review product pages and checkout totals before purchase.
+Web search and model results can be incomplete or stale. Automated modes pre-fetch original product pages, rewrite their price/stock lines from that evidence, keep only cheaper verified options, and add each section's delivered-total sum to its heading. Alternatives still depend on live search and should be checked; if no cheaper verified listing exists for a product, the app omits that bullet rather than inventing one. No-key mode exports research notes, not a completed wishlist; edit and verify the listings before marking the output as final Markdown. The output checks catch common formatting and link problems but cannot prove a product's live stock, exact price, EWG status, or compatibility. Review product pages and checkout totals before purchase.
 
 ## License
 
