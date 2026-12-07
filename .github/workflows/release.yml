@@ -4,9 +4,19 @@ on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to release, for example 0.6.0"
+        required: true
+        type: string
 
 permissions:
   contents: write
+
+env:
+  RELEASE_TAG: ${{ inputs.version && format('v{0}', inputs.version) || github.ref_name }}
+  RELEASE_VERSION: ${{ inputs.version || github.ref_name }}
 
 jobs:
   build:
@@ -42,7 +52,7 @@ jobs:
               f'UPDATE_REPOSITORY = "{os.environ["GITHUB_REPOSITORY"]}"\n',
               encoding="utf-8",
           )
-          Path("VERSION").write_text(os.environ["GITHUB_REF_NAME"].lstrip("v"), encoding="utf-8")
+          Path("VERSION").write_text(os.environ["RELEASE_VERSION"].lstrip("v"), encoding="utf-8")
       - name: Build Windows executable
         if: runner.os == 'Windows'
         run: pyinstaller --noconfirm --clean --onefile --windowed --name WishlistResearcher --add-data "VERSION;." --add-data "research_pipeline.md;." wishlist_app.py
@@ -79,8 +89,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if gh release view "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
-            gh release upload "${GITHUB_REF_NAME}" release-assets/* --clobber --repo "${GITHUB_REPOSITORY}"
+          if gh release view "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "${RELEASE_TAG}" release-assets/* --clobber --repo "${GITHUB_REPOSITORY}"
           else
-            gh release create "${GITHUB_REF_NAME}" release-assets/* --generate-notes --repo "${GITHUB_REPOSITORY}"
+            gh release create "${RELEASE_TAG}" release-assets/* --generate-notes --repo "${GITHUB_REPOSITORY}"
           fi
