@@ -4,12 +4,38 @@ This is the active version-history document for Wishlist Researcher. It records
 each released version, the user-visible changes, and the research pipeline used
 by that version.
 
-- Current version: **0.11.0**
+- Current version: **2.0.0**
 - Current pipeline: [research_pipeline.md](research_pipeline.md)
 - Pipeline snapshots: [docs/pipelines](docs/pipelines)
 - Improvement recommendations: [RECOMMENDATIONS.md](RECOMMENDATIONS.md)
 
 ## Version history
+
+### v2.0.0 — 2026-12-08
+
+**Changes**
+
+- Update to version 2.0.0 with secrets management using Windows Credential Manager,
+  price history charts, Telegram notifications, Joplin integration, and improved
+  alternate product finding.
+- Implement secrets management via `keyring` and `cmdkey` for storing SerpAPI key
+  and other API secrets.
+- Add price history storage and dynamic charts tab for each product's price over time.
+- Implement Telegram bot notifications for price drops and app updates.
+- Publish research results to Joplin notebook "02 notes" with versioned notes.
+- Enhance product matching to support GTIN/UPC/MPN and fallback to title similarity.
+- Integrate EWG public records for product safety information.
+- Add support for multiple retailer APIs including Amazon PA-API, eBay Browse API,
+  Walmart API, Best Buy API, Etsy API, B&H API, iHerb API, Back Market, Swappa,
+  Poshmark, Mercari, Whatnet where available.
+- Implement alternate product finding: for each product, find one exact same product
+  from another source (used/refurbished allowed) and one cheaper alternative product.
+- Sort products within each section by delivered total from least to most expensive.
+- Update installer and signing process; code signing deferred.
+- Cache retention set to 90 days.
+- Fix local research batching and Windows installer issues from v0.11.0.
+
+**Pipeline snapshot:** [docs/pipelines/v2.0.0.md](docs/pipelines/v2.0.0.md)
 
 ### v0.11.0 — 2026-12-08
 
@@ -111,14 +137,14 @@ by that version.
 - Keeps only options whose delivered total—item price plus tax plus shipping—is
   lower than the original product's delivered total.
 - Adds a per-user Windows installer (`WishlistResearcher-setup.exe`) that
-  installs to `%LOCALAPPDATA%\Programs\WishlistResearcher` without administrator
+  installs to `%LOCALAPPDATA\Programs\WishlistResearcher` without administrator
   rights.
 - Makes the Windows updater recoverable and logged:
   - waits for the old process to exit,
   - removes the Mark-of-the-Web block,
   - verifies the new process stays running,
   - restores and relaunches the previous version if the new one exits,
-  - writes a log to `%APPDATA%\WishlistResearcher\update.log`.
+  - writes a log to `%APPDATA\WishlistResearcher\update.log`.
 - Adds a **Get installer** button that opens the latest release page, so a
   failed self-update has a recovery path.
 - Adds section-total and two-option regression tests.
@@ -148,7 +174,7 @@ by that version.
 This version was folded into v0.6.0 and was not published as a separate release.
 It introduced the verified original-page preflight, retailer-specific price
 extraction, deterministic original-line repair, and removal of model prefaces
-and “not verified” placeholder bullets.
+and "not verified" placeholder bullets.
 
 **Pipeline snapshot:** same rules as [docs/pipelines/v0.4.0.md](docs/pipelines/v0.4.0.md)
 
@@ -199,8 +225,8 @@ When preparing a release:
 1. Update `VERSION` and `APP_VERSION`.
 2. Copy the current `research_pipeline.md` to
    `docs/pipelines/vX.Y.Z.md`.
-3. Add a new version section at the top of this file with the date, changes, and
-   pipeline link.
+3. Add a new version section at the top of this file with the date, changes,
+   and pipeline link.
 4. Update [RECOMMENDATIONS.md](RECOMMENDATIONS.md) if a new data source or
    distribution method is added.
 5. Run `python -m unittest discover -s tests -v`.
