@@ -10,6 +10,7 @@ Wishlist Researcher is a small desktop app for Windows and Linux. Paste or open 
 - Sorts products within each section from the cheapest verified delivered total to the most expensive.
 - Automatically fills missing cheaper options even when the model does not call the research tool.
 - Publishes the current Markdown to Joplin Desktop with versioned note titles and no tags.
+- Supports local OpenAI-compatible models, including LM Studio, with model discovery and local tool calling.
 - Optionally uses OpenAI web search or NVIDIA Nemotron with app-provided web-search, Bing Shopping, product-page, and cheaper-option tools for automated research and complete Markdown drafting.
 - Starts with the wishlist pipeline in the app and lets you edit and save it locally.
 - Pre-fetches each original product page before automated drafting, so verified prices and stock are written even when the model's draft is incomplete.
@@ -35,6 +36,29 @@ The app starts with ZIP code `60646`, a 10.5% estimated tax rate, and Chicago, I
 Download `WishlistResearcher-setup.exe` from the latest release. The installer is per-user, does not require administrator rights, and installs to `%LOCALAPPDATA%\Programs\WishlistResearcher`. It also creates Start Menu and optional desktop shortcuts and an uninstall entry.
 
 If a self-update fails, use **Get installer** in the app footer to open the latest release page. Update logs are written to `%APPDATA%\WishlistResearcher\update.log`.
+
+## Local models (LM Studio)
+
+The **Local / OpenAI-compatible** research method uses a local server's `/v1/models` and `/v1/chat/completions` endpoints. No cloud API key is required; the local API key field is optional.
+
+1. Load your model in LM Studio.
+2. Open the **Developer** tab and start the local server (default port `1234`).
+3. In Wishlist Researcher, select **Local / OpenAI-compatible**.
+4. Leave the base URL at `http://localhost:1234/v1` or enter the host/port for another machine.
+5. Use **List local models**, choose a model, then **Test local model**.
+
+The app uses the same tool-calling research loop as NVIDIA mode. If a local model does not support tools, the app's deterministic preflight, automatic option fill, sorting, and totals still run, but the model cannot call `search_web` or `find_cheaper_options` directly.
+
+### Recommended models for a GTX 1080 Ti (11 GB VRAM)
+
+| Model | Quant | Approx. size | Recommendation |
+| --- | --- | --- | --- |
+| Mellum2.1 12B A2.5B Thinking MTP | Q4_K_S | 7.7 GB | Best overall fit. 2.5B active parameters, tool-trained, fast. Start with 16K context; try 24K–32K if it fits. |
+| Gemma 4 12B Instruct | Q4_K_M | 7.6 GB | Good drafting quality. Dense 12B will be slower than Mellum. Use 8K–16K context. |
+| Qwen2.5-14B-Instruct | Q4_K_M | ~9 GB | Higher-quality tool calling if it fits. Use 4K–8K context and expect slower generation. |
+| Llama 3.1 8B Instruct | Q5_K_M | ~5.7 GB | Fastest fallback; weaker reasoning and tool use. |
+
+Avoid the local **Nemotron 3.5 Super VL 120B** build on 11 GB VRAM: the installed Q4_K_M file is about 71.8 GB. For a 1080 Ti, use Q4 GGUF models, offload as many layers as possible, keep context to what fits, and expect no BF16/tensor-core acceleration.
 
 ## Publish to Joplin
 
@@ -82,7 +106,7 @@ On Linux, use `--add-data "VERSION:."` and omit `--windowed`. Build separately o
 To build the Windows installer after the portable executable exists, install Inno Setup and run:
 
 ```powershell
-$env:APP_VERSION = "0.9.0"
+$env:APP_VERSION = "0.10.0"
 iscc installer\wishlist_researcher.iss
 ```
 
@@ -90,7 +114,7 @@ The installer is written to `dist\WishlistResearcher-setup.exe`.
 
 ## GitHub releases and updates
 
-Push a version tag such as `v0.9.0`, or run the `Build and publish desktop releases` workflow manually with a version input. The release workflow builds the Windows x64 portable executable, the per-user Windows installer, and the Linux x64 binary, creates a SHA-256 manifest, and publishes a GitHub release. In the app's Research tab, enter the repository as `owner/name`, choose **Check for updates**, then **Install update**. The install button appears only when a newer release for the current operating system is available. Keep the app in a folder writable by your account to install updates.
+Push a version tag such as `v0.10.0`, or run the `Build and publish desktop releases` workflow manually with a version input. The release workflow builds the Windows x64 portable executable, the per-user Windows installer, and the Linux x64 binary, creates a SHA-256 manifest, and publishes a GitHub release. In the app's Research tab, enter the repository as `owner/name`, choose **Check for updates**, then **Install update**. The install button appears only when a newer release for the current operating system is available. Keep the app in a folder writable by your account to install updates.
 
 The update checker reads public GitHub Releases. A GitHub repository must be created and the source pushed before release checking can work. Windows updates remove the downloaded file's Mark-of-the-Web block, verify that the new process stays running, and roll back to the previous version if it exits. Updates are logged to `%APPDATA%\WishlistResearcher\update.log`.
 

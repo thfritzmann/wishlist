@@ -31,11 +31,13 @@ from web_research import (
 
 
 APP_NAME = "Wishlist Researcher"
-APP_VERSION = "0.9.0"
+APP_VERSION = "0.10.0"
 MODE_WEB = "Public web search (no API key)"
+MODE_LOCAL = "Local / OpenAI-compatible"
 MODE_OPENAI = "Automated research (OpenAI API)"
 MODE_NVIDIA = "Automated research (NVIDIA Nemotron)"
 NVIDIA_MODEL_DEFAULT = "nvidia/nemotron-3.5-super-vl-120b-a12b"
+LOCAL_BASE_URL_DEFAULT = "http://localhost:1234/v1"
 JOPLIN_DEFAULT_URL = "http://127.0.0.1:41184"
 JOPLIN_DEFAULT_NOTEBOOK = "02 notes"
 try:
@@ -921,7 +923,30 @@ def run_research(
     return add_section_totals(sort_section_products(repaired))
 
 
-def test_provider_connection(provider: str, api_key: str, model: str) -> str:
+def local_list_models(base_url: str, api_key: str = "") -> list[str]:
+    base_url = base_url.strip().rstrip("/")
+    if not re.match(r"https?://", base_url, re.IGNORECASE):
+        raise ValueError("Local base URL must start with http:// or https://.")
+    request = urllib.request.Request(
+        base_url + "/models",
+        headers={
+            "Authorization": f"Bearer {api_key.strip() or 'lm-studio'}",
+            "Accept": "application/json",
+            "User-Agent": APP_NAME,
+        },
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=20) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace")[:500]
+        raise RuntimeError(f"Local server returned HTTP {exc.code}: {detail}") from exc
+    except (urllib.error.URLError, TimeoutError) as exc:
+        raise RuntimeError(f"Could not reach the local model server: {exc}") from exc
+    return [str(item["id"]) for item in payload.get("data", []) if item.get("id")]
+
+
+def test_provider_connection(provider: str, api_key: str, model: str, base_url: str = "") -> str:
     """Send a tiny, product-free request to verify the selected AI endpoint and model."""
     if provider == MODE_OPENAI:
         request_body = {
@@ -940,16 +965,37 @@ def test_provider_connection(provider: str, api_key: str, model: str) -> str:
             "stream": False,
         }
         endpoint = "https://integrate.api.nvidia.com/v1/chat/completions"
+    elif provider == MODE_LOCAL:
+        base_url = base_url.strip().rstrip("/")
+        if not re.match(r"https?://", base_url, re.IGNORECASE):
+            raise ValueError("Local base URL must start with http:// or https://.")
+        if not model:
+            models = local_list_models(base_url, api_key)
+            if not models:
+                raise RuntimeError("The local server returned no models. Load a model in LM Studio first.")
+            model = models[0]
+        request_body = {
+            "model": model,
+            "messages": [{"role": "user", "content": "Reply with OK."}],
+            "max_tokens": 16,
+            "temperature": 0.1,
+            "stream": False,
+        }
+        endpoint = base_url + "/chat/completions"
     else:
-        raise ValueError("Choose OpenAI or NVIDIA Nemotron before testing a key.")
+        raise ValueError("Choose Local, OpenAI, or NVIDIA Nemotron before testing a connection.")
 
     request = urllib.request.Request(
         endpoint,
         data=json.dumps(request_body).encode("utf-8"),
-        headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json", "Accept": "application/json"},
+        headers={
+            "Authorization": f"Bearer {api_key.strip() or 'lm-studio'}",
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        },
         method="POST",
     )
-    provider_name = "OpenAI" if provider == MODE_OPENAI else "NVIDIA"
+    provider_name = "OpenAI" if provider == MODE_OPENAI else "NVIDIA" if provider == MODE_NVIDIA else "Local model server"
     try:
         with urllib.request.urlopen(request, timeout=60) as response:
             payload = json.loads(response.read().decode("utf-8"))
@@ -1327,7 +1373,7 @@ def nvidia_tool_result(
         return json.dumps({"error": str(exc)[:240]}, ensure_ascii=False)
 
 
-def run_nvidia_research(
+def _run_chat_research(
     api_key: str,
     model: str,
     zipcode: str,
@@ -1336,6 +1382,12 @@ def run_nvidia_research(
     pipeline: str,
     markdown: str,
     progress=None,
+    *,
+    endpoint: str,
+    provider_label: str,
+    request_options: dict,
+    include_parallel_tools: bool = True,
+    system_role: str = "developer",
 ) -> str:
     entries = extract_product_links(markdown)
     if not entries:
@@ -1387,33 +1439,34 @@ def run_nvidia_research(
         "<product_link_list>\n" + markdown + "\n</product_link_list>"
     )
     messages = [
-        {"role": "developer", "content": SYSTEM_RULES + pipeline},
+        {"role": system_role, "content": SYSTEM_RULES + pipeline},
         {"role": "user", "content": input_text},
     ]
     product_count = len(entries)
     tool_budget = min(240, max(24, product_count * 4))
     calls_used = 0
-    endpoint = "https://integrate.api.nvidia.com/v1/chat/completions"
 
     for round_number in range(tool_budget + 3):
         if progress:
-            progress(f"NVIDIA research step {round_number + 1}; web tools used {calls_used}/{tool_budget}")
+            progress(f"{provider_label} research step {round_number + 1}; web tools used {calls_used}/{tool_budget}")
         request_body = {
-            "model": model or NVIDIA_MODEL_DEFAULT,
+            "model": model,
             "messages": messages,
             "tools": NVIDIA_TOOLS,
             "tool_choice": "none" if calls_used >= tool_budget else "auto",
-            "parallel_tool_calls": True,
-            "temperature": 0.7,
-            "top_p": 0.95,
-            "max_tokens": 30000,
             "stream": False,
-            "chat_template_kwargs": {"enable_thinking": True},
+            **request_options,
         }
+        if include_parallel_tools:
+            request_body["parallel_tool_calls"] = True
         req = urllib.request.Request(
             endpoint,
             data=json.dumps(request_body).encode("utf-8"),
-            headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json", "Accept": "application/json"},
+            headers={
+                "Authorization": f"Bearer {api_key.strip() or 'lm-studio'}",
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+            },
             method="POST",
         )
         try:
@@ -1421,19 +1474,19 @@ def run_nvidia_research(
                 payload = json.loads(response.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
             detail = exc.read().decode("utf-8", errors="replace")[:1200]
-            raise RuntimeError(f"NVIDIA research request failed (HTTP {exc.code}): {detail}") from exc
+            raise RuntimeError(f"{provider_label} research request failed (HTTP {exc.code}): {detail}") from exc
         choices = payload.get("choices", [])
         if not choices:
-            raise RuntimeError("NVIDIA returned no response choices.")
+            raise RuntimeError(f"{provider_label} returned no response choices.")
         message = choices[0].get("message") or {}
         tool_calls = message.get("tool_calls") or []
         if not tool_calls:
             if choices[0].get("finish_reason") == "length":
-                raise ValueError("NVIDIA reached the output limit before finishing the Markdown. Try a shorter link list.")
+                raise ValueError(f"{provider_label} reached the output limit before finishing the Markdown. Try a shorter link list.")
             answer = message.get("content")
             if not isinstance(answer, str) or not answer.strip():
                 reason = choices[0].get("finish_reason", "unknown")
-                raise ValueError(f"NVIDIA returned no Markdown output (finish reason: {reason}). Try again or reduce the link list size.")
+                raise ValueError(f"{provider_label} returned no Markdown output (finish reason: {reason}). Try again or reduce the link list size.")
             repaired = repair_original_entries(clean_model_markdown(answer), evidence, tax_float)
             repaired = auto_fill_cheaper_options(repaired, evidence, tax_float, zipcode, progress=progress)
             repaired = repair_options(repaired, tax_float, zipcode)
@@ -1452,7 +1505,7 @@ def run_nvidia_research(
             else:
                 if progress:
                     action = "searching the web" if function.get("name") == "search_web" else "inspecting a product page"
-                    progress(f"NVIDIA Nemotron is {action} · tool {calls_used + 1}/{tool_budget}")
+                    progress(f"{provider_label} is {action} · tool {calls_used + 1}/{tool_budget}")
                 result = nvidia_tool_result(
                     str(function.get("name", "")),
                     str(function.get("arguments", "{}")),
@@ -1462,7 +1515,77 @@ def run_nvidia_research(
                 calls_used += 1
             messages.append({"role": "tool", "tool_call_id": call_id, "content": result})
 
-    raise RuntimeError("NVIDIA research exceeded its tool-call budget without returning final Markdown. Try a shorter list.")
+    raise RuntimeError(
+        f"{provider_label} research exceeded its tool-call budget without returning final Markdown. Try a shorter list."
+    )
+
+
+def run_nvidia_research(
+    api_key: str,
+    model: str,
+    zipcode: str,
+    tax_rate: str,
+    location: str,
+    pipeline: str,
+    markdown: str,
+    progress=None,
+) -> str:
+    return _run_chat_research(
+        api_key,
+        model or NVIDIA_MODEL_DEFAULT,
+        zipcode,
+        tax_rate,
+        location,
+        pipeline,
+        markdown,
+        progress=progress,
+        endpoint="https://integrate.api.nvidia.com/v1/chat/completions",
+        provider_label="NVIDIA Nemotron",
+        request_options={
+            "temperature": 0.7,
+            "top_p": 0.95,
+            "max_tokens": 30000,
+            "chat_template_kwargs": {"enable_thinking": True},
+        },
+        include_parallel_tools=True,
+    )
+
+
+def run_local_research(
+    api_key: str,
+    model: str,
+    base_url: str,
+    zipcode: str,
+    tax_rate: str,
+    location: str,
+    pipeline: str,
+    markdown: str,
+    progress=None,
+) -> str:
+    if not model.strip():
+        raise ValueError("Select a local model before starting research.")
+    base_url = base_url.strip().rstrip("/")
+    if not re.match(r"https?://", base_url, re.IGNORECASE):
+        raise ValueError("Local base URL must start with http:// or https://.")
+    return _run_chat_research(
+        api_key,
+        model.strip(),
+        zipcode,
+        tax_rate,
+        location,
+        pipeline,
+        markdown,
+        progress=progress,
+        endpoint=base_url + "/chat/completions",
+        provider_label="Local model",
+        request_options={
+            "temperature": 0.6,
+            "top_p": 0.95,
+            "max_tokens": 12000,
+        },
+        include_parallel_tools=False,
+        system_role="system",
+    )
 
 
 def system_asset_name() -> str:
@@ -1759,21 +1882,27 @@ class WishlistApp:
         default_mode = (
             MODE_OPENAI if os.environ.get("OPENAI_API_KEY", "").strip()
             else MODE_NVIDIA if os.environ.get("NVIDIA_API_KEY", "").strip()
+            else MODE_LOCAL if self.settings.get("local_model")
             else MODE_WEB
         )
         self.research_method_var = tk.StringVar(
-            value=saved_mode if saved_mode in {MODE_WEB, MODE_OPENAI, MODE_NVIDIA} else default_mode
+            value=saved_mode if saved_mode in {MODE_WEB, MODE_LOCAL, MODE_OPENAI, MODE_NVIDIA} else default_mode
         )
         self._active_provider = self.research_method_var.get()
         self._provider_api_keys = {
             MODE_OPENAI: os.environ.get("OPENAI_API_KEY", ""),
             MODE_NVIDIA: os.environ.get("NVIDIA_API_KEY", ""),
+            MODE_LOCAL: self.settings.get("local_api_key", os.environ.get("LOCAL_API_KEY", "")),
             MODE_WEB: "",
         }
         self._provider_models = {
             MODE_OPENAI: self.settings.get("openai_model", self.settings.get("model", "gpt-6.2-astra")),
             MODE_NVIDIA: self.settings.get("nvidia_model", NVIDIA_MODEL_DEFAULT),
+            MODE_LOCAL: self.settings.get("local_model", os.environ.get("LOCAL_MODEL", "")),
         }
+        self.local_base_url_var = tk.StringVar(
+            value=self.settings.get("local_base_url", LOCAL_BASE_URL_DEFAULT)
+        )
         self.joplin_url_var = tk.StringVar(
             value=self.settings.get("joplin_url", JOPLIN_DEFAULT_URL)
         )
@@ -1849,13 +1978,17 @@ class WishlistApp:
         settings = ttk.LabelFrame(self.research_tab, text="Research settings", padding=10)
         settings.pack(fill="x", pady=(0, 10))
         self.api_key_var = tk.StringVar(value=self._provider_api_keys.get(self._active_provider, ""))
-        self.model_var = tk.StringVar(value=self._provider_models.get(self._active_provider, NVIDIA_MODEL_DEFAULT))
+        self.model_var = tk.StringVar(value=self._provider_models.get(self._active_provider, ""))
 
         row_method = ttk.Frame(settings)
         row_method.pack(fill="x", pady=(0, 7))
         ttk.Label(row_method, text="Research method", style="Card.TLabel", width=22).pack(side="left")
         self.research_method_combo = ttk.Combobox(
-            row_method, textvariable=self.research_method_var, values=(MODE_WEB, MODE_OPENAI, MODE_NVIDIA), state="readonly", width=40
+            row_method,
+            textvariable=self.research_method_var,
+            values=(MODE_WEB, MODE_LOCAL, MODE_OPENAI, MODE_NVIDIA),
+            state="readonly",
+            width=40,
         )
         self.research_method_combo.pack(side="left")
         self.method_description = ttk.Label(row_method, text="", style="Sub.TLabel", wraplength=430)
@@ -1874,8 +2007,18 @@ class WishlistApp:
         row_model = ttk.Frame(settings)
         row_model.pack(fill="x", pady=(0, 7))
         ttk.Label(row_model, text="Model", style="Card.TLabel", width=22).pack(side="left")
-        self.model_entry = ttk.Entry(row_model, textvariable=self.model_var)
+        self.model_entry = ttk.Combobox(row_model, textvariable=self.model_var, values=[])
         self.model_entry.pack(side="left", fill="x", expand=True)
+        self.local_models_button = ttk.Button(
+            row_model, text="List local models", command=self.load_local_models
+        )
+        self.local_models_button.pack(side="left", padx=(8, 0))
+
+        row_local = ttk.Frame(settings)
+        row_local.pack(fill="x", pady=(0, 7))
+        ttk.Label(row_local, text="Local base URL", style="Card.TLabel", width=22).pack(side="left")
+        self.local_base_url_entry = ttk.Entry(row_local, textvariable=self.local_base_url_var)
+        self.local_base_url_entry.pack(side="left", fill="x", expand=True)
         self.zip_var = tk.StringVar(value=self.settings.get("zipcode", "60646"))
         self.tax_var = tk.StringVar(value=self.settings.get("tax_rate", "10.5"))
         self.location_var = tk.StringVar(value=self.settings.get("location", "Chicago, Illinois"))
@@ -2047,23 +2190,39 @@ class WishlistApp:
 
     def _update_provider_fields(self) -> None:
         provider = self.research_method_var.get()
-        if provider == MODE_OPENAI:
+        if provider == MODE_LOCAL:
+            self.api_key_label.configure(text="Local API key (optional)")
+            self.method_description.configure(
+                text="Uses an OpenAI-compatible Chat Completions server such as LM Studio. No cloud billing."
+            )
+            self.api_key_entry.configure(state="normal")
+            self.model_entry.configure(state="normal")
+            self.local_base_url_entry.configure(state="normal")
+            self.local_models_button.configure(state="normal")
+            self.test_api_button.configure(text="Test local model", state="normal")
+        elif provider == MODE_OPENAI:
             self.api_key_label.configure(text="OpenAI API key (not saved)")
             self.method_description.configure(text="Uses OpenAI web search; OpenAI API billing applies.")
             self.api_key_entry.configure(state="normal")
             self.model_entry.configure(state="normal")
+            self.local_base_url_entry.configure(state="disabled")
+            self.local_models_button.configure(state="disabled")
             self.test_api_button.configure(text="Test OpenAI key", state="normal")
         elif provider == MODE_NVIDIA:
             self.api_key_label.configure(text="NVIDIA API key (not saved)")
             self.method_description.configure(text="Nemotron searches with app web tools; NVIDIA API limits/terms apply.")
             self.api_key_entry.configure(state="normal")
             self.model_entry.configure(state="normal")
+            self.local_base_url_entry.configure(state="disabled")
+            self.local_models_button.configure(state="disabled")
             self.test_api_button.configure(text="Test NVIDIA key", state="normal")
         else:
             self.api_key_label.configure(text="API key")
-            self.method_description.configure(text="Public search only; no AI model is called. Select NVIDIA or OpenAI to use a model.")
+            self.method_description.configure(text="Public search only; no AI model is called. Select Local, NVIDIA, or OpenAI to use a model.")
             self.api_key_entry.configure(state="disabled")
             self.model_entry.configure(state="disabled")
+            self.local_base_url_entry.configure(state="disabled")
+            self.local_models_button.configure(state="disabled")
             self.test_api_button.configure(text="Test connection", state="disabled")
 
     def _on_research_method_changed(self, _event=None) -> None:
@@ -2073,8 +2232,26 @@ class WishlistApp:
             self._provider_models[self._active_provider] = self.model_var.get().strip()
         self._active_provider = self.research_method_var.get()
         self.api_key_var.set(self._provider_api_keys.get(self._active_provider, ""))
-        self.model_var.set(self._provider_models.get(self._active_provider, NVIDIA_MODEL_DEFAULT))
+        self.model_var.set(self._provider_models.get(self._active_provider, ""))
         self._update_provider_fields()
+
+    def load_local_models(self) -> None:
+        base_url = self.local_base_url_var.get().strip()
+        if not base_url:
+            messagebox.showwarning("Local URL required", "Enter the local OpenAI-compatible base URL, such as http://localhost:1234/v1.")
+            return
+        self.local_models_button.configure(state="disabled")
+        self.status_var.set("Loading local models…")
+        api_key = self.api_key_var.get().strip()
+
+        def worker() -> None:
+            try:
+                ids = local_list_models(base_url, api_key)
+                self.bus.put(("local_models_loaded", ids))
+            except Exception as exc:
+                self.bus.put(("local_models_error", str(exc)))
+
+        threading.Thread(target=worker, daemon=True).start()
 
     def test_api_connection(self) -> None:
         if self.test_running:
@@ -2084,24 +2261,39 @@ class WishlistApp:
             return
         provider = self.research_method_var.get()
         if provider == MODE_WEB:
-            messagebox.showinfo("Choose an AI provider", "Public web search does not call an AI model. Select NVIDIA Nemotron or OpenAI first.")
+            messagebox.showinfo("Choose an AI provider", "Public web search does not call an AI model. Select Local, NVIDIA Nemotron, or OpenAI first.")
             return
         api_key = self.api_key_var.get().strip()
-        if not api_key:
+        if provider != MODE_LOCAL and not api_key:
             provider_name = "OpenAI" if provider == MODE_OPENAI else "NVIDIA"
             messagebox.showwarning("API key required", f"Enter your {provider_name} API key, then test the connection.")
             return
         model = self.model_var.get().strip()
+        base_url = self.local_base_url_var.get().strip()
+        if provider == MODE_LOCAL and not base_url:
+            messagebox.showwarning("Local URL required", "Enter the local OpenAI-compatible base URL, such as http://localhost:1234/v1.")
+            return
+        if provider == MODE_LOCAL and not model:
+            try:
+                models = local_list_models(base_url, api_key)
+            except Exception as exc:
+                messagebox.showerror("Local models", str(exc))
+                return
+            if not models:
+                messagebox.showwarning("No local models", "The local server returned no models. Load a model in LM Studio first.")
+                return
+            model = models[0]
+            self.model_var.set(model)
         self.test_running = True
         self.test_api_button.configure(state="disabled")
         self.research_method_combo.configure(state="disabled")
         self.api_key_entry.configure(state="disabled")
         self.model_entry.configure(state="disabled")
-        self.status_var.set(f"Testing {provider} key and model connection…")
+        self.status_var.set(f"Testing {provider} connection and model…")
 
         def worker() -> None:
             try:
-                answer = test_provider_connection(provider, api_key, model)
+                answer = test_provider_connection(provider, api_key, model, base_url)
                 self.bus.put(("api_test_done", provider, model, answer))
             except Exception as exc:
                 self.bus.put(("api_test_error", provider, str(exc)))
@@ -2427,6 +2619,9 @@ class WishlistApp:
         self.settings.update({
             "openai_model": self.model_var.get().strip() if self.research_method_var.get() == MODE_OPENAI else self._provider_models.get(MODE_OPENAI, "gpt-6.2-astra"),
             "nvidia_model": self.model_var.get().strip() if self.research_method_var.get() == MODE_NVIDIA else self._provider_models.get(MODE_NVIDIA, NVIDIA_MODEL_DEFAULT),
+            "local_model": self.model_var.get().strip() if self.research_method_var.get() == MODE_LOCAL else self._provider_models.get(MODE_LOCAL, ""),
+            "local_api_key": self.api_key_var.get().strip() if self.research_method_var.get() == MODE_LOCAL else self._provider_api_keys.get(MODE_LOCAL, ""),
+            "local_base_url": self.local_base_url_var.get().strip(),
             "zipcode": self.zip_var.get().strip(),
             "tax_rate": self.tax_var.get().strip(),
             "location": self.location_var.get().strip(),
@@ -2470,6 +2665,8 @@ class WishlistApp:
         method = self.research_method_var.get()
         use_openai = method == MODE_OPENAI
         use_nvidia = method == MODE_NVIDIA
+        use_local = method == MODE_LOCAL
+        model = self.model_var.get().strip()
         if not markdown.strip():
             messagebox.showwarning("No links", "Open a Markdown, text, or CSV link list, or paste product links into the left pane first.")
             return
@@ -2480,6 +2677,13 @@ class WishlistApp:
         if (use_openai or use_nvidia) and not api_key:
             provider = "OpenAI" if use_openai else "NVIDIA"
             messagebox.showwarning("API key required", f"Enter your {provider} API key to run automated product research. The key is used only for this run and is not saved.")
+            return
+        local_base_url = self.local_base_url_var.get().strip()
+        if use_local and not local_base_url:
+            messagebox.showwarning("Local URL required", "Enter the local OpenAI-compatible base URL, such as http://localhost:1234/v1.")
+            return
+        if use_local and not model.strip():
+            messagebox.showwarning("Local model required", "Choose a local model. Use 'List local models' to load the model names from the server.")
             return
         try:
             rate = float(self.tax_var.get().strip())
@@ -2492,7 +2696,6 @@ class WishlistApp:
             messagebox.showwarning("Check ZIP code", "Enter a 5-digit U.S. ZIP code.")
             return
         pipeline = self.pipeline_text.get("1.0", "end-1c").strip()
-        model = self.model_var.get().strip()
         zipcode = self.zip_var.get().strip()
         tax = str(rate)
         location = self.location_var.get().strip()
@@ -2503,6 +2706,8 @@ class WishlistApp:
             self.status_var.set(f"Researching {link_count} product link(s) with automated OpenAI web search. This can take several minutes.")
         elif use_nvidia:
             self.status_var.set(f"Researching {link_count} product link(s) with NVIDIA Nemotron and app web tools.")
+        elif use_local:
+            self.status_var.set(f"Researching {link_count} product link(s) with local model {model}.")
         else:
             self.status_var.set(f"Public web research for {link_count} product link(s); no AI model will be called. Results need review.")
 
@@ -2518,6 +2723,13 @@ class WishlistApp:
                 elif use_nvidia:
                     output = run_nvidia_research(
                         api_key, model, zipcode, tax, location, pipeline, markdown,
+                        progress=lambda status: self.bus.put(("agent_progress", status)),
+                    )
+                    warnings = validate_markdown(markdown, output)
+                    output_mode = "markdown"
+                elif use_local:
+                    output = run_local_research(
+                        api_key, model, local_base_url, zipcode, tax, location, pipeline, markdown,
                         progress=lambda status: self.bus.put(("agent_progress", status)),
                     )
                     warnings = validate_markdown(markdown, output)
@@ -2696,21 +2908,51 @@ class WishlistApp:
                     self.status_var.set(f"Web search progress: {done}/{total} products · {name[:60]}")
                 elif kind == "agent_progress":
                     self.status_var.set(item[1])
+                elif kind == "local_models_loaded":
+                    _, ids = item
+                    self.local_models_button.configure(state="normal")
+                    self.model_entry.configure(values=ids)
+                    if ids and not self.model_var.get().strip():
+                        self.model_var.set(ids[0])
+                    if ids:
+                        self.status_var.set(f"Loaded {len(ids)} local model(s). Choose one in the Model field.")
+                    else:
+                        self.status_var.set("The local server returned no models.")
+                        messagebox.showwarning(
+                            "No local models",
+                            "The local server is reachable but returned no models. Load a model in LM Studio first.",
+                        )
+                elif kind == "local_models_error":
+                    self.local_models_button.configure(state="normal")
+                    self.status_var.set("Could not load local models.")
+                    messagebox.showerror("Local models", item[1])
                 elif kind == "api_test_done":
                     _, provider, model, answer = item
                     self.test_running = False
                     self.research_method_combo.configure(state="readonly")
                     self._update_provider_fields()
-                    provider_name = "NVIDIA Nemotron" if provider == MODE_NVIDIA else "OpenAI"
-                    resolved_model = model or (NVIDIA_MODEL_DEFAULT if provider == MODE_NVIDIA else "gpt-6.2-astra")
+                    provider_name = (
+                        "NVIDIA Nemotron" if provider == MODE_NVIDIA
+                        else "Local model" if provider == MODE_LOCAL
+                        else "OpenAI"
+                    )
+                    resolved_model = model or (
+                        NVIDIA_MODEL_DEFAULT if provider == MODE_NVIDIA
+                        else self.model_var.get().strip() if provider == MODE_LOCAL
+                        else "gpt-6.2-astra"
+                    )
                     self.status_var.set(f"{provider_name} connection confirmed · {resolved_model}")
-                    messagebox.showinfo("Connection successful", f"{provider_name} accepted the API key and the selected model responded.\n\nModel: {resolved_model}\nResponse: {answer}")
+                    messagebox.showinfo("Connection successful", f"{provider_name} accepted the connection and the selected model responded.\n\nModel: {resolved_model}\nResponse: {answer}")
                 elif kind == "api_test_error":
                     _, provider, detail = item
                     self.test_running = False
                     self.research_method_combo.configure(state="readonly")
                     self._update_provider_fields()
-                    provider_name = "NVIDIA" if provider == MODE_NVIDIA else "OpenAI"
+                    provider_name = (
+                        "NVIDIA" if provider == MODE_NVIDIA
+                        else "Local model server" if provider == MODE_LOCAL
+                        else "OpenAI"
+                    )
                     self.status_var.set(f"{provider_name} connection test failed.")
                     messagebox.showerror("Connection failed", detail)
                 elif kind == "joplin_tested":

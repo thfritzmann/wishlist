@@ -4,12 +4,29 @@ This is the active version-history document for Wishlist Researcher. It records
 each released version, the user-visible changes, and the research pipeline used
 by that version.
 
-- Current version: **0.9.0**
+- Current version: **0.10.0**
 - Current pipeline: [research_pipeline.md](research_pipeline.md)
 - Pipeline snapshots: [docs/pipelines](docs/pipelines)
 - Improvement recommendations: [RECOMMENDATIONS.md](RECOMMENDATIONS.md)
 
 ## Version history
+
+### v0.10.0 — 2026-12-08
+
+**Changes**
+
+- Adds a **Local / OpenAI-compatible** research provider.
+- Supports LM Studio and other servers exposing `/v1/models` and
+  `/v1/chat/completions`.
+- Adds a configurable local base URL (default `http://localhost:1234/v1`),
+  optional local API key, and **List local models** model discovery.
+- Adds a **Test local model** connection check.
+- Uses the same tool-calling research loop as NVIDIA, with local-specific
+  request settings and a system-role prompt for broader compatibility.
+- Saves local base URL, model, and optional key in the local app settings.
+- Adds local model listing and local endpoint regression tests.
+
+**Pipeline snapshot:** [docs/pipelines/v0.10.0.md](docs/pipelines/v0.10.0.md)
 
 ### v0.9.0 — 2026-12-08
 

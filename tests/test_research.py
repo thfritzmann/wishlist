@@ -7,6 +7,7 @@ adapters are exercised separately by running the app.
 from __future__ import annotations
 
 import base64
+import json
 import sys
 import unittest
 from pathlib import Path
@@ -277,6 +278,47 @@ class OutputCleanupTests(unittest.TestCase):
 
         amazon = wa.delivered_estimate("https://www.amazon.com/dp/B0GYB2V3RC", 10.99, 10.5)
         self.assertEqual(amazon["shipping"], 6.99)
+
+
+@unittest.skipIf(wa is None, "Tkinter is unavailable")
+class LocalProviderTests(unittest.TestCase):
+    def test_local_model_listing(self):
+        class FakeResponse:
+            def read(self):
+                return json.dumps({"data": [{"id": "model-a"}, {"id": "model-b"}]}).encode()
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        with patch.object(wa.urllib.request, "urlopen", return_value=FakeResponse()):
+            ids = wa.local_list_models("http://localhost:1234/v1", "")
+        self.assertEqual(ids, ["model-a", "model-b"])
+
+    def test_local_research_uses_chat_completions(self):
+        captured = {}
+
+        def fake_run(*args, **kwargs):
+            captured.update(kwargs)
+            return "ok"
+
+        with patch.object(wa, "_run_chat_research", side_effect=fake_run):
+            result = wa.run_local_research(
+                "",
+                "model-a",
+                "http://localhost:1234/v1/",
+                "60646",
+                "10.5",
+                "Chicago, Illinois",
+                "pipeline",
+                "markdown",
+            )
+        self.assertEqual(result, "ok")
+        self.assertEqual(captured["endpoint"], "http://localhost:1234/v1/chat/completions")
+        self.assertEqual(captured["provider_label"], "Local model")
+        self.assertFalse(captured["include_parallel_tools"])
 
 
 @unittest.skipIf(wa is None, "Tkinter is unavailable")
