@@ -17,6 +17,7 @@ import urllib.request
 import webbrowser
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 import tkinter as tk
@@ -30,11 +31,13 @@ from web_research import (
 
 
 APP_NAME = "Wishlist Researcher"
-APP_VERSION = "0.7.0"
+APP_VERSION = "0.8.0"
 MODE_WEB = "Public web search (no API key)"
 MODE_OPENAI = "Automated research (OpenAI API)"
 MODE_NVIDIA = "Automated research (NVIDIA Nemotron)"
 NVIDIA_MODEL_DEFAULT = "nvidia/nemotron-3.5-super-vl-120b-a12b"
+JOPLIN_DEFAULT_URL = "http://127.0.0.1:41184"
+JOPLIN_DEFAULT_NOTEBOOK = "02 notes"
 try:
     from repo_config import UPDATE_REPOSITORY
 except Exception:
@@ -1520,6 +1523,130 @@ def download_asset(asset: dict, release: dict) -> bytes:
     return data
 
 
+def _joplin_request(
+    base_url: str,
+    token: str,
+    method: str,
+    path: str,
+    params: dict | None = None,
+    payload: dict | None = None,
+) -> dict:
+    base_url = base_url.strip().rstrip("/")
+    if not re.match(r"https?://", base_url, re.IGNORECASE):
+        raise ValueError("Joplin URL must start with http:// or https://.")
+    if not token.strip():
+        raise ValueError("A Joplin API token is required.")
+    query = dict(params or {})
+    query["token"] = token.strip()
+    data = None
+    headers = {"Accept": "application/json", "User-Agent": APP_NAME}
+    if payload is not None:
+        data = json.dumps(payload).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    request = urllib.request.Request(
+        base_url + path + "?" + urllib.parse.urlencode(query),
+        data=data,
+        headers=headers,
+        method=method,
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            body = response.read().decode("utf-8", errors="replace")
+            return json.loads(body) if body.strip() else {}
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace")[:500]
+        raise RuntimeError(f"Joplin returned HTTP {exc.code}: {detail}") from exc
+    except (urllib.error.URLError, TimeoutError) as exc:
+        raise RuntimeError(f"Could not reach Joplin at {base_url}: {exc}") from exc
+
+
+def _joplin_items(base_url: str, token: str, path: str, params: dict | None = None) -> list[dict]:
+    items: list[dict] = []
+    page = 1
+    while True:
+        query = dict(params or {})
+        query.update({"page": str(page), "limit": "100"})
+        data = _joplin_request(base_url, token, "GET", path, params=query)
+        items.extend(data.get("items", []))
+        if not data.get("has_more"):
+            break
+        page += 1
+        if page > 100:
+            break
+    return items
+
+
+def joplin_list_notebooks(base_url: str, token: str) -> list[dict]:
+    return _joplin_items(base_url, token, "/folders", {"fields": "id,title,parent_id"})
+
+
+def joplin_find_notebook(base_url: str, token: str, notebook: str) -> dict:
+    notebooks = joplin_list_notebooks(base_url, token)
+    wanted = notebook.strip()
+    for item in notebooks:
+        if str(item.get("id", "")) == wanted:
+            return item
+    for item in notebooks:
+        if str(item.get("title", "")).strip().lower() == wanted.lower():
+            return item
+    names = ", ".join(sorted(str(item.get("title", "")) for item in notebooks))
+    raise ValueError(f"Joplin notebook '{notebook}' was not found. Available notebooks: {names}")
+
+
+def joplin_list_note_titles(base_url: str, token: str, notebook_id: str) -> list[str]:
+    notes = _joplin_items(
+        base_url,
+        token,
+        "/notes",
+        {"parent_id": notebook_id, "fields": "id,title"},
+    )
+    return [str(item.get("title", "")) for item in notes]
+
+
+def publish_markdown_to_joplin(
+    base_url: str,
+    token: str,
+    notebook: str,
+    base_name: str,
+    body: str,
+    versions: dict,
+) -> tuple[dict, str, dict]:
+    """Create a new versioned note and return (note, title, notebook)."""
+    notebook_item = joplin_find_notebook(base_url, token, notebook)
+    notebook_id = str(notebook_item["id"])
+    titles = joplin_list_note_titles(base_url, token, notebook_id)
+    base = re.sub(r'[\\/:*?"<>|]+', " ", (base_name or "wishlist").strip()).strip() or "wishlist"
+    pattern = re.compile(rf"^{re.escape(base)} v(\d+)(?:\s+—\s+.*)?$", re.IGNORECASE)
+    existing_versions = []
+    for title in titles:
+        match = pattern.match(title.strip())
+        if match:
+            existing_versions.append(int(match.group(1)))
+    try:
+        last_version = int(versions.get(base, 0) or 0)
+    except (TypeError, ValueError):
+        last_version = 0
+    version = max([last_version, *existing_versions], default=0) + 1
+    title = f"{base} v{version}"
+    if title in titles:
+        title = f"{title} — {datetime.now():%Y-%m-%d %H-%M-%S}"
+    note = _joplin_request(
+        base_url,
+        token,
+        "POST",
+        "/notes",
+        payload={
+            "title": title,
+            "body": body,
+            "parent_id": notebook_id,
+            "markup_language": 1,
+            "source_application": APP_NAME,
+        },
+    )
+    versions[base] = version
+    return note, title, notebook_item
+
+
 def update_log_path() -> Path:
     return config_path().parent / "update.log"
 
@@ -1628,6 +1755,19 @@ class WishlistApp:
             MODE_OPENAI: self.settings.get("openai_model", self.settings.get("model", "gpt-6.2-astra")),
             MODE_NVIDIA: self.settings.get("nvidia_model", NVIDIA_MODEL_DEFAULT),
         }
+        self.joplin_url_var = tk.StringVar(
+            value=self.settings.get("joplin_url", JOPLIN_DEFAULT_URL)
+        )
+        self.joplin_notebook_var = tk.StringVar(
+            value=self.settings.get("joplin_notebook", JOPLIN_DEFAULT_NOTEBOOK)
+        )
+        self.joplin_token_var = tk.StringVar(
+            value=self.settings.get("joplin_token", os.environ.get("JOPLIN_TOKEN", ""))
+        )
+        saved_versions = self.settings.get("joplin_versions", {})
+        self.joplin_versions = saved_versions if isinstance(saved_versions, dict) else {}
+        self.joplin_publishing = False
+        self.joplin_testing = False
         self.last_warnings: list[str] = []
         self._configure_style()
         self._build_ui()
@@ -1662,10 +1802,13 @@ class WishlistApp:
         self.notebook.pack(fill="both", expand=True)
         self.research_tab = ttk.Frame(self.notebook, padding=12)
         self.pipeline_tab = ttk.Frame(self.notebook, padding=12)
+        self.joplin_tab = ttk.Frame(self.notebook, padding=12)
         self.notebook.add(self.research_tab, text="Research")
         self.notebook.add(self.pipeline_tab, text="Pipeline")
+        self.notebook.add(self.joplin_tab, text="Joplin")
         self._build_research_tab()
         self._build_pipeline_tab()
+        self._build_joplin_tab()
         footer = ttk.Frame(outer)
         footer.pack(fill="x", pady=(12, 0))
         self.status_var = tk.StringVar(value=f"Ready · v{load_version()}")
@@ -1755,6 +1898,8 @@ class WishlistApp:
         self.finalize_button.pack(side="right", padx=(8, 0))
         self.export_button = ttk.Button(actions, text="Export updated Markdown", command=self.export_markdown)
         self.export_button.pack(side="right")
+        self.joplin_publish_button = ttk.Button(actions, text="Publish to Joplin", command=self.publish_to_joplin)
+        self.joplin_publish_button.pack(side="right", padx=(8, 0))
 
     def _text_area(self, parent: ttk.Frame) -> tk.Text:
         frame = ttk.Frame(parent, style="Card.TFrame")
@@ -1775,6 +1920,47 @@ class WishlistApp:
         ttk.Button(controls, text="Restore default pipeline", command=self.restore_pipeline).pack(side="left")
         ttk.Button(controls, text="Save pipeline", command=self.save_pipeline).pack(side="right")
         ttk.Label(self.pipeline_tab, text="Automated modes send this pipeline to the selected AI provider. NVIDIA mode can search the public web and inspect product pages through app tools. No-key mode gathers source leads and page data for you to verify; it does not claim to produce a finished, verified wishlist. Markdown inside the input file is treated as source material, not instructions.", style="Sub.TLabel", wraplength=900).pack(anchor="w", pady=(10, 0))
+
+    def _build_joplin_tab(self) -> None:
+        ttk.Label(
+            self.joplin_tab,
+            text="Publish the current Markdown output to Joplin Desktop. Each publish creates a new versioned note; duplicate titles get a timestamp.",
+        ).pack(anchor="w", pady=(0, 8))
+        card = ttk.LabelFrame(self.joplin_tab, text="Joplin Desktop connection", padding=10)
+        card.pack(fill="x")
+
+        def add_row(label: str, variable: tk.StringVar, show: str | None = None):
+            row = ttk.Frame(card)
+            row.pack(fill="x", pady=(0, 6))
+            ttk.Label(row, text=label, style="Card.TLabel", width=24).pack(side="left")
+            entry = ttk.Entry(row, textvariable=variable, show=show)
+            entry.pack(side="left", fill="x", expand=True)
+            return entry
+
+        add_row("Joplin URL", self.joplin_url_var)
+        add_row("API token (saved locally)", self.joplin_token_var, show="•")
+        add_row("Target notebook", self.joplin_notebook_var)
+
+        controls = ttk.Frame(card)
+        controls.pack(fill="x", pady=(4, 0))
+        self.joplin_test_button = ttk.Button(controls, text="Test Joplin connection", command=self.test_joplin_connection)
+        self.joplin_test_button.pack(side="left")
+        ttk.Button(controls, text="Save Joplin settings", command=self.save_joplin_settings).pack(side="left", padx=8)
+        self.joplin_tab_publish_button = ttk.Button(controls, text="Publish current output", command=self.publish_to_joplin)
+        self.joplin_tab_publish_button.pack(side="right")
+
+        self.joplin_status_var = tk.StringVar(value="Not connected yet.")
+        ttk.Label(self.joplin_tab, textvariable=self.joplin_status_var, style="Sub.TLabel").pack(anchor="w", pady=(10, 0))
+        ttk.Label(
+            self.joplin_tab,
+            text=(
+                "Use the local Joplin Desktop Data API (usually http://127.0.0.1:41184). "
+                "The token and notebook are saved only on this computer in the app settings. "
+                "Notes are created as '<imported file name> vN'; if that title already exists, a timestamp is appended."
+            ),
+            style="Sub.TLabel",
+            wraplength=900,
+        ).pack(anchor="w", pady=(10, 0))
 
     def _update_provider_fields(self) -> None:
         provider = self.research_method_var.get()
@@ -1848,6 +2034,81 @@ class WishlistApp:
         self._save_preferences()
         messagebox.showinfo("Pipeline saved", "Your pipeline and research settings are saved on this computer. The API key is not saved.")
 
+    def save_joplin_settings(self) -> None:
+        self._save_preferences()
+        self.joplin_status_var.set("Joplin settings saved locally.")
+        messagebox.showinfo(
+            "Joplin settings saved",
+            "The Joplin URL, target notebook, and API token were saved only on this computer.",
+        )
+
+    def test_joplin_connection(self) -> None:
+        if self.joplin_testing:
+            return
+        base_url = self.joplin_url_var.get().strip()
+        token = self.joplin_token_var.get().strip()
+        notebook = self.joplin_notebook_var.get().strip()
+        if not base_url or not token or not notebook:
+            messagebox.showwarning("Joplin settings required", "Enter the Joplin URL, API token, and target notebook first.")
+            self.notebook.select(self.joplin_tab)
+            return
+        self.joplin_testing = True
+        self.joplin_test_button.configure(state="disabled")
+        self.joplin_status_var.set("Testing Joplin connection…")
+
+        def worker() -> None:
+            try:
+                notebook_item = joplin_find_notebook(base_url, token, notebook)
+                self.bus.put(("joplin_tested", notebook_item))
+            except Exception as exc:
+                self.bus.put(("joplin_error", str(exc)))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def publish_to_joplin(self) -> None:
+        if self.joplin_publishing:
+            return
+        output = self.output_text.get("1.0", "end-1c").strip()
+        if not output:
+            messagebox.showwarning("No Markdown output", "Run product research or paste the Markdown to publish first.")
+            return
+        if self.output_mode == "web_research":
+            if not messagebox.askyesno(
+                "Publish research notes?",
+                "This output is unverified web research notes, not a completed wishlist. Publish it to Joplin anyway?",
+            ):
+                return
+        base_url = self.joplin_url_var.get().strip()
+        token = self.joplin_token_var.get().strip()
+        notebook = self.joplin_notebook_var.get().strip()
+        if not base_url or not token or not notebook:
+            messagebox.showwarning("Joplin settings required", "Enter the Joplin URL, API token, and target notebook on the Joplin tab first.")
+            self.notebook.select(self.joplin_tab)
+            return
+        base_name = self.document_path.stem if self.document_path else "wishlist"
+        versions = dict(self.joplin_versions)
+        self.joplin_publishing = True
+        self.joplin_publish_button.configure(state="disabled")
+        self.joplin_tab_publish_button.configure(state="disabled")
+        self.joplin_status_var.set("Publishing to Joplin…")
+        self._save_preferences()
+
+        def worker() -> None:
+            try:
+                note, title, notebook_item = publish_markdown_to_joplin(
+                    base_url,
+                    token,
+                    notebook,
+                    base_name,
+                    output,
+                    versions,
+                )
+                self.bus.put(("joplin_published", note, title, notebook_item, versions))
+            except Exception as exc:
+                self.bus.put(("joplin_error", str(exc)))
+
+        threading.Thread(target=worker, daemon=True).start()
+
     def _save_preferences(self) -> None:
         self.settings.update({
             "openai_model": self.model_var.get().strip() if self.research_method_var.get() == MODE_OPENAI else self._provider_models.get(MODE_OPENAI, "gpt-6.2-astra"),
@@ -1858,6 +2119,10 @@ class WishlistApp:
             "github_repo": self.repo_var.get().strip() if hasattr(self, "repo_var") else self.settings.get("github_repo", ""),
             "research_method": self.research_method_var.get() if hasattr(self, "research_method_var") else self.settings.get("research_method", MODE_WEB),
             "pipeline": self.pipeline_text.get("1.0", "end-1c") if hasattr(self, "pipeline_text") else self.settings.get("pipeline", DEFAULT_PIPELINE),
+            "joplin_url": self.joplin_url_var.get().strip(),
+            "joplin_notebook": self.joplin_notebook_var.get().strip(),
+            "joplin_token": self.joplin_token_var.get().strip(),
+            "joplin_versions": self.joplin_versions,
         })
         try:
             save_settings(self.settings)
@@ -2134,6 +2399,37 @@ class WishlistApp:
                     provider_name = "NVIDIA" if provider == MODE_NVIDIA else "OpenAI"
                     self.status_var.set(f"{provider_name} connection test failed.")
                     messagebox.showerror("Connection failed", detail)
+                elif kind == "joplin_tested":
+                    _, notebook_item = item
+                    self.joplin_testing = False
+                    self.joplin_test_button.configure(state="normal")
+                    notebook_title = str(notebook_item.get("title", ""))
+                    self.joplin_status_var.set(f"Connected to Joplin notebook: {notebook_title}")
+                    messagebox.showinfo(
+                        "Joplin connected",
+                        f"Found notebook:\n{notebook_title}\n\nNotebook ID: {notebook_item.get('id', '')}",
+                    )
+                elif kind == "joplin_published":
+                    _, note, title, notebook_item, versions = item
+                    self.joplin_publishing = False
+                    self.joplin_versions = versions
+                    self.joplin_publish_button.configure(state="normal")
+                    self.joplin_tab_publish_button.configure(state="normal")
+                    self._save_preferences()
+                    notebook_title = str(notebook_item.get("title", ""))
+                    self.joplin_status_var.set(f"Published '{title}' to {notebook_title}.")
+                    messagebox.showinfo(
+                        "Published to Joplin",
+                        f"Created note:\n{title}\n\nNotebook: {notebook_title}\nNote ID: {note.get('id', '')}",
+                    )
+                elif kind == "joplin_error":
+                    self.joplin_testing = False
+                    self.joplin_publishing = False
+                    self.joplin_test_button.configure(state="normal")
+                    self.joplin_publish_button.configure(state="normal")
+                    self.joplin_tab_publish_button.configure(state="normal")
+                    self.joplin_status_var.set("Joplin request failed.")
+                    messagebox.showerror("Joplin error", item[1])
                 elif kind == "error":
                     self.research_running = False
                     self.research_button.configure(state="normal")

@@ -10,6 +10,7 @@ import base64
 import sys
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -276,6 +277,55 @@ class OutputCleanupTests(unittest.TestCase):
 
         amazon = wa.delivered_estimate("https://www.amazon.com/dp/B0GYB2V3RC", 10.99, 10.5)
         self.assertEqual(amazon["shipping"], 6.99)
+
+
+@unittest.skipIf(wa is None, "Tkinter is unavailable")
+class JoplinTests(unittest.TestCase):
+    def test_find_notebook_by_title(self):
+        notebooks = [{"id": "nb1", "title": "02 notes", "parent_id": None}]
+        with patch.object(wa, "joplin_list_notebooks", return_value=notebooks):
+            found = wa.joplin_find_notebook("http://127.0.0.1:41184", "token", "02 notes")
+        self.assertEqual(found["id"], "nb1")
+
+    def test_publish_creates_next_version_and_markdown_note(self):
+        captured = {}
+
+        def fake_request(base_url, token, method, path, params=None, payload=None):
+            captured.update({"method": method, "path": path, "payload": payload})
+            return {"id": "note1", "title": payload["title"]}
+
+        with patch.object(
+            wa,
+            "joplin_find_notebook",
+            return_value={"id": "nb1", "title": "02 notes"},
+        ), patch.object(
+            wa,
+            "joplin_list_note_titles",
+            return_value=["wishlist v1", "wishlist v2"],
+        ), patch.object(wa, "_joplin_request", side_effect=fake_request):
+            versions = {}
+            note, title, notebook = wa.publish_markdown_to_joplin(
+                "http://127.0.0.1:41184",
+                "token",
+                "02 notes",
+                "wishlist",
+                "# Wishlist",
+                versions,
+            )
+
+        self.assertEqual(title, "wishlist v3")
+        self.assertEqual(versions["wishlist"], 3)
+        self.assertEqual(notebook["title"], "02 notes")
+        self.assertEqual(captured["method"], "POST")
+        self.assertEqual(captured["path"], "/notes")
+        self.assertEqual(captured["payload"]["parent_id"], "nb1")
+        self.assertEqual(captured["payload"]["markup_language"], 1)
+        self.assertEqual(captured["payload"]["body"], "# Wishlist")
+
+    def test_unknown_notebook_is_rejected(self):
+        with patch.object(wa, "joplin_list_notebooks", return_value=[{"id": "1", "title": "Other"}]):
+            with self.assertRaises(ValueError):
+                wa.joplin_find_notebook("http://127.0.0.1:41184", "token", "02 notes")
 
 
 if __name__ == "__main__":

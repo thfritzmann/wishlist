@@ -4,12 +4,29 @@ This is the active version-history document for Wishlist Researcher. It records
 each released version, the user-visible changes, and the research pipeline used
 by that version.
 
-- Current version: **0.7.0**
+- Current version: **0.8.0**
 - Current pipeline: [research_pipeline.md](research_pipeline.md)
 - Pipeline snapshots: [docs/pipelines](docs/pipelines)
 - Improvement recommendations: [RECOMMENDATIONS.md](RECOMMENDATIONS.md)
 
 ## Version history
+
+### v0.8.0 — 2026-12-08
+
+**Changes**
+
+- Adds a **Joplin** tab with local Joplin Desktop Data API settings:
+  URL, API token, and target notebook.
+- Adds **Test Joplin connection** and **Publish to Joplin** buttons.
+- Publishes to the **02 notes** notebook by default.
+- Creates a new note on every publish, titled from the imported Markdown file
+  with a version number: `<file name> v1`, `<file name> v2`, and so on.
+- If a title collision occurs, appends a timestamp instead of overwriting.
+- Saves the Joplin URL, token, notebook, and version counters only in the local
+  app settings. No tags are added.
+- Adds Joplin notebook lookup and versioned note-creation regression tests.
+
+**Pipeline snapshot:** [docs/pipelines/v0.8.0.md](docs/pipelines/v0.8.0.md)
 
 ### v0.7.0 — 2026-12-07
 

@@ -9,6 +9,7 @@ Wishlist Researcher is a small desktop app for Windows and Linux. Paste or open 
 - Adds a delivered-total sum to each section heading and, for each product, up to two verified cheaper options: an exact same product (used or refurbished allowed) and a different alternative product, both with tax and shipping calculated.
 - Sorts products within each section from the cheapest verified delivered total to the most expensive.
 - Automatically fills missing cheaper options even when the model does not call the research tool.
+- Publishes the current Markdown to Joplin Desktop with versioned note titles and no tags.
 - Optionally uses OpenAI web search or NVIDIA Nemotron with app-provided web-search, Bing Shopping, product-page, and cheaper-option tools for automated research and complete Markdown drafting.
 - Starts with the wishlist pipeline in the app and lets you edit and save it locally.
 - Pre-fetches each original product page before automated drafting, so verified prices and stock are written even when the model's draft is incomplete.
@@ -34,6 +35,19 @@ The app starts with ZIP code `60646`, a 10.5% estimated tax rate, and Chicago, I
 Download `WishlistResearcher-setup.exe` from the latest release. The installer is per-user, does not require administrator rights, and installs to `%LOCALAPPDATA%\Programs\WishlistResearcher`. It also creates Start Menu and optional desktop shortcuts and an uninstall entry.
 
 If a self-update fails, use **Get installer** in the app footer to open the latest release page. Update logs are written to `%APPDATA%\WishlistResearcher\update.log`.
+
+## Publish to Joplin
+
+Wishlist Researcher can publish the current Markdown output to Joplin Desktop through Joplin's local Data API.
+
+1. In Joplin Desktop, enable the Web Clipper service under **Tools → Options → Web Clipper** and copy its authorization token.
+2. In Wishlist Researcher, open the **Joplin** tab.
+3. Enter the Joplin URL (default `http://127.0.0.1:41184`), the API token, and the target notebook (`02 notes` by default).
+4. Use **Test Joplin connection**, then **Publish to Joplin** from the Joplin tab or the Research actions row.
+
+Each publish creates a new note named after the imported Markdown file with a version number, such as `wishlist v1`, `wishlist v2`, and so on. If a title collision occurs, a timestamp is appended instead of overwriting. No tags are added. The URL, token, notebook, and version counters are stored only in the local app settings.
+
+This path publishes to Joplin Desktop, which then syncs to your configured Joplin Server or Cloud account. It does not call a headless Joplin Server API directly.
 
 ## Run from source
 
@@ -67,7 +81,7 @@ On Linux, use `--add-data "VERSION:."` and omit `--windowed`. Build separately o
 To build the Windows installer after the portable executable exists, install Inno Setup and run:
 
 ```powershell
-$env:APP_VERSION = "0.7.0"
+$env:APP_VERSION = "0.8.0"
 iscc installer\wishlist_researcher.iss
 ```
 
@@ -75,7 +89,7 @@ The installer is written to `dist\WishlistResearcher-setup.exe`.
 
 ## GitHub releases and updates
 
-Push a version tag such as `v0.7.0`, or run the `Build and publish desktop releases` workflow manually with a version input. The release workflow builds the Windows x64 portable executable, the per-user Windows installer, and the Linux x64 binary, creates a SHA-256 manifest, and publishes a GitHub release. In the app's Research tab, enter the repository as `owner/name`, choose **Check for updates**, then **Install update**. The install button appears only when a newer release for the current operating system is available. Keep the app in a folder writable by your account to install updates.
+Push a version tag such as `v0.8.0`, or run the `Build and publish desktop releases` workflow manually with a version input. The release workflow builds the Windows x64 portable executable, the per-user Windows installer, and the Linux x64 binary, creates a SHA-256 manifest, and publishes a GitHub release. In the app's Research tab, enter the repository as `owner/name`, choose **Check for updates**, then **Install update**. The install button appears only when a newer release for the current operating system is available. Keep the app in a folder writable by your account to install updates.
 
 The update checker reads public GitHub Releases. A GitHub repository must be created and the source pushed before release checking can work. Windows updates remove the downloaded file's Mark-of-the-Web block, verify that the new process stays running, and roll back to the previous version if it exits. Updates are logged to `%APPDATA%\WishlistResearcher\update.log`.
 
