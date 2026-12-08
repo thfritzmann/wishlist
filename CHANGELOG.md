@@ -1,0 +1,121 @@
+# Changelog and Pipeline History
+
+This is the active version-history document for Wishlist Researcher. It records
+each released version, the user-visible changes, and the research pipeline used
+by that version.
+
+- Current version: **0.7.0**
+- Current pipeline: [research_pipeline.md](research_pipeline.md)
+- Pipeline snapshots: [docs/pipelines](docs/pipelines)
+- Improvement recommendations: [RECOMMENDATIONS.md](RECOMMENDATIONS.md)
+
+## Version history
+
+### v0.7.0 — 2026-12-07
+
+**Changes**
+
+- Sorts products within each section from the cheapest verified delivered total
+  to the most expensive. Products without a verified total are placed last.
+- Adds an automatic option-fill pass. Even if the model does not call the
+  research tool, the app now searches for one cheaper exact product (used or
+  refurbished allowed) and one cheaper alternative product for every item that
+  has a verified original price.
+- Keeps only options whose delivered total—item price plus tax plus shipping—is
+  lower than the original product's delivered total.
+- Adds a per-user Windows installer (`WishlistResearcher-setup.exe`) that
+  installs to `%LOCALAPPDATA%\Programs\WishlistResearcher` without administrator
+  rights.
+- Makes the Windows updater recoverable and logged:
+  - waits for the old process to exit,
+  - removes the Mark-of-the-Web block,
+  - verifies the new process stays running,
+  - restores and relaunches the previous version if the new one exits,
+  - writes a log to `%APPDATA%\WishlistResearcher\update.log`.
+- Adds a **Get installer** button that opens the latest release page, so a
+  failed self-update has a recovery path.
+- Adds section-total and two-option regression tests.
+
+**Pipeline snapshot:** [docs/pipelines/v0.7.0.md](docs/pipelines/v0.7.0.md)
+
+### v0.6.0 — 2026-12-07
+
+**Changes**
+
+- Adds a delivered-total sum to each section heading.
+- Adds up to two verified cheaper options per product:
+  - the exact same product from another source, with used/refurbished allowed;
+  - a different cheaper alternative product.
+- Adds a `find_cheaper_options` NVIDIA tool with DuckDuckGo/Bing web search,
+  Bing Shopping merchant offers, and retailer page inspection.
+- Drops options that are not cheaper after tax and shipping.
+- Improves the search layer with Bing fallbacks, relevance filtering, retailer
+  cookie sessions, 429/503 retries, Target/Walmart/Amazon adapters, and a Jina
+  Reader fallback.
+- Adds regression tests to the release workflow.
+
+**Pipeline snapshot:** [docs/pipelines/v0.6.0.md](docs/pipelines/v0.6.0.md)
+
+### v0.5.0 — unreleased development line
+
+This version was folded into v0.6.0 and was not published as a separate release.
+It introduced the verified original-page preflight, retailer-specific price
+extraction, deterministic original-line repair, and removal of model prefaces
+and “not verified” placeholder bullets.
+
+**Pipeline snapshot:** same rules as [docs/pipelines/v0.4.0.md](docs/pipelines/v0.4.0.md)
+
+### v0.4.0 — 2026-12-06
+
+**Changes**
+
+- Adds a provider-specific API connection test.
+- Makes it explicit that public web search mode does not call an AI model.
+- Moves the provider selector before the API key field.
+
+**Pipeline snapshot:** [docs/pipelines/v0.4.0.md](docs/pipelines/v0.4.0.md)
+
+### v0.3.0 — 2026-12-06
+
+**Changes**
+
+- Adds automated NVIDIA Nemotron research.
+- Adds app-provided web-search and product-page inspection tools.
+- Keeps the API key in memory only.
+
+**Pipeline snapshot:** [docs/pipelines/v0.3.0.md](docs/pipelines/v0.3.0.md)
+
+### v0.2.0 — 2026-12-06
+
+**Changes**
+
+- Adds API-key-free public web research.
+- Adds product-page structured price and availability reads.
+- Exports research leads for review.
+
+**Pipeline snapshot:** [docs/pipelines/v0.2.0.md](docs/pipelines/v0.2.0.md)
+
+### v0.1.0 — 2026-12-06
+
+**Changes**
+
+- Initial installable release.
+- Product research through the OpenAI API.
+- Windows and Linux portable builds with SHA-256 checksums.
+
+**Pipeline snapshot:** [docs/pipelines/v0.1.0.md](docs/pipelines/v0.1.0.md)
+
+## Release checklist
+
+When preparing a release:
+
+1. Update `VERSION` and `APP_VERSION`.
+2. Copy the current `research_pipeline.md` to
+   `docs/pipelines/vX.Y.Z.md`.
+3. Add a new version section at the top of this file with the date, changes, and
+   pipeline link.
+4. Update [RECOMMENDATIONS.md](RECOMMENDATIONS.md) if a new data source or
+   distribution method is added.
+5. Run `python -m unittest discover -s tests -v`.
+6. Push the commit and tag `vX.Y.Z`; the release workflow builds the portable
+   binaries, the Windows installer, and `SHA256SUMS.txt`.

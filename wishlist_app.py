@@ -14,6 +14,7 @@ import threading
 import urllib.error
 import urllib.parse
 import urllib.request
+import webbrowser
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
@@ -29,7 +30,7 @@ from web_research import (
 
 
 APP_NAME = "Wishlist Researcher"
-APP_VERSION = "0.6.0"
+APP_VERSION = "0.7.0"
 MODE_WEB = "Public web search (no API key)"
 MODE_OPENAI = "Automated research (OpenAI API)"
 MODE_NVIDIA = "Automated research (NVIDIA Nemotron)"
@@ -592,6 +593,178 @@ def add_section_totals(markdown: str) -> str:
     return "\n".join(output) + "\n"
 
 
+def sort_section_products(markdown: str) -> str:
+    """Sort product blocks within each section by cheapest delivered total."""
+    lines = markdown.splitlines()
+    rows = [(index, LIST_ITEM_RE.match(line)) for index, line in enumerate(lines)]
+    indents = [len(match.group(1)) for _, match in rows if match]
+    if not indents:
+        return markdown
+    top_indent = min(indents)
+    sections: list[dict] = []
+    current: dict = {"heading": None, "other": [], "products": []}
+    index = 0
+    while index < len(lines):
+        line = lines[index]
+        heading = HEADING_RE.match(line)
+        if heading:
+            sections.append(current)
+            current = {"heading": line, "other": [], "products": []}
+            index += 1
+            continue
+        item = LIST_ITEM_RE.match(line)
+        if item and len(item.group(1)) == top_indent and urls_in_text(line):
+            block = [line]
+            cost = _line_delivered_total(line)
+            cursor = index + 1
+            while cursor < len(lines):
+                candidate = lines[cursor]
+                candidate_item = LIST_ITEM_RE.match(candidate)
+                if candidate_item and len(candidate_item.group(1)) > top_indent:
+                    block.append(candidate)
+                    nested_total = _line_delivered_total(candidate)
+                    if nested_total is not None:
+                        cost = nested_total if cost is None else min(cost, nested_total)
+                    cursor += 1
+                    continue
+                if not candidate.strip():
+                    cursor += 1
+                    continue
+                break
+            current["products"].append((cost, block))
+            index = cursor
+            continue
+        current["other"].append(line)
+        index += 1
+    sections.append(current)
+
+    output: list[str] = []
+    for section in sections:
+        if section["heading"] is not None:
+            if output and output[-1].strip():
+                output.append("")
+            output.append(section["heading"])
+        output.extend(section["other"])
+        products = section["products"]
+        products.sort(key=lambda item: (item[0] is None, item[0] if item[0] is not None else 0.0))
+        for _, block in products:
+            if output and output[-1].strip():
+                output.append("")
+            output.extend(block)
+    return "\n".join(output).strip() + "\n"
+
+
+def auto_fill_cheaper_options(
+    markdown: str,
+    evidence: list[dict],
+    tax_rate: float,
+    zipcode: str,
+    progress=None,
+) -> str:
+    """Add missing same-product and alternative bullets using live option research."""
+    evidence_by_url = {str(row.get("url", "")): row for row in evidence if row.get("url")}
+    lines = markdown.splitlines()
+    rows = [(index, LIST_ITEM_RE.match(line)) for index, line in enumerate(lines)]
+    indents = [len(match.group(1)) for _, match in rows if match]
+    if not indents:
+        return markdown
+    top_indent = min(indents)
+    output: list[str] = []
+    index = 0
+    completed = 0
+    total_products = sum(
+        1
+        for _, match in rows
+        if match and len(match.group(1)) == top_indent and urls_in_text(lines[_])
+    )
+    while index < len(lines):
+        line = lines[index]
+        item = LIST_ITEM_RE.match(line)
+        if not item or len(item.group(1)) != top_indent or not urls_in_text(line):
+            output.append(line)
+            index += 1
+            continue
+        output.append(line)
+        original_total = _line_delivered_total(line)
+        url = product_urls_in_body(line)[0] if product_urls_in_body(line) else ""
+        row = evidence_by_url.get(url, {})
+        existing_labels: set[str] = set()
+        cursor = index + 1
+        block_options: list[str] = []
+        while cursor < len(lines):
+            candidate = lines[cursor]
+            candidate_item = LIST_ITEM_RE.match(candidate)
+            if candidate_item and len(candidate_item.group(1)) > top_indent:
+                label = _option_label(candidate)
+                if label:
+                    existing_labels.add(label)
+                block_options.append(candidate)
+                cursor += 1
+                continue
+            if not candidate.strip():
+                cursor += 1
+                continue
+            break
+        output.extend(block_options)
+        if original_total is not None and row.get("price_value"):
+            missing = [label for label in ("same", "alternative") if label not in existing_labels]
+            if missing:
+                title = str(row.get("page_title") or row.get("name") or "")
+                personal_care = bool(PERSONAL_CARE_RE.search(title) or PERSONAL_CARE_RE.search(str(row.get("name", ""))))
+                if progress:
+                    progress(f"Finding cheaper options {completed + 1}/{total_products} · {title[:70]}")
+                result = _find_cheaper_options(
+                    url,
+                    title,
+                    original_total,
+                    personal_care,
+                    3,
+                    zipcode,
+                    tax_rate,
+                )
+                ewg_url = ""
+                if personal_care and result.get("ewg_records"):
+                    ewg_url = str(result["ewg_records"][0].get("url", ""))
+                for label in missing:
+                    key = "same_product_options" if label == "same" else "alternative_options"
+                    candidates = result.get(key) or []
+                    if not candidates:
+                        continue
+                    candidate = candidates[0]
+                    estimate = candidate.get("delivered_estimate") or {}
+                    notes = [f"{_format_tax_rate(tax_rate)} tax"]
+                    shipping_note = str(estimate.get("shipping_note") or "").strip()
+                    if shipping_note:
+                        notes.append(shipping_note)
+                    availability = re.sub(
+                        r"\s*\(page data\)\s*$", "", str(candidate.get("availability") or "").strip()
+                    )
+                    if availability:
+                        notes.append(availability)
+                    condition = str(candidate.get("condition") or "").strip()
+                    if condition and condition.lower() != "new":
+                        notes.append(f"{condition} condition")
+                    seller = str(candidate.get("seller") or "").strip()
+                    if seller:
+                        notes.append(f"seller: {seller}")
+                    label_text = "Same product from another source" if label == "same" else "Cheaper alternative"
+                    bullet = (
+                        f"  - {label_text}: [{candidate['title']}]({candidate['url']}) — "
+                        f"${float(candidate['price_value']):,.2f} -> "
+                        f"${float(estimate['delivered_total']):,.2f} delivered "
+                        f"({'; '.join(note for note in notes if note)})"
+                    )
+                    if label == "alternative" and personal_care:
+                        if ewg_url:
+                            bullet += f" ([EWG record]({ewg_url}))"
+                        else:
+                            bullet += " (EWG record not verified)"
+                    output.append(bullet)
+                completed += 1
+        index = cursor
+    return "\n".join(output).rstrip() + "\n"
+
+
 def preflight_product_pages(
     entries: list[dict[str, str]],
     zipcode: str,
@@ -740,7 +913,9 @@ def run_research(
         detail = exc.read().decode("utf-8", errors="replace")[:1200]
         raise RuntimeError(f"Research request failed (HTTP {exc.code}): {detail}") from exc
     repaired = repair_original_entries(response_text(payload), evidence, tax_float)
-    return add_section_totals(repair_options(repaired, tax_float, zipcode))
+    repaired = auto_fill_cheaper_options(repaired, evidence, tax_float, zipcode, progress=progress)
+    repaired = repair_options(repaired, tax_float, zipcode)
+    return add_section_totals(sort_section_products(repaired))
 
 
 def test_provider_connection(provider: str, api_key: str, model: str) -> str:
@@ -1257,7 +1432,9 @@ def run_nvidia_research(
                 reason = choices[0].get("finish_reason", "unknown")
                 raise ValueError(f"NVIDIA returned no Markdown output (finish reason: {reason}). Try again or reduce the link list size.")
             repaired = repair_original_entries(clean_model_markdown(answer), evidence, tax_float)
-            return add_section_totals(repair_options(repaired, tax_float, zipcode))
+            repaired = auto_fill_cheaper_options(repaired, evidence, tax_float, zipcode, progress=progress)
+            repaired = repair_options(repaired, tax_float, zipcode)
+            return add_section_totals(sort_section_products(repaired))
 
         messages.append({
             "role": "assistant",
@@ -1343,42 +1520,78 @@ def download_asset(asset: dict, release: dict) -> bytes:
     return data
 
 
+def update_log_path() -> Path:
+    return config_path().parent / "update.log"
+
+
+def can_write_directory(path: Path) -> bool:
+    try:
+        fd, name = tempfile.mkstemp(dir=str(path))
+        os.close(fd)
+        os.unlink(name)
+        return True
+    except OSError:
+        return False
+
+
 def schedule_install(target: Path, staged: Path) -> None:
+    log_path = update_log_path()
+    log_path.parent.mkdir(parents=True, exist_ok=True)
     if os.name == "nt":
         helper = Path(tempfile.gettempdir()) / "wishlist-researcher-update.ps1"
-        script = r'''param([string]$Target, [string]$Staged, [int]$ProcessId)
+        script = r'''param([string]$Target, [string]$Staged, [int]$ProcessId, [string]$Log)
 $ErrorActionPreference = 'Stop'
+function Write-Log([string]$Message) {
+  Add-Content -LiteralPath $Log -Value ((Get-Date).ToString('o') + ' ' + $Message)
+}
+Write-Log "Updater started; waiting for process $ProcessId"
 while (Get-Process -Id $ProcessId -ErrorAction SilentlyContinue) { Start-Sleep -Milliseconds 400 }
 $Backup = "$Target.old"
 try {
   if (Test-Path -LiteralPath $Backup) { Remove-Item -LiteralPath $Backup -Force }
+  Unblock-File -LiteralPath $Staged -ErrorAction SilentlyContinue
   Move-Item -LiteralPath $Target -Destination $Backup -Force
   Move-Item -LiteralPath $Staged -Destination $Target -Force
-  Remove-Item -LiteralPath $Backup -Force
-  Start-Process -FilePath $Target
+  Unblock-File -LiteralPath $Target -ErrorAction SilentlyContinue
+  Write-Log "Replaced target; starting new version"
+  $started = Start-Process -FilePath $Target -WorkingDirectory (Split-Path -Parent $Target) -PassThru
+  Start-Sleep -Seconds 4
+  if ($started.HasExited) { throw "New process exited with code $($started.ExitCode)" }
+  Write-Log "New version is running"
+  Remove-Item -LiteralPath $Backup -Force -ErrorAction SilentlyContinue
 } catch {
-  if (Test-Path -LiteralPath $Backup) { Move-Item -LiteralPath $Backup -Destination $Target -Force }
+  Write-Log ("ERROR: " + $_.Exception.Message)
+  if (Test-Path -LiteralPath $Backup) {
+    Copy-Item -LiteralPath $Backup -Destination $Target -Force
+    Write-Log "Restored previous version"
+  }
+  if (Test-Path -LiteralPath $Target) {
+    Start-Process -FilePath $Target -WorkingDirectory (Split-Path -Parent $Target)
+    Write-Log "Restarted previous version"
+  }
 }'''
-        helper.write_text(script, encoding="utf-8")
+        helper.write_text(script, encoding="utf-8-sig")
         subprocess.Popen(
             ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden",
-             "-File", str(helper), "-Target", str(target), "-Staged", str(staged), "-ProcessId", str(os.getpid())],
+             "-File", str(helper), "-Target", str(target), "-Staged", str(staged),
+             "-ProcessId", str(os.getpid()), "-Log", str(log_path)],
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             close_fds=True,
         )
     else:
         helper = Path(tempfile.gettempdir()) / "wishlist-researcher-update.sh"
         helper.write_text(
-            '#!/bin/sh\nTARGET="$1"\nSTAGED="$2"\nPID="$3"\n'
+            '#!/bin/sh\nTARGET="$1"\nSTAGED="$2"\nPID="$3"\nLOG="$4"\n'
             'while kill -0 "$PID" 2>/dev/null; do sleep 0.4; done\n'
+            'echo "$(date -Iseconds) replacing $TARGET" >> "$LOG"\n'
             'BACKUP="${TARGET}.old"\n'
-            'mv -f "$TARGET" "$BACKUP" || exit 1\n'
-            'if mv -f "$STAGED" "$TARGET"; then chmod +x "$TARGET"; rm -f "$BACKUP"; "$TARGET" >/dev/null 2>&1 &\n'
-            'else mv -f "$BACKUP" "$TARGET"; exit 1; fi\n',
+            'mv -f "$TARGET" "$BACKUP" || { echo "$(date -Iseconds) backup failed" >> "$LOG"; exit 1; }\n'
+            'if mv -f "$STAGED" "$TARGET"; then chmod +x "$TARGET"; rm -f "$BACKUP"; "$TARGET" >/dev/null 2>&1 & echo "$(date -Iseconds) started new version" >> "$LOG"\n'
+            'else mv -f "$BACKUP" "$TARGET"; echo "$(date -Iseconds) restore failed" >> "$LOG"; exit 1; fi\n',
             encoding="utf-8",
         )
         helper.chmod(0o700)
-        subprocess.Popen(["/bin/sh", str(helper), str(target), str(staged), str(os.getpid())], close_fds=True, start_new_session=True)
+        subprocess.Popen(["/bin/sh", str(helper), str(target), str(staged), str(os.getpid()), str(log_path)], close_fds=True, start_new_session=True)
 
 
 class WishlistApp:
@@ -1461,6 +1674,8 @@ class WishlistApp:
         self.check_button.pack(side="right", padx=(8, 0))
         self.install_button = ttk.Button(footer, text="Install update", command=self.install_update, state="disabled")
         self.install_button.pack(side="right")
+        self.installer_button = ttk.Button(footer, text="Get installer", command=self.open_installer_page)
+        self.installer_button.pack(side="right", padx=(8, 0))
 
     def _build_research_tab(self) -> None:
         settings = ttk.LabelFrame(self.research_tab, text="Research settings", padding=10)
@@ -1829,6 +2044,13 @@ class WishlistApp:
 
         threading.Thread(target=worker, daemon=True).start()
 
+    def open_installer_page(self) -> None:
+        repo = self.repo_var.get().strip().removeprefix("https://github.com/").removesuffix(".git").strip("/")
+        if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo):
+            messagebox.showinfo("Update repository not set", "Enter the GitHub repository as owner/name in the research settings.")
+            return
+        webbrowser.open(f"https://github.com/{repo}/releases/latest")
+
     def install_update(self) -> None:
         if not self.current_release or not self.update_asset:
             return
@@ -1836,8 +2058,12 @@ class WishlistApp:
             messagebox.showinfo("Packaged app required", "Install updates from a packaged Windows or Linux release. Source checkouts update through Git.")
             return
         target = Path(sys.executable).resolve()
-        if not os.access(target.parent, os.W_OK):
-            messagebox.showerror("Cannot install here", "The app folder is not writable by this account. Move the app to a folder you can write to, then retry.")
+        release_url = str(self.current_release.get("html_url", "")).strip()
+        if not can_write_directory(target.parent):
+            detail = "The app folder is not writable by this account."
+            if release_url:
+                detail += f"\n\nDownload and run the installer from:\n{release_url}"
+            messagebox.showerror("Cannot install here", detail)
             return
         if not messagebox.askyesno("Install update", f"Download and install {self.current_release.get('tag_name')}? The current app will close and reopen after the update."):
             return
@@ -1927,8 +2153,12 @@ class WishlistApp:
                 elif kind == "update_error":
                     self.check_button.configure(state="normal")
                     self.install_button.configure(state="disabled")
-                    self.status_var.set("Update check failed.")
-                    messagebox.showerror("Update check failed", item[1])
+                    self.status_var.set("Update failed; see the update log.")
+                    detail = item[1]
+                    if self.current_release and self.current_release.get("html_url"):
+                        detail += f"\n\nRelease page:\n{self.current_release['html_url']}"
+                    detail += f"\n\nUpdate log:\n{update_log_path()}"
+                    messagebox.showerror("Update failed", detail)
                 elif kind == "install_ready":
                     _, target, staged = item
                     try:
@@ -1942,7 +2172,7 @@ class WishlistApp:
                         messagebox.showerror("Could not install update", str(exc))
                         self.check_button.configure(state="normal")
                         return
-                    self.status_var.set("Installing update; closing now…")
+                    self.status_var.set(f"Installing update; log: {update_log_path()}")
                     self.root.after(400, self.root.destroy)
                     return
         except queue.Empty:

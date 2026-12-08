@@ -182,6 +182,54 @@ class OutputCleanupTests(unittest.TestCase):
         self.assertIn("$34.99 each -> $77.33 delivered", output)
         self.assertIn("2 units", output)
 
+    def test_sorts_products_by_cheapest_delivered_total(self):
+        markdown = (
+            "## bathroom\n\n"
+            "- [expensive](https://a.example/1) — $1.00 -> $20.00 delivered\n"
+            "- [cheap](https://b.example/2) — $1.00 -> $10.00 delivered\n"
+            "- [middle](https://c.example/3) — $1.00 -> $15.00 delivered\n"
+        )
+        output = wa.sort_section_products(markdown)
+        self.assertLess(output.index("[cheap]"), output.index("[middle]"))
+        self.assertLess(output.index("[middle]"), output.index("[expensive]"))
+
+    def test_auto_fill_adds_missing_same_and_alternative(self):
+        evidence = [
+            {
+                "url": "https://a.example/1",
+                "page_title": "Example Product",
+                "name": "example",
+                "price_value": "10.00",
+            }
+        ]
+        candidate = {
+            "title": "Example Product",
+            "url": "https://b.example/2",
+            "price_value": 8.0,
+            "delivered_estimate": {"delivered_total": 14.0, "shipping_note": "estimated $5.00 shipping"},
+            "availability": "In stock",
+            "condition": "",
+            "seller": "Example Store",
+        }
+        original = wa._find_cheaper_options
+        wa._find_cheaper_options = lambda *args, **kwargs: {
+            "same_product_options": [candidate],
+            "alternative_options": [{**candidate, "title": "Other Product", "url": "https://c.example/3"}],
+            "ewg_records": [],
+        }
+        try:
+            output = wa.auto_fill_cheaper_options(
+                "## bathroom\n\n- [example](https://a.example/1) — $10.00 -> $16.00 delivered\n",
+                evidence,
+                10.5,
+                "60646",
+            )
+        finally:
+            wa._find_cheaper_options = original
+        self.assertIn("Same product from another source", output)
+        self.assertIn("Cheaper alternative", output)
+        self.assertIn("delivered", output)
+
     def test_section_total_uses_cheapest_option_per_product(self):
         markdown = (
             "## bathroom\n\n"

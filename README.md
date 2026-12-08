@@ -7,6 +7,8 @@ Wishlist Researcher is a small desktop app for Windows and Linux. Paste or open 
 - Accepts pasted URLs and Markdown, plain-text, or CSV lists of links. It uses nearby labels for names and infers a name from the product page when a link has no label. A separate entry is created for every in-scope URL.
 - Offers public web searches without an API key, with retailer-specific price and stock extraction for Target, Walmart, and Amazon plus structured page data for other retailers.
 - Adds a delivered-total sum to each section heading and, for each product, up to two verified cheaper options: an exact same product (used or refurbished allowed) and a different alternative product, both with tax and shipping calculated.
+- Sorts products within each section from the cheapest verified delivered total to the most expensive.
+- Automatically fills missing cheaper options even when the model does not call the research tool.
 - Optionally uses OpenAI web search or NVIDIA Nemotron with app-provided web-search, Bing Shopping, product-page, and cheaper-option tools for automated research and complete Markdown drafting.
 - Starts with the wishlist pipeline in the app and lets you edit and save it locally.
 - Pre-fetches each original product page before automated drafting, so verified prices and stock are written even when the model's draft is incomplete.
@@ -26,6 +28,12 @@ To use NVIDIA, first select **Automated research (NVIDIA Nemotron)**, then enter
 **Public web search (no API key)** does not call an AI model. Its method description and completion status say this explicitly. Select OpenAI or NVIDIA Nemotron to use an AI model; the **Test connection** button checks the currently selected provider.
 
 The app starts with ZIP code `60646`, a 10.5% estimated tax rate, and Chicago, Illinois as the search area. Change these in the Research tab for the delivery location. Tax and undisclosed shipping are estimates; review retailer checkout before buying.
+
+## Install on Windows
+
+Download `WishlistResearcher-setup.exe` from the latest release. The installer is per-user, does not require administrator rights, and installs to `%LOCALAPPDATA%\Programs\WishlistResearcher`. It also creates Start Menu and optional desktop shortcuts and an uninstall entry.
+
+If a self-update fails, use **Get installer** in the app footer to open the latest release page. Update logs are written to `%APPDATA%\WishlistResearcher\update.log`.
 
 ## Run from source
 
@@ -56,11 +64,26 @@ pyinstaller --noconfirm --clean --onefile --windowed --name WishlistResearcher -
 
 On Linux, use `--add-data "VERSION:."` and omit `--windowed`. Build separately on each target operating system; PyInstaller does not cross-compile Windows and Linux binaries.
 
+To build the Windows installer after the portable executable exists, install Inno Setup and run:
+
+```powershell
+$env:APP_VERSION = "0.7.0"
+iscc installer\wishlist_researcher.iss
+```
+
+The installer is written to `dist\WishlistResearcher-setup.exe`.
+
 ## GitHub releases and updates
 
-Push a version tag such as `v0.2.1`. The release workflow builds Windows x64 and Linux x64 binaries, creates a SHA-256 manifest, and publishes a GitHub release. In the app's Research tab, enter the repository as `owner/name`, choose **Check for updates**, then **Install update**. The install button appears only when a newer release for the current operating system is available. Keep the app in a folder writable by your account to install updates.
+Push a version tag such as `v0.7.0`, or run the `Build and publish desktop releases` workflow manually with a version input. The release workflow builds the Windows x64 portable executable, the per-user Windows installer, and the Linux x64 binary, creates a SHA-256 manifest, and publishes a GitHub release. In the app's Research tab, enter the repository as `owner/name`, choose **Check for updates**, then **Install update**. The install button appears only when a newer release for the current operating system is available. Keep the app in a folder writable by your account to install updates.
 
-The update checker reads public GitHub Releases. A GitHub repository must be created and the source pushed before release checking can work.
+The update checker reads public GitHub Releases. A GitHub repository must be created and the source pushed before release checking can work. Windows updates remove the downloaded file's Mark-of-the-Web block, verify that the new process stays running, and roll back to the previous version if it exits. Updates are logged to `%APPDATA%\WishlistResearcher\update.log`.
+
+## Version history and pipeline snapshots
+
+See [CHANGELOG.md](CHANGELOG.md) for the active release history and the pipeline used by each version. Full pipeline snapshots live in [docs/pipelines](docs/pipelines).
+
+For recommendations on adding licensed retailer/shopping APIs, exact-product matching, EWG data, and code-signing, see [RECOMMENDATIONS.md](RECOMMENDATIONS.md).
 
 ## Research review
 
