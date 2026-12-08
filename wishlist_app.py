@@ -31,7 +31,7 @@ from web_research import (
 
 
 APP_NAME = "Wishlist Researcher"
-APP_VERSION = "0.8.0"
+APP_VERSION = "0.9.0"
 MODE_WEB = "Public web search (no API key)"
 MODE_OPENAI = "Automated research (OpenAI API)"
 MODE_NVIDIA = "Automated research (NVIDIA Nemotron)"
@@ -1593,6 +1593,25 @@ def joplin_find_notebook(base_url: str, token: str, notebook: str) -> dict:
     raise ValueError(f"Joplin notebook '{notebook}' was not found. Available notebooks: {names}")
 
 
+def joplin_list_notes(base_url: str, token: str) -> list[dict]:
+    return _joplin_items(
+        base_url,
+        token,
+        "/notes",
+        {"fields": "id,title,parent_id,updated_time"},
+    )
+
+
+def joplin_get_note(base_url: str, token: str, note_id: str) -> dict:
+    return _joplin_request(
+        base_url,
+        token,
+        "GET",
+        "/notes/" + urllib.parse.quote(note_id, safe=""),
+        params={"fields": "id,title,body,parent_id,updated_time"},
+    )
+
+
 def joplin_list_note_titles(base_url: str, token: str, notebook_id: str) -> list[str]:
     notes = _joplin_items(
         base_url,
@@ -1768,9 +1787,15 @@ class WishlistApp:
         self.joplin_versions = saved_versions if isinstance(saved_versions, dict) else {}
         self.joplin_publishing = False
         self.joplin_testing = False
+        self.joplin_tree_loaded = False
+        self.joplin_tree_loading = False
+        self.joplin_tree_nodes: dict[str, tuple[str, dict]] = {}
+        self.joplin_notes_cache: dict[str, dict] = {}
+        self.joplin_preview_note_id = ""
         self.last_warnings: list[str] = []
         self._configure_style()
         self._build_ui()
+        self.notebook.bind("<<NotebookTabChanged>>", self._on_notebook_tab_changed)
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
         self.root.after(180, self._poll_queue)
 
@@ -1949,7 +1974,65 @@ class WishlistApp:
         self.joplin_tab_publish_button = ttk.Button(controls, text="Publish current output", command=self.publish_to_joplin)
         self.joplin_tab_publish_button.pack(side="right")
 
-        self.joplin_status_var = tk.StringVar(value="Not connected yet.")
+        explorer = ttk.LabelFrame(self.joplin_tab, text="Joplin notebooks and notes", padding=8)
+        explorer.pack(fill="both", expand=True, pady=(10, 0))
+        panes = ttk.Panedwindow(explorer, orient="horizontal")
+        panes.pack(fill="both", expand=True)
+        left = ttk.Frame(panes)
+        right = ttk.Frame(panes)
+        panes.add(left, weight=1)
+        panes.add(right, weight=2)
+
+        tree_frame = ttk.Frame(left)
+        tree_frame.pack(fill="both", expand=True)
+        self.joplin_tree = ttk.Treeview(tree_frame, show="tree", selectmode="browse")
+        tree_scroll = ttk.Scrollbar(tree_frame, orient="vertical", command=self.joplin_tree.yview)
+        self.joplin_tree.configure(yscrollcommand=tree_scroll.set)
+        self.joplin_tree.pack(side="left", fill="both", expand=True)
+        tree_scroll.pack(side="right", fill="y")
+        self.joplin_tree.tag_configure("notebook", font=("Segoe UI", 10, "bold"))
+        self.joplin_tree.bind("<<TreeviewSelect>>", self._on_joplin_tree_select)
+        self.joplin_tree.bind("<Double-1>", self._on_joplin_tree_double_click)
+
+        ttk.Label(right, text="Preview").pack(anchor="w")
+        preview_frame = ttk.Frame(right)
+        preview_frame.pack(fill="both", expand=True)
+        self.joplin_preview = tk.Text(
+            preview_frame,
+            wrap="word",
+            font=("Consolas", 9),
+            relief="flat",
+            padx=8,
+            pady=6,
+            state="disabled",
+        )
+        preview_scroll = ttk.Scrollbar(preview_frame, orient="vertical", command=self.joplin_preview.yview)
+        self.joplin_preview.configure(yscrollcommand=preview_scroll.set)
+        self.joplin_preview.pack(side="left", fill="both", expand=True)
+        preview_scroll.pack(side="right", fill="y")
+
+        explorer_controls = ttk.Frame(explorer)
+        explorer_controls.pack(fill="x", pady=(8, 0))
+        self.joplin_refresh_button = ttk.Button(explorer_controls, text="Refresh Joplin tree", command=self.refresh_joplin_explorer)
+        self.joplin_refresh_button.pack(side="left")
+        self.joplin_use_notebook_button = ttk.Button(
+            explorer_controls,
+            text="Use selected notebook",
+            command=self.use_selected_joplin_notebook,
+            state="disabled",
+        )
+        self.joplin_use_notebook_button.pack(side="left", padx=8)
+        self.joplin_import_button = ttk.Button(
+            explorer_controls,
+            text="Import selected note",
+            command=self.import_selected_joplin_note,
+            state="disabled",
+        )
+        self.joplin_import_button.pack(side="right")
+
+        self.joplin_status_var = tk.StringVar(
+            value="Open this tab or click Refresh to load Joplin notebooks and notes."
+        )
         ttk.Label(self.joplin_tab, textvariable=self.joplin_status_var, style="Sub.TLabel").pack(anchor="w", pady=(10, 0))
         ttk.Label(
             self.joplin_tab,
@@ -2036,11 +2119,242 @@ class WishlistApp:
 
     def save_joplin_settings(self) -> None:
         self._save_preferences()
+        self.joplin_tree_loaded = False
         self.joplin_status_var.set("Joplin settings saved locally.")
         messagebox.showinfo(
             "Joplin settings saved",
             "The Joplin URL, target notebook, and API token were saved only on this computer.",
         )
+
+    def _on_notebook_tab_changed(self, _event=None) -> None:
+        try:
+            selected = self.notebook.select()
+        except tk.TclError:
+            return
+        if (
+            selected == str(self.joplin_tab)
+            and not self.joplin_tree_loaded
+            and not self.joplin_tree_loading
+            and self.joplin_url_var.get().strip()
+            and self.joplin_token_var.get().strip()
+        ):
+            self.refresh_joplin_explorer()
+
+    def refresh_joplin_explorer(self) -> None:
+        if self.joplin_tree_loading:
+            return
+        base_url = self.joplin_url_var.get().strip()
+        token = self.joplin_token_var.get().strip()
+        if not base_url or not token:
+            messagebox.showwarning(
+                "Joplin settings required",
+                "Enter the Joplin URL and API token on the Joplin tab first.",
+            )
+            self.notebook.select(self.joplin_tab)
+            return
+        self.joplin_tree_loading = True
+        self.joplin_refresh_button.configure(state="disabled")
+        self.joplin_status_var.set("Loading Joplin notebooks and notes…")
+
+        def worker() -> None:
+            try:
+                folders = joplin_list_notebooks(base_url, token)
+                notes = joplin_list_notes(base_url, token)
+                self.bus.put(("joplin_tree_loaded", folders, notes))
+            except Exception as exc:
+                self.bus.put(("joplin_tree_error", str(exc)))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _populate_joplin_tree(self, folders: list[dict], notes: list[dict]) -> None:
+        tree = self.joplin_tree
+        tree.delete(*tree.get_children())
+        self.joplin_tree_nodes.clear()
+        self.joplin_notes_cache.clear()
+        folders_by_parent: dict[str, list[dict]] = {}
+        notes_by_parent: dict[str, list[dict]] = {}
+        for folder in folders:
+            folders_by_parent.setdefault(str(folder.get("parent_id") or ""), []).append(folder)
+        for note in notes:
+            notes_by_parent.setdefault(str(note.get("parent_id") or ""), []).append(note)
+
+        def insert_note(note: dict, parent_iid: str) -> None:
+            note_id = str(note.get("id", ""))
+            if not note_id:
+                return
+            iid = "note:" + note_id
+            tree.insert(
+                parent_iid,
+                "end",
+                iid=iid,
+                text="📄 " + str(note.get("title") or "Untitled note"),
+            )
+            self.joplin_tree_nodes[iid] = ("note", note)
+
+        def insert_folder(folder: dict, parent_iid: str = "") -> None:
+            folder_id = str(folder.get("id", ""))
+            if not folder_id:
+                return
+            iid = "nb:" + folder_id
+            tree.insert(
+                parent_iid,
+                "end",
+                iid=iid,
+                text="📁 " + str(folder.get("title") or "Untitled notebook"),
+                tags=("notebook",),
+                open=False,
+            )
+            self.joplin_tree_nodes[iid] = ("notebook", folder)
+            for child in sorted(
+                folders_by_parent.get(folder_id, []), key=lambda item: str(item.get("title", "")).lower()
+            ):
+                insert_folder(child, iid)
+            for note in sorted(
+                notes_by_parent.get(folder_id, []), key=lambda item: str(item.get("title", "")).lower()
+            ):
+                insert_note(note, iid)
+
+        for folder in sorted(
+            folders_by_parent.get("", []), key=lambda item: str(item.get("title", "")).lower()
+        ):
+            insert_folder(folder)
+        for note in sorted(
+            notes_by_parent.get("", []), key=lambda item: str(item.get("title", "")).lower()
+        ):
+            insert_note(note, "")
+
+        target = self.joplin_notebook_var.get().strip().lower()
+        target_iid = next(
+            (
+                iid
+                for iid, (kind, item) in self.joplin_tree_nodes.items()
+                if kind == "notebook"
+                and (
+                    str(item.get("title", "")).strip().lower() == target
+                    or str(item.get("id", "")) == target
+                )
+            ),
+            None,
+        )
+        if target_iid:
+            parent = tree.parent(target_iid)
+            while parent:
+                tree.item(parent, open=True)
+                parent = tree.parent(parent)
+            tree.selection_set(target_iid)
+            tree.see(target_iid)
+
+        self.joplin_tree_loaded = True
+        self.joplin_status_var.set(
+            f"Loaded {len(folders)} notebooks and {len(notes)} notes."
+        )
+
+    def _set_joplin_preview(self, text: str) -> None:
+        self.joplin_preview.configure(state="normal")
+        self.joplin_preview.delete("1.0", "end")
+        self.joplin_preview.insert("1.0", text)
+        self.joplin_preview.configure(state="disabled")
+
+    def _selected_joplin_item(self) -> tuple[str | None, dict | None]:
+        selection = self.joplin_tree.selection()
+        if not selection:
+            return None, None
+        return self.joplin_tree_nodes.get(selection[0], (None, None))
+
+    def _on_joplin_tree_select(self, _event=None) -> None:
+        kind, item = self._selected_joplin_item()
+        if kind == "notebook" and item is not None:
+            self.joplin_preview_note_id = ""
+            self.joplin_use_notebook_button.configure(state="normal")
+            self.joplin_import_button.configure(state="disabled")
+            self._set_joplin_preview(
+                f"Notebook: {item.get('title', '')}\n\nDouble-click or use 'Use selected notebook' to make it the publish target."
+            )
+            return
+        if kind == "note" and item is not None:
+            self.joplin_use_notebook_button.configure(state="disabled")
+            self.joplin_import_button.configure(state="normal")
+            note_id = str(item.get("id", ""))
+            cached = self.joplin_notes_cache.get(note_id)
+            if cached and "body" in cached:
+                self._set_joplin_preview(str(cached.get("body", "")))
+                return
+            self.joplin_preview_note_id = note_id
+            self._set_joplin_preview("Loading note…")
+            base_url = self.joplin_url_var.get().strip()
+            token = self.joplin_token_var.get().strip()
+
+            def worker() -> None:
+                try:
+                    note = joplin_get_note(base_url, token, note_id)
+                    self.bus.put(("joplin_note_loaded", note_id, note))
+                except Exception as exc:
+                    self.bus.put(("joplin_tree_error", str(exc)))
+
+            threading.Thread(target=worker, daemon=True).start()
+
+    def _on_joplin_tree_double_click(self, _event=None) -> None:
+        kind, _item = self._selected_joplin_item()
+        if kind == "note":
+            self.import_selected_joplin_note()
+        elif kind == "notebook":
+            self.use_selected_joplin_notebook()
+
+    def use_selected_joplin_notebook(self) -> None:
+        kind, item = self._selected_joplin_item()
+        if kind != "notebook" or item is None:
+            messagebox.showinfo("Select a notebook", "Select a notebook in the Joplin tree first.")
+            return
+        title = str(item.get("title", ""))
+        self.joplin_notebook_var.set(title)
+        self._save_preferences()
+        self.joplin_status_var.set(f"Publish target set to: {title}")
+
+    def import_selected_joplin_note(self) -> None:
+        kind, item = self._selected_joplin_item()
+        if kind != "note" or item is None:
+            messagebox.showinfo("Select a note", "Select a Joplin note in the tree first.")
+            return
+        note_id = str(item.get("id", ""))
+        cached = self.joplin_notes_cache.get(note_id)
+        if cached and "body" in cached:
+            self._apply_imported_joplin_note(cached)
+            return
+        base_url = self.joplin_url_var.get().strip()
+        token = self.joplin_token_var.get().strip()
+        self.joplin_import_button.configure(state="disabled")
+        self.joplin_status_var.set(f"Importing: {item.get('title', '')}")
+
+        def worker() -> None:
+            try:
+                note = joplin_get_note(base_url, token, note_id)
+                self.bus.put(("joplin_note_imported", note))
+            except Exception as exc:
+                self.bus.put(("joplin_tree_error", str(exc)))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _apply_imported_joplin_note(self, note: dict) -> None:
+        title = str(note.get("title") or "Joplin note")
+        body = str(note.get("body") or "")
+        if not body.strip():
+            messagebox.showwarning("Empty note", f"Joplin note '{title}' has no Markdown body to import.")
+            return
+        note_id = str(note.get("id", ""))
+        if note_id:
+            self.joplin_notes_cache[note_id] = note
+        self.input_text.delete("1.0", "end")
+        self.input_text.insert("1.0", body)
+        self.output_text.delete("1.0", "end")
+        self._set_output_mode("markdown")
+        safe_title = re.sub(r'[\\/:*?"<>|]+', " ", title).strip() or "joplin-note"
+        self.document_path = Path(safe_title + ".md")
+        self.path_var.set(f"Joplin note: {title}")
+        self.last_warnings = []
+        self.joplin_status_var.set(f"Imported: {title}")
+        self.status_var.set(f"Imported Joplin note: {title}")
+        self.notebook.select(self.research_tab)
+        self.joplin_import_button.configure(state="normal")
 
     def test_joplin_connection(self) -> None:
         if self.joplin_testing:
@@ -2409,6 +2723,30 @@ class WishlistApp:
                         "Joplin connected",
                         f"Found notebook:\n{notebook_title}\n\nNotebook ID: {notebook_item.get('id', '')}",
                     )
+                    self.joplin_tree_loaded = False
+                    self.refresh_joplin_explorer()
+                elif kind == "joplin_tree_loaded":
+                    _, folders, notes = item
+                    self.joplin_tree_loading = False
+                    self.joplin_refresh_button.configure(state="normal")
+                    self._populate_joplin_tree(folders, notes)
+                elif kind == "joplin_note_loaded":
+                    _, note_id, note = item
+                    self.joplin_notes_cache[note_id] = note
+                    if note_id == self.joplin_preview_note_id:
+                        self._set_joplin_preview(str(note.get("body", "")))
+                        self.joplin_status_var.set(f"Note: {note.get('title', '')}")
+                elif kind == "joplin_note_imported":
+                    _, note = item
+                    self._apply_imported_joplin_note(note)
+                elif kind == "joplin_tree_error":
+                    self.joplin_tree_loading = False
+                    self.joplin_testing = False
+                    self.joplin_refresh_button.configure(state="normal")
+                    self.joplin_test_button.configure(state="normal")
+                    self.joplin_import_button.configure(state="normal")
+                    self.joplin_status_var.set("Joplin tree failed to load.")
+                    messagebox.showerror("Joplin error", item[1])
                 elif kind == "joplin_published":
                     _, note, title, notebook_item, versions = item
                     self.joplin_publishing = False

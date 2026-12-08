@@ -44,6 +44,7 @@ Wishlist Researcher can publish the current Markdown output to Joplin Desktop th
 2. In Wishlist Researcher, open the **Joplin** tab.
 3. Enter the Joplin URL (default `http://127.0.0.1:41184`), the API token, and the target notebook (`02 notes` by default).
 4. Use **Test Joplin connection**, then **Publish to Joplin** from the Joplin tab or the Research actions row.
+5. The Joplin tab also shows a tree of all notebooks and notes. Expand a notebook, select a note to preview its Markdown, and use **Import selected note** to load it into the research input. Double-clicking a note also imports it. Select a notebook and use **Use selected notebook** to change the publish destination. **Refresh Joplin tree** reloads the tree after changes in Joplin.
 
 Each publish creates a new note named after the imported Markdown file with a version number, such as `wishlist v1`, `wishlist v2`, and so on. If a title collision occurs, a timestamp is appended instead of overwriting. No tags are added. The URL, token, notebook, and version counters are stored only in the local app settings.
 
@@ -81,7 +82,7 @@ On Linux, use `--add-data "VERSION:."` and omit `--windowed`. Build separately o
 To build the Windows installer after the portable executable exists, install Inno Setup and run:
 
 ```powershell
-$env:APP_VERSION = "0.8.0"
+$env:APP_VERSION = "0.9.0"
 iscc installer\wishlist_researcher.iss
 ```
 
@@ -89,7 +90,7 @@ The installer is written to `dist\WishlistResearcher-setup.exe`.
 
 ## GitHub releases and updates
 
-Push a version tag such as `v0.8.0`, or run the `Build and publish desktop releases` workflow manually with a version input. The release workflow builds the Windows x64 portable executable, the per-user Windows installer, and the Linux x64 binary, creates a SHA-256 manifest, and publishes a GitHub release. In the app's Research tab, enter the repository as `owner/name`, choose **Check for updates**, then **Install update**. The install button appears only when a newer release for the current operating system is available. Keep the app in a folder writable by your account to install updates.
+Push a version tag such as `v0.9.0`, or run the `Build and publish desktop releases` workflow manually with a version input. The release workflow builds the Windows x64 portable executable, the per-user Windows installer, and the Linux x64 binary, creates a SHA-256 manifest, and publishes a GitHub release. In the app's Research tab, enter the repository as `owner/name`, choose **Check for updates**, then **Install update**. The install button appears only when a newer release for the current operating system is available. Keep the app in a folder writable by your account to install updates.
 
 The update checker reads public GitHub Releases. A GitHub repository must be created and the source pushed before release checking can work. Windows updates remove the downloaded file's Mark-of-the-Web block, verify that the new process stays running, and roll back to the previous version if it exits. Updates are logged to `%APPDATA%\WishlistResearcher\update.log`.
 

@@ -4,12 +4,30 @@ This is the active version-history document for Wishlist Researcher. It records
 each released version, the user-visible changes, and the research pipeline used
 by that version.
 
-- Current version: **0.8.0**
+- Current version: **0.9.0**
 - Current pipeline: [research_pipeline.md](research_pipeline.md)
 - Pipeline snapshots: [docs/pipelines](docs/pipelines)
 - Improvement recommendations: [RECOMMENDATIONS.md](RECOMMENDATIONS.md)
 
 ## Version history
+
+### v0.9.0 — 2026-12-08
+
+**Changes**
+
+- Adds a Joplin notebook/note tree to the Joplin tab.
+- Loads all Joplin notebooks and notes through the local Data API, with a
+  refresh button and automatic loading when the tab is first opened.
+- Selecting a note shows a preview of its Markdown body.
+- Adds **Import selected note**, which loads the note body into the research
+  input and switches to the Research tab.
+- Adds **Use selected notebook**, which changes the publish target for future
+  versioned notes.
+- Double-clicking a note imports it; double-clicking a notebook selects it as
+  the publish target.
+- Highlights and opens the currently configured publish notebook in the tree.
+
+**Pipeline snapshot:** [docs/pipelines/v0.9.0.md](docs/pipelines/v0.9.0.md)
 
 ### v0.8.0 — 2026-12-08
 
