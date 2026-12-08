@@ -44,8 +44,10 @@ The **Local / OpenAI-compatible** research method uses a local server's `/v1/mod
 1. Load your model in LM Studio.
 2. Open the **Developer** tab and start the local server (default port `1234`).
 3. In Wishlist Researcher, select **Local / OpenAI-compatible**.
-4. Leave the base URL at `http://localhost:1234/v1` or enter the host/port for another machine.
+4. Leave the base URL at `http://localhost:1234/v1` or enter the host/port for another machine. If LM Studio is using a different port, **List local models** also checks 1235 and 1236 automatically.
 5. Use **List local models**, choose a model, then **Test local model**.
+
+If the app reports `No connection could be made because the target machine actively refused it`, LM Studio's local server is not running on that port. Start the server in LM Studio's Developer tab and retry.
 
 The app uses the same tool-calling research loop as NVIDIA mode. If a local model does not support tools, the app's deterministic preflight, automatic option fill, sorting, and totals still run, but the model cannot call `search_web` or `find_cheaper_options` directly.
 
@@ -106,7 +108,7 @@ On Linux, use `--add-data "VERSION:."` and omit `--windowed`. Build separately o
 To build the Windows installer after the portable executable exists, install Inno Setup and run:
 
 ```powershell
-$env:APP_VERSION = "0.10.0"
+$env:APP_VERSION = "0.10.1"
 iscc installer\wishlist_researcher.iss
 ```
 
@@ -114,7 +116,7 @@ The installer is written to `dist\WishlistResearcher-setup.exe`.
 
 ## GitHub releases and updates
 
-Push a version tag such as `v0.10.0`, or run the `Build and publish desktop releases` workflow manually with a version input. The release workflow builds the Windows x64 portable executable, the per-user Windows installer, and the Linux x64 binary, creates a SHA-256 manifest, and publishes a GitHub release. In the app's Research tab, enter the repository as `owner/name`, choose **Check for updates**, then **Install update**. The install button appears only when a newer release for the current operating system is available. Keep the app in a folder writable by your account to install updates.
+Push a version tag such as `v0.10.1`, or run the `Build and publish desktop releases` workflow manually with a version input. The release workflow builds the Windows x64 portable executable, the per-user Windows installer, and the Linux x64 binary, creates a SHA-256 manifest, and publishes a GitHub release. In the app's Research tab, enter the repository as `owner/name`, choose **Check for updates**, then **Install update**. The install button appears only when a newer release for the current operating system is available. Keep the app in a folder writable by your account to install updates.
 
 The update checker reads public GitHub Releases. A GitHub repository must be created and the source pushed before release checking can work. Windows updates remove the downloaded file's Mark-of-the-Web block, verify that the new process stays running, and roll back to the previous version if it exits. Updates are logged to `%APPDATA%\WishlistResearcher\update.log`.
 

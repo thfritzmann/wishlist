@@ -195,6 +195,22 @@ class OutputCleanupTests(unittest.TestCase):
         self.assertLess(output.index("[cheap]"), output.index("[middle]"))
         self.assertLess(output.index("[middle]"), output.index("[expensive]"))
 
+    def test_restore_missing_section_heading(self):
+        original = "## bathroom\n\n- [floss](https://www.target.com/p/-/A-94643937)\n"
+        output = "- [floss](https://www.target.com/p/-/A-94643937) — $1.00 -> $2.00 delivered\n"
+        restored = wa.restore_section_headings(output, original)
+        self.assertIn("## bathroom", restored)
+        self.assertLess(restored.index("## bathroom"), restored.index("[floss]"))
+
+    def test_clean_removes_malformed_top_level_option(self):
+        output = wa.clean_model_markdown(
+            "## bathroom\n\n"
+            "- [floss](https://www.target.com/p/-/A-94643937) — $1.00 -> $2.00 delivered\n"
+            "- Cheaper alternative: [other](https://www.example.com/p/2) — $1.00 -> $2.00 delivered\n"
+        )
+        self.assertNotIn("- Cheaper alternative:", output)
+        self.assertIn("[floss]", output)
+
     def test_auto_fill_adds_missing_same_and_alternative(self):
         evidence = [
             {

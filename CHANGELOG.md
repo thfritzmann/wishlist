@@ -4,12 +4,29 @@ This is the active version-history document for Wishlist Researcher. It records
 each released version, the user-visible changes, and the research pipeline used
 by that version.
 
-- Current version: **0.10.0**
+- Current version: **0.10.1**
 - Current pipeline: [research_pipeline.md](research_pipeline.md)
 - Pipeline snapshots: [docs/pipelines](docs/pipelines)
 - Improvement recommendations: [RECOMMENDATIONS.md](RECOMMENDATIONS.md)
 
 ## Version history
+
+### v0.10.1 — 2026-12-08
+
+**Changes**
+
+- Auto-detects LM Studio's local server on ports 1234, 1235, and 1236 when
+  the configured local base URL is not reachable.
+- Uses a larger test token budget and disables local reasoning for short
+  connection tests, so reasoning-capable models can return a visible reply.
+- Local research requests use `reasoning_effort: none` for faster drafting;
+  the app's deterministic research and option passes still run.
+- Restores section headings that local models omit and removes malformed
+  top-level option lines and bogus option headings from model output.
+- Adds regression tests for missing-heading restoration and malformed option
+  cleanup.
+
+**Pipeline snapshot:** [docs/pipelines/v0.10.1.md](docs/pipelines/v0.10.1.md)
 
 ### v0.10.0 — 2026-12-08
 

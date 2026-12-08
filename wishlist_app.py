@@ -31,7 +31,7 @@ from web_research import (
 
 
 APP_NAME = "Wishlist Researcher"
-APP_VERSION = "0.10.0"
+APP_VERSION = "0.10.1"
 MODE_WEB = "Public web search (no API key)"
 MODE_LOCAL = "Local / OpenAI-compatible"
 MODE_OPENAI = "Automated research (OpenAI API)"
@@ -267,8 +267,28 @@ def clean_model_markdown(text: str) -> str:
         if preface_like or (first_heading == 1 and preamble.strip().endswith(":")):
             lines = lines[first_heading:]
     cleaned: list[str] = []
+    dropping_bogus_section = False
     for line in lines:
+        heading = HEADING_RE.match(line)
+        if heading:
+            heading_text = heading.group(2).strip()
+            if re.match(
+                r"^(?:same product from another source|cheaper alternative|section)\b",
+                heading_text,
+                re.IGNORECASE,
+            ):
+                dropping_bogus_section = True
+                continue
+            dropping_bogus_section = False
+        if dropping_bogus_section:
+            continue
+        if re.match(r"^(?:same product from another source|cheaper alternative)\s*:", line, re.IGNORECASE) and not LIST_ITEM_RE.match(line):
+            continue
         item = LIST_ITEM_RE.match(line)
+        if item and len(item.group(1)) == 0 and _option_label(line):
+            # A top-level option is malformed; the automatic option pass will
+            # create the correct nested bullets.
+            continue
         if item and not urls_in_text(line) and PLACEHOLDER_RE.search(line):
             if len(item.group(1)) >= 2 or re.match(
                 r"^\s*[-*+]\s*(?:same product from another source|cheaper alternative)",
@@ -457,6 +477,44 @@ def _parse_option_line(
     if original_total is not None and total >= original_total - 0.005:
         return None
     return {"label": label, "line": line.rstrip(), "total": total}
+
+
+def restore_section_headings(output: str, original: str) -> str:
+    """Reinsert section headings that a model omitted before product entries."""
+    entries = extract_product_links(original)
+    section_by_url = {entry["url"]: entry.get("section", "") for entry in entries}
+    if not section_by_url:
+        return output
+    lines = output.splitlines()
+    rows = [(index, LIST_ITEM_RE.match(line)) for index, line in enumerate(lines)]
+    indents = [len(match.group(1)) for _, match in rows if match]
+    if not indents:
+        return output
+    top_indent = min(indents)
+    result: list[str] = []
+    current_section = ""
+    for line in lines:
+        heading = HEADING_RE.match(line)
+        if heading:
+            current_section = re.sub(
+                r"\s+—\s+\$[\d,]+\.\d{2}\s+total.*$",
+                "",
+                heading.group(2).strip(),
+            )
+            result.append(line)
+            continue
+        item = LIST_ITEM_RE.match(line)
+        if item and len(item.group(1)) == top_indent:
+            urls = product_urls_in_body(line)
+            expected = section_by_url.get(urls[0], "") if urls else ""
+            if expected and expected != current_section:
+                if not result or not HEADING_RE.match(result[-1] or ""):
+                    result.append(f"## {expected}")
+                current_section = expected
+            result.append(line)
+            continue
+        result.append(line)
+    return "\n".join(result).rstrip() + "\n"
 
 
 def repair_options(markdown: str, tax_rate: float, zipcode: str) -> str:
@@ -918,12 +976,13 @@ def run_research(
         detail = exc.read().decode("utf-8", errors="replace")[:1200]
         raise RuntimeError(f"Research request failed (HTTP {exc.code}): {detail}") from exc
     repaired = repair_original_entries(response_text(payload), evidence, tax_float)
+    repaired = restore_section_headings(repaired, markdown)
     repaired = auto_fill_cheaper_options(repaired, evidence, tax_float, zipcode, progress=progress)
     repaired = repair_options(repaired, tax_float, zipcode)
     return add_section_totals(sort_section_products(repaired))
 
 
-def local_list_models(base_url: str, api_key: str = "") -> list[str]:
+def local_list_models(base_url: str, api_key: str = "", timeout: int = 20) -> list[str]:
     base_url = base_url.strip().rstrip("/")
     if not re.match(r"https?://", base_url, re.IGNORECASE):
         raise ValueError("Local base URL must start with http:// or https://.")
@@ -936,7 +995,7 @@ def local_list_models(base_url: str, api_key: str = "") -> list[str]:
         },
     )
     try:
-        with urllib.request.urlopen(request, timeout=20) as response:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
             payload = json.loads(response.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
         detail = exc.read().decode("utf-8", errors="replace")[:500]
@@ -944,6 +1003,34 @@ def local_list_models(base_url: str, api_key: str = "") -> list[str]:
     except (urllib.error.URLError, TimeoutError) as exc:
         raise RuntimeError(f"Could not reach the local model server: {exc}") from exc
     return [str(item["id"]) for item in payload.get("data", []) if item.get("id")]
+
+
+def resolve_local_base_url(base_url: str, api_key: str = "") -> tuple[str, list[str]]:
+    """Return the first reachable local server URL and its model IDs."""
+    candidates: list[str] = []
+    for candidate in (
+        base_url.strip(),
+        "http://127.0.0.1:1234/v1",
+        "http://127.0.0.1:1235/v1",
+        "http://127.0.0.1:1236/v1",
+        "http://localhost:1235/v1",
+    ):
+        normalized = candidate.rstrip("/")
+        if normalized and normalized not in candidates:
+            candidates.append(normalized)
+    errors: list[str] = []
+    for candidate in candidates:
+        try:
+            models = local_list_models(candidate, api_key, timeout=3)
+            if models:
+                return candidate, models
+        except Exception as exc:
+            errors.append(f"{candidate}: {exc}")
+    detail = "; ".join(errors[-4:])
+    raise RuntimeError(
+        "Could not reach a local OpenAI-compatible server. Start LM Studio's local server "
+        "(Developer tab), then retry. Tried: " + detail
+    )
 
 
 def test_provider_connection(provider: str, api_key: str, model: str, base_url: str = "") -> str:
@@ -977,8 +1064,9 @@ def test_provider_connection(provider: str, api_key: str, model: str, base_url: 
         request_body = {
             "model": model,
             "messages": [{"role": "user", "content": "Reply with OK."}],
-            "max_tokens": 16,
+            "max_tokens": 128,
             "temperature": 0.1,
+            "reasoning_effort": "none",
             "stream": False,
         }
         endpoint = base_url + "/chat/completions"
@@ -1488,6 +1576,7 @@ def _run_chat_research(
                 reason = choices[0].get("finish_reason", "unknown")
                 raise ValueError(f"{provider_label} returned no Markdown output (finish reason: {reason}). Try again or reduce the link list size.")
             repaired = repair_original_entries(clean_model_markdown(answer), evidence, tax_float)
+            repaired = restore_section_headings(repaired, markdown)
             repaired = auto_fill_cheaper_options(repaired, evidence, tax_float, zipcode, progress=progress)
             repaired = repair_options(repaired, tax_float, zipcode)
             return add_section_totals(sort_section_products(repaired))
@@ -1582,6 +1671,7 @@ def run_local_research(
             "temperature": 0.6,
             "top_p": 0.95,
             "max_tokens": 12000,
+            "reasoning_effort": "none",
         },
         include_parallel_tools=False,
         system_role="system",
@@ -2246,8 +2336,8 @@ class WishlistApp:
 
         def worker() -> None:
             try:
-                ids = local_list_models(base_url, api_key)
-                self.bus.put(("local_models_loaded", ids))
+                candidate, ids = resolve_local_base_url(base_url, api_key)
+                self.bus.put(("local_models_loaded", candidate, ids))
             except Exception as exc:
                 self.bus.put(("local_models_error", str(exc)))
 
@@ -2273,17 +2363,19 @@ class WishlistApp:
         if provider == MODE_LOCAL and not base_url:
             messagebox.showwarning("Local URL required", "Enter the local OpenAI-compatible base URL, such as http://localhost:1234/v1.")
             return
-        if provider == MODE_LOCAL and not model:
+        if provider == MODE_LOCAL:
             try:
-                models = local_list_models(base_url, api_key)
+                base_url, models = resolve_local_base_url(base_url, api_key)
             except Exception as exc:
                 messagebox.showerror("Local models", str(exc))
                 return
-            if not models:
-                messagebox.showwarning("No local models", "The local server returned no models. Load a model in LM Studio first.")
-                return
-            model = models[0]
-            self.model_var.set(model)
+            self.local_base_url_var.set(base_url)
+            if not model:
+                if not models:
+                    messagebox.showwarning("No local models", "The local server returned no models. Load a model in LM Studio first.")
+                    return
+                model = models[0]
+                self.model_var.set(model)
         self.test_running = True
         self.test_api_button.configure(state="disabled")
         self.research_method_combo.configure(state="disabled")
@@ -2679,12 +2771,19 @@ class WishlistApp:
             messagebox.showwarning("API key required", f"Enter your {provider} API key to run automated product research. The key is used only for this run and is not saved.")
             return
         local_base_url = self.local_base_url_var.get().strip()
-        if use_local and not local_base_url:
-            messagebox.showwarning("Local URL required", "Enter the local OpenAI-compatible base URL, such as http://localhost:1234/v1.")
-            return
-        if use_local and not model.strip():
-            messagebox.showwarning("Local model required", "Choose a local model. Use 'List local models' to load the model names from the server.")
-            return
+        if use_local:
+            try:
+                local_base_url, local_models = resolve_local_base_url(local_base_url, api_key)
+            except Exception as exc:
+                messagebox.showerror("Local models", str(exc))
+                return
+            self.local_base_url_var.set(local_base_url)
+            if not model:
+                if not local_models:
+                    messagebox.showwarning("No local models", "The local server returned no models. Load a model in LM Studio first.")
+                    return
+                model = local_models[0]
+                self.model_var.set(model)
         try:
             rate = float(self.tax_var.get().strip())
             if not (0 <= rate <= 30):
@@ -2909,8 +3008,9 @@ class WishlistApp:
                 elif kind == "agent_progress":
                     self.status_var.set(item[1])
                 elif kind == "local_models_loaded":
-                    _, ids = item
+                    _, candidate, ids = item
                     self.local_models_button.configure(state="normal")
+                    self.local_base_url_var.set(candidate)
                     self.model_entry.configure(values=ids)
                     if ids and not self.model_var.get().strip():
                         self.model_var.set(ids[0])
