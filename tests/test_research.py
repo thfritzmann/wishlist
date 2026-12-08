@@ -313,6 +313,12 @@ class LocalProviderTests(unittest.TestCase):
             ids = wa.local_list_models("http://localhost:1234/v1", "")
         self.assertEqual(ids, ["model-a", "model-b"])
 
+    def test_split_markdown_sections(self):
+        sections = wa.split_markdown_sections("## A\n\n- a\n\n## B\n\n- b\n")
+        self.assertEqual(len(sections), 2)
+        self.assertTrue(sections[0].startswith("## A"))
+        self.assertTrue(sections[1].startswith("## B"))
+
     def test_local_research_uses_chat_completions(self):
         captured = {}
 
@@ -329,7 +335,7 @@ class LocalProviderTests(unittest.TestCase):
                 "10.5",
                 "Chicago, Illinois",
                 "pipeline",
-                "markdown",
+                "## A\n\n- [x](https://example.com/p/1)\n",
             )
         self.assertEqual(result, "ok")
         self.assertEqual(captured["endpoint"], "http://localhost:1234/v1/chat/completions")

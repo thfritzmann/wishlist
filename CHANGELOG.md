@@ -4,12 +4,30 @@ This is the active version-history document for Wishlist Researcher. It records
 each released version, the user-visible changes, and the research pipeline used
 by that version.
 
-- Current version: **0.10.1**
+- Current version: **0.11.0**
 - Current pipeline: [research_pipeline.md](research_pipeline.md)
 - Pipeline snapshots: [docs/pipelines](docs/pipelines)
 - Improvement recommendations: [RECOMMENDATIONS.md](RECOMMENDATIONS.md)
 
 ## Version history
+
+### v0.11.0 — 2026-12-08
+
+**Changes**
+
+- Fixes local-model output-limit failures by processing one Markdown section at
+  a time and increasing the local output budget.
+- Adds a compact-output instruction for local models and merges the per-section
+  drafts before sorting and computing section totals.
+- Switches the Windows-installed app to a PyInstaller **on-dir** build, avoiding
+  the `python312.dll` load failure caused by one-file temporary extraction.
+- Windows updates now run the installer instead of replacing a running one-file
+  executable.
+- Keeps a portable one-file Windows build as a separate release asset for
+  users who prefer it.
+- Adds section-splitting regression coverage.
+
+**Pipeline snapshot:** [docs/pipelines/v0.11.0.md](docs/pipelines/v0.11.0.md)
 
 ### v0.10.1 — 2026-12-08
 

@@ -53,9 +53,12 @@ jobs:
               encoding="utf-8",
           )
           Path("VERSION").write_text(os.environ["RELEASE_VERSION"].lstrip("v"), encoding="utf-8")
-      - name: Build Windows executable
+      - name: Build Windows portable executable
         if: runner.os == 'Windows'
-        run: pyinstaller --noconfirm --clean --onefile --windowed --name WishlistResearcher --add-data "VERSION;." --add-data "research_pipeline.md;." wishlist_app.py
+        run: pyinstaller --noconfirm --clean --onefile --windowed --name WishlistResearcherPortable --add-data "VERSION;." --add-data "research_pipeline.md;." wishlist_app.py
+      - name: Build Windows app for installer
+        if: runner.os == 'Windows'
+        run: pyinstaller --noconfirm --clean --onedir --windowed --name WishlistResearcher --add-data "VERSION;." --add-data "research_pipeline.md;." wishlist_app.py
       - name: Build Windows installer
         if: runner.os == 'Windows'
         shell: pwsh
@@ -75,7 +78,7 @@ jobs:
           import os
           import shutil
           from pathlib import Path
-          source = Path("dist") / ("WishlistResearcher.exe" if os.name == "nt" else "WishlistResearcher")
+          source = Path("dist") / ("WishlistResearcherPortable.exe" if os.name == "nt" else "WishlistResearcher")
           shutil.copy2(source, Path("dist") / os.environ["RELEASE_ASSET"])
       - uses: actions/upload-artifact@v4
         with:

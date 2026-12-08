@@ -33,7 +33,9 @@ The app starts with ZIP code `60646`, a 10.5% estimated tax rate, and Chicago, I
 
 ## Install on Windows
 
-Download `WishlistResearcher-setup.exe` from the latest release. The installer is per-user, does not require administrator rights, and installs to `%LOCALAPPDATA%\Programs\WishlistResearcher`. It also creates Start Menu and optional desktop shortcuts and an uninstall entry.
+Download `WishlistResearcher-setup.exe` from the latest release. The installer is per-user, does not require administrator rights, and installs to `%LOCALAPPDATA%\Programs\WishlistResearcher`. It installs an on-dir build rather than a one-file executable, which avoids the `python312.dll` temporary-extraction failure. It also creates Start Menu and optional desktop shortcuts and an uninstall entry.
+
+If you saw the `Failed to load Python DLL ... _MEI...python312.dll` error, install v0.11.0 once with the setup file. After that, future Windows updates run the installer automatically.
 
 If a self-update fails, use **Get installer** in the app footer to open the latest release page. Update logs are written to `%APPDATA%\WishlistResearcher\update.log`.
 
@@ -49,7 +51,7 @@ The **Local / OpenAI-compatible** research method uses a local server's `/v1/mod
 
 If the app reports `No connection could be made because the target machine actively refused it`, LM Studio's local server is not running on that port. Start the server in LM Studio's Developer tab and retry.
 
-The app uses the same tool-calling research loop as NVIDIA mode. If a local model does not support tools, the app's deterministic preflight, automatic option fill, sorting, and totals still run, but the model cannot call `search_web` or `find_cheaper_options` directly.
+The app uses the same tool-calling research loop as NVIDIA mode. Local research is processed one Markdown section at a time so a long wishlist does not exceed the local model's output limit. If a local model does not support tools, the app's deterministic preflight, automatic option fill, sorting, and totals still run, but the model cannot call `search_web` or `find_cheaper_options` directly.
 
 ### Recommended models for a GTX 1080 Ti (11 GB VRAM)
 
@@ -108,7 +110,7 @@ On Linux, use `--add-data "VERSION:."` and omit `--windowed`. Build separately o
 To build the Windows installer after the portable executable exists, install Inno Setup and run:
 
 ```powershell
-$env:APP_VERSION = "0.10.1"
+$env:APP_VERSION = "0.11.0"
 iscc installer\wishlist_researcher.iss
 ```
 
@@ -116,9 +118,9 @@ The installer is written to `dist\WishlistResearcher-setup.exe`.
 
 ## GitHub releases and updates
 
-Push a version tag such as `v0.10.1`, or run the `Build and publish desktop releases` workflow manually with a version input. The release workflow builds the Windows x64 portable executable, the per-user Windows installer, and the Linux x64 binary, creates a SHA-256 manifest, and publishes a GitHub release. In the app's Research tab, enter the repository as `owner/name`, choose **Check for updates**, then **Install update**. The install button appears only when a newer release for the current operating system is available. Keep the app in a folder writable by your account to install updates.
+Push a version tag such as `v0.11.0`, or run the `Build and publish desktop releases` workflow manually with a version input. The release workflow builds the Windows x64 portable executable, the per-user Windows installer, and the Linux x64 binary, creates a SHA-256 manifest, and publishes a GitHub release. In the app's Research tab, enter the repository as `owner/name`, choose **Check for updates**, then **Install update**. The install button appears only when a newer release for the current operating system is available. Keep the app in a folder writable by your account to install updates.
 
-The update checker reads public GitHub Releases. A GitHub repository must be created and the source pushed before release checking can work. Windows updates remove the downloaded file's Mark-of-the-Web block, verify that the new process stays running, and roll back to the previous version if it exits. Updates are logged to `%APPDATA%\WishlistResearcher\update.log`.
+The update checker reads public GitHub Releases. A GitHub repository must be created and the source pushed before release checking can work. On Windows, updates now download and run the per-user installer, which replaces the installed on-dir app and relaunches it. The portable one-file executable remains available as a separate asset for manual use. Updates are logged to `%APPDATA%\WishlistResearcher\update.log`.
 
 ## Version history and pipeline snapshots
 

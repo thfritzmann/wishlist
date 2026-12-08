@@ -31,7 +31,7 @@ from web_research import (
 
 
 APP_NAME = "Wishlist Researcher"
-APP_VERSION = "0.10.1"
+APP_VERSION = "0.11.0"
 MODE_WEB = "Public web search (no API key)"
 MODE_LOCAL = "Local / OpenAI-compatible"
 MODE_OPENAI = "Automated research (OpenAI API)"
@@ -1476,6 +1476,7 @@ def _run_chat_research(
     request_options: dict,
     include_parallel_tools: bool = True,
     system_role: str = "developer",
+    finalize: bool = True,
 ) -> str:
     entries = extract_product_links(markdown)
     if not entries:
@@ -1526,6 +1527,11 @@ def _run_chat_research(
         "<verified_original_page_data>\n" + evidence_json + "\n</verified_original_page_data>\n\n"
         "<product_link_list>\n" + markdown + "\n</product_link_list>"
     )
+    if provider_label == "Local model":
+        input_text += (
+            "\nKeep the output compact: one line per product and at most two option bullets. "
+            "Do not include explanations, repeat products, or add extra sections.\n"
+        )
     messages = [
         {"role": system_role, "content": SYSTEM_RULES + pipeline},
         {"role": "user", "content": input_text},
@@ -1579,7 +1585,9 @@ def _run_chat_research(
             repaired = restore_section_headings(repaired, markdown)
             repaired = auto_fill_cheaper_options(repaired, evidence, tax_float, zipcode, progress=progress)
             repaired = repair_options(repaired, tax_float, zipcode)
-            return add_section_totals(sort_section_products(repaired))
+            if finalize:
+                return add_section_totals(sort_section_products(repaired))
+            return repaired
 
         messages.append({
             "role": "assistant",
@@ -1640,6 +1648,22 @@ def run_nvidia_research(
     )
 
 
+def split_markdown_sections(markdown: str) -> list[str]:
+    """Split Markdown on level-2 headings so local models can draft one section at a time."""
+    lines = markdown.splitlines()
+    sections: list[str] = []
+    current: list[str] = []
+    for line in lines:
+        if re.match(r"^##\s+", line) and current:
+            sections.append("\n".join(current).strip() + "\n")
+            current = [line]
+        else:
+            current.append(line)
+    if current:
+        sections.append("\n".join(current).strip() + "\n")
+    return [section for section in sections if section.strip()]
+
+
 def run_local_research(
     api_key: str,
     model: str,
@@ -1656,26 +1680,63 @@ def run_local_research(
     base_url = base_url.strip().rstrip("/")
     if not re.match(r"https?://", base_url, re.IGNORECASE):
         raise ValueError("Local base URL must start with http:// or https://.")
-    return _run_chat_research(
-        api_key,
-        model.strip(),
-        zipcode,
-        tax_rate,
-        location,
-        pipeline,
-        markdown,
-        progress=progress,
-        endpoint=base_url + "/chat/completions",
-        provider_label="Local model",
-        request_options={
-            "temperature": 0.6,
-            "top_p": 0.95,
-            "max_tokens": 12000,
-            "reasoning_effort": "none",
-        },
-        include_parallel_tools=False,
-        system_role="system",
-    )
+    sections = split_markdown_sections(markdown)
+    product_sections = [section for section in sections if source_product_urls(section)]
+    if not product_sections:
+        raise ValueError("No in-scope product links were found.")
+    if len(product_sections) <= 1:
+        return _run_chat_research(
+            api_key,
+            model.strip(),
+            zipcode,
+            tax_rate,
+            location,
+            pipeline,
+            markdown,
+            progress=progress,
+            endpoint=base_url + "/chat/completions",
+            provider_label="Local model",
+            request_options={
+                "temperature": 0.6,
+                "top_p": 0.95,
+                "max_tokens": 16000,
+                "reasoning_effort": "none",
+            },
+            include_parallel_tools=False,
+            system_role="system",
+        )
+    outputs: list[str] = []
+    for index, section in enumerate(sections):
+        if not source_product_urls(section):
+            outputs.append(section.strip() + "\n")
+            continue
+        if progress:
+            progress(f"Local model section {index + 1}/{len(sections)}…")
+        outputs.append(
+            _run_chat_research(
+                api_key,
+                model.strip(),
+                zipcode,
+                tax_rate,
+                location,
+                pipeline,
+                section,
+                progress=progress,
+                endpoint=base_url + "/chat/completions",
+                provider_label="Local model",
+                request_options={
+                    "temperature": 0.6,
+                    "top_p": 0.95,
+                    "max_tokens": 16000,
+                    "reasoning_effort": "none",
+                },
+                include_parallel_tools=False,
+                system_role="system",
+                finalize=False,
+            )
+        )
+    merged = "\n\n".join(outputs)
+    return add_section_totals(sort_section_products(merged))
 
 
 def system_asset_name() -> str:
@@ -1683,7 +1744,7 @@ def system_asset_name() -> str:
     machine = platform.machine().lower()
     arch = "arm64" if machine in ("arm64", "aarch64") else "x64"
     if system == "windows":
-        return f"WishlistResearcher-windows-{arch}.exe"
+        return "WishlistResearcher-setup.exe"
     if system == "linux":
         return f"WishlistResearcher-linux-{arch}"
     raise RuntimeError("Automatic updates are available for Windows and Linux builds only.")
@@ -2949,7 +3010,9 @@ class WishlistApp:
             return
         target = Path(sys.executable).resolve()
         release_url = str(self.current_release.get("html_url", "")).strip()
-        if not can_write_directory(target.parent):
+        asset_name = str(self.update_asset.get("name", ""))
+        is_installer = os.name == "nt" and asset_name == "WishlistResearcher-setup.exe"
+        if not is_installer and not can_write_directory(target.parent):
             detail = "The app folder is not writable by this account."
             if release_url:
                 detail += f"\n\nDownload and run the installer from:\n{release_url}"
@@ -2965,12 +3028,15 @@ class WishlistApp:
         def worker() -> None:
             try:
                 data = download_asset(asset, release)
-                fd, name = tempfile.mkstemp(prefix="wishlist-update-", suffix=".new", dir=str(target.parent))
+                if is_installer:
+                    fd, name = tempfile.mkstemp(prefix="wishlist-setup-", suffix=".exe")
+                else:
+                    fd, name = tempfile.mkstemp(prefix="wishlist-update-", suffix=".new", dir=str(target.parent))
                 with os.fdopen(fd, "wb") as staged_file:
                     staged_file.write(data)
                 if os.name != "nt":
                     os.chmod(name, 0o755)
-                self.bus.put(("install_ready", target, Path(name)))
+                self.bus.put(("install_ready", target, Path(name), is_installer))
             except Exception as exc:
                 self.bus.put(("update_error", str(exc)))
 
@@ -3136,10 +3202,24 @@ class WishlistApp:
                     detail += f"\n\nUpdate log:\n{update_log_path()}"
                     messagebox.showerror("Update failed", detail)
                 elif kind == "install_ready":
-                    _, target, staged = item
+                    _, target, staged, is_installer = item
                     try:
                         self._save_preferences()
-                        schedule_install(target, staged)
+                        if is_installer:
+                            subprocess.Popen(
+                                [
+                                    str(staged),
+                                    "/VERYSILENT",
+                                    "/SUPPRESSMSGBOXES",
+                                    "/NORESTART",
+                                    "/CLOSEAPPLICATIONS",
+                                    "/SP-",
+                                    f'/LOG="{update_log_path()}"',
+                                ],
+                                close_fds=True,
+                            )
+                        else:
+                            schedule_install(target, staged)
                     except Exception as exc:
                         try:
                             staged.unlink(missing_ok=True)
