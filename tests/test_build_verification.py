@@ -1,0 +1,87 @@
+"""Build-verification contract without browsers, model calls, or credentials."""
+import json
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import build_verification as checker
+import local_runtime
+import readiness_diagnostics
+import wishlist_app as app
+
+
+class BuildVerificationTests(unittest.TestCase):
+    def fixture(self, root):
+        for name in checker.RESOURCES:
+            (root / name).write_text("2.1.2" if name == "VERSION" else "fixture resource", encoding="utf-8")
+        manager = root / "selenium-manager.exe"
+        manager.write_bytes(b"packaged-binary-fixture")
+        return manager
+
+    def test_missing_resource_writes_failure_report_without_settings_or_network(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            manager = self.fixture(root)
+            (root / "research_pipeline.md").unlink()
+            report = root / "reports" / "build.json"
+            with patch.object(sys, "_MEIPASS", str(root), create=True), \
+                 patch.object(checker, "_core_modules", return_value=["local_runtime", "option_research"]), \
+                 patch.object(checker, "_selenium_manager_path", return_value=manager), \
+                 patch.object(app, "load_settings", side_effect=AssertionError("settings forbidden")), \
+                 patch.object(local_runtime, "open_request", side_effect=AssertionError("network forbidden")):
+                status = checker.main(["--verify-build", "--report", str(report)])
+            result = json.loads(report.read_text())
+            self.assertEqual(status, 2)
+            self.assertFalse(result["ok"])
+            self.assertFalse(result["resources"]["research_pipeline.md"]["ok"])
+            self.assertFalse(result["model_calls"])
+            self.assertFalse(result["settings_read"])
+
+    def test_complete_bundle_succeeds_and_browser_failure_blocks_release_report(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            manager = self.fixture(root)
+            for browser, expected in ((False, 0), (True, 2)):
+                with self.subTest(browser=browser), \
+                     patch.object(sys, "_MEIPASS", str(root), create=True), \
+                     patch.object(sys, "frozen", True, create=True), \
+                     patch.object(checker, "_core_modules", return_value=["local_runtime"]), \
+                     patch.object(checker, "_selenium_manager_path", return_value=manager), \
+                     patch.object(readiness_diagnostics, "check_browser", return_value={"ok": False, "startup_ok": False}) as fixture:
+                    report = root / f"report-{browser}.json"
+                    self.assertEqual(checker.main(["--verify-build", "--report", str(report)] + (["--browser"] if browser else [])), expected)
+                    result = json.loads(report.read_text())
+                    self.assertEqual(result["ok"], not browser)
+                    self.assertTrue(result["frozen"])
+                    self.assertEqual(result["version"], "2.1.2")
+                    self.assertEqual(fixture.call_count, int(browser))
+
+    def test_missing_core_dependency_and_manager_are_reported_as_failures(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.fixture(root)
+            with patch.object(sys, "_MEIPASS", str(root), create=True), \
+                 patch.object(checker, "_core_modules", side_effect=ImportError("fixture dependency")), \
+                 patch.object(checker, "_selenium_manager_path", return_value=root / "missing-manager.exe"):
+                result = checker.verify()
+            self.assertFalse(result["ok"])
+            self.assertFalse(result["core_imports"]["ok"])
+            self.assertFalse(result["selenium_manager"]["ok"])
+
+    def test_app_routes_verification_before_gui_or_settings(self):
+        arguments = ["--verify-build", "--report", "fixture-report.json", "--browser"]
+        with patch.object(sys, "argv", ["WishlistResearcher.exe"] + arguments), \
+             patch.object(checker, "main", return_value=2) as verify, \
+             patch.object(app.tk, "Tk", side_effect=AssertionError("GUI forbidden")), \
+             patch.object(app, "load_settings", side_effect=AssertionError("settings forbidden")):
+            with self.assertRaises(SystemExit) as exit_status:
+                app.main()
+        self.assertEqual(exit_status.exception.code, 2)
+        verify.assert_called_once_with(arguments)
+
+
+if __name__ == "__main__":
+    unittest.main()

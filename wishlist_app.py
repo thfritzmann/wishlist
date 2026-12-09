@@ -24,6 +24,9 @@ import tkinter as tk
 import chart
 import marketplace_library
 import notifications
+
+import option_research
+
 import price_history
 import scheduler
 import wishlist_browser
@@ -42,18 +45,19 @@ from web_research import (
 
 
 APP_NAME = "Wishlist Researcher"
-APP_VERSION = "2.1.1"
+APP_VERSION = "2.1.2"
+LOCAL_BATCH_MAX_PRODUCTS = 3
 MODE_WEB = "Public web search (no API key)"
 MODE_LOCAL = "Local / OpenAI-compatible"
 MODE_OPENAI = "Automated research (OpenAI API)"
 MODE_NVIDIA = "Automated research (NVIDIA Nemotron)"
 NVIDIA_MODEL_DEFAULT = "nvidia/nemotron-3.5-super-vl-120b-a12b"
 LOCAL_MODEL_DEFAULT = "Llama-3-8B-Instruct-Q4_0"
-LOCAL_BASE_URL_DEFAULT = "http://localhost:1234/v1"
+LOCAL_BASE_URL_DEFAULT = "http://localhost:1235/v1"
 TELEGRAM_CHAT_DEFAULT = "9250414461"
 TELEGRAM_SECRET_NAME = "telegram-bot-token"
 SERPAPI_SECRET_NAME = "serpapi-key"
-SERPAPI_KEY_DEFAULT = "767be7890b059c02b44e4aeb12e3d0b0f280422820eec118646f618255289841"
+SERPAPI_KEY_DEFAULT = ""
 JOPLIN_DEFAULT_URL = "http://127.0.0.1:41184"
 JOPLIN_DEFAULT_NOTEBOOK = "02 notes"
 try:
@@ -120,6 +124,487 @@ LABELED_LINK_RE = re.compile(r"\[([^\]]*)\]\((https?://[^)\s]+)\)")
 DELIVERED_TOTAL_RE = re.compile(r"->\s*\$([\d,]+\.\d{2})", re.IGNORECASE)
 DOLLAR_AMOUNT_RE = re.compile(r"\$([\d,]+\.\d{2})")
 
+
+
+import math
+
+
+def _explicit_option_item(line: str) -> bool:
+    """Recognize a labeled offer, retaining constraints without offer evidence."""
+    item = LIST_ITEM_RE.match(line)
+    if not item:
+        return False
+    body = item.group(2)
+    # Detection only: emphasized source notes retain their original formatting.
+    normalized = re.sub(r"[*_`~]", "", body)
+    return bool(re.match(
+        r"(?:same product(?: from another source)?|exact same product|identical product|"
+        r"cheaper alternative|alternative product)\s*:", normalized, re.IGNORECASE,
+    ) and (urls_in_text(body) or DELIVERED_TOTAL_RE.search(body)))
+
+def _l01_reference_section_blocks(section: str) -> tuple[str, list[dict]]:
+    """Find supported source rows and retain each row's continuation context."""
+    lines = section.splitlines(keepends=True)
+    rows = [LIST_ITEM_RE.match(line.rstrip("\r\n")) for line in lines]
+    has_bare_source = any(
+        row is None and not HEADING_RE.match(line.rstrip("\r\n"))
+        and len(line.rstrip("\r\n")) == len(line.rstrip("\r\n").lstrip(" \t"))
+        and extract_product_links(line)
+        for line, row in zip(lines, rows)
+    )
+    indents = [len(row.group(1)) for row in rows if row]
+    top_indent = min(indents + ([0] if has_bare_source else []), default=0)
+    starts = []
+    for index, (line, row) in enumerate(zip(lines, rows)):
+        if HEADING_RE.match(line.rstrip("\r\n")):
+            continue
+        if row and len(row.group(1)) != top_indent:
+            continue
+        if not row and len(line) - len(line.lstrip(" \t")) > top_indent:
+            continue
+        entries = extract_product_links(line)
+        if entries:
+            starts.append((index, entries))
+    if not starts:
+        return section, []
+    prefix = "".join(lines[:starts[0][0]])
+    blocks = []
+    for index, (line_index, entries) in enumerate(starts):
+        next_index = starts[index + 1][0] if index + 1 < len(starts) else len(lines)
+        blocks.append({"text": "".join(lines[line_index:next_index]), "entries": entries})
+    return prefix, blocks
+
+def restore_source_context(output: str, original: str, evidence: list[dict] | None = None,
+                           tax_rate: float = 0.0) -> str:
+    """Restore source headings/context and continuation notes around fresh research.
+
+    Source product rows and old option subtrees are not copied. Current product
+    rows/options stay together; repeated links are consumed by section, label,
+    then occurrence. Exact identical repeated rows use source occurrence order.
+    """
+    model_blocks = []
+    model_link = re.compile(r"\[([^\]]*)\]\(\s*(?:<(https?://[^>\s]+)>|(https?://[^)\s]+))\s*\)")
+    for section in _l01_reference_document_sections(output):
+        prefix, blocks = _l01_reference_section_blocks(section["text"])
+        heading = next((HEADING_RE.match(line) for line in reversed(prefix.splitlines())
+                        if HEADING_RE.match(line)), None)
+        title = _heading_text(heading.group(2)) if heading else ""
+        for block in blocks:
+            lines = block["text"].splitlines()
+            item = LIST_ITEM_RE.match(lines[0])
+            body = item.group(2) if item else lines[0]
+            emphasis = re.match(r"^(\*{1,3}|_{1,3}|`+|~~)(?=\[)", body)
+            if emphasis:
+                body = body[len(emphasis.group(1)):]
+            link = model_link.match(body)
+            raw = re.match(r"https?://[^\s)>]+", body) if not link else None
+            # A URL inside prose or a textual tool-call payload is not a product
+            # row. Supported model rows start with a Markdown link or bare URL.
+            if not link and not raw:
+                continue
+            name = link.group(1) if link else ""
+            url = (link.group(2) or link.group(3)) if link else clean_url(raw.group(0))
+            suffix = body[(link or raw).end():]
+            if emphasis and suffix.startswith(emphasis.group(1)):
+                suffix = suffix[len(emphasis.group(1)):]
+            indent = item.group(1) if item else ""
+            lines[0] = f"{indent}- [{name or 'Product'}]({url}){suffix}"
+            model_blocks.append({**block, "text": "\n".join(lines), "name": name, "url": url,
+                                 "bare": not bool(link), "section": title, "used": False})
+    evidence_by_key = {(str(row["url"]), max(1, int(row.get("quantity") or 1))): row
+                       for row in evidence or [] if row.get("url")}
+    source_sections = _l01_reference_document_sections(original)
+    source_entries = []
+    for section in source_sections:
+        prefix, blocks = _l01_reference_section_blocks(section["text"])
+        section.update(prefix=prefix, blocks=blocks)
+        if section["protected"]:
+            continue
+        heading = next((HEADING_RE.match(line) for line in reversed(prefix.splitlines())
+                        if HEADING_RE.match(line)), None)
+        title = _heading_text(heading.group(2)) if heading else ""
+        for source in blocks:
+            for entry in source["entries"]:
+                entry["section"] = title
+                source_entries.append(entry)
+    quantities_by_url = {}
+    for entry in source_entries:
+        quantities_by_url.setdefault(entry["url"], set()).add(quantity_from_name(entry.get("name", "")))
+    ambiguous = {url for url, quantities in quantities_by_url.items() if len(quantities) > 1}
+    state = option_research.current_run()
+    if state is not None:
+        ambiguous.update(state.ambiguous_original_quantities)
+    # Reserve stronger matches for every occurrence before using fallbacks. A
+    # dropped first duplicate must not steal a later labeled row's new options.
+    for match_section, match_name in ((True, True), (True, False), (False, True), (False, False)):
+        for entry in source_entries:
+            if "model_block" in entry:
+                continue
+            chosen = next((block for block in model_blocks if not block["used"]
+                           and block["url"] == entry["url"]
+                           and (not match_section or block["section"] == entry["section"])
+                           and (not match_name or block["name"] == entry["name"])), None)
+            if chosen is not None:
+                chosen["used"] = True
+                entry["model_block"] = chosen
+    result = []
+    for section in source_sections:
+        if section["protected"]:
+            result.append(section["text"])
+            continue
+        prefix, blocks = section["prefix"], section["blocks"]
+        prefix_lines = []
+        title = ""
+        for line in prefix.splitlines():
+            heading = HEADING_RE.match(line)
+            if heading:
+                title = _heading_text(heading.group(2))
+                line = f"{heading.group(1)} {title}"
+            prefix_lines.append(line)
+        rendered = "\n".join(prefix_lines).rstrip()
+        if not blocks:
+            result.append(rendered + "\n" if rendered else "")
+            continue
+        rendered_blocks = []
+        for source in blocks:
+            source_lines = source["text"].splitlines()
+            source_item = LIST_ITEM_RE.match(source_lines[0])
+            source_indent = len(source_item.group(1)) if source_item else 0
+            notes = []
+            option_indent = None
+            for source_index, line in enumerate(source_lines[1:], start=1):
+                indent = len(line) - len(line.lstrip(" \t"))
+                if option_indent is not None:
+                    if not line.strip() or indent > option_indent:
+                        continue
+                    option_indent = None
+                option_context = [line]
+                if LIST_ITEM_RE.match(line):
+                    for child in source_lines[source_index + 1:]:
+                        child_indent = len(child) - len(child.lstrip(" \t"))
+                        if child.strip() and child_indent <= indent:
+                            break
+                        option_context.append(child.strip())
+                if _explicit_option_item(" ".join(option_context)):
+                    option_indent = indent
+                    continue
+                notes.append(line)
+            while notes and not notes[-1].strip():
+                notes.pop()
+            for entry_index, entry in enumerate(source["entries"]):
+                row = evidence_by_key.get((entry["url"], quantity_from_name(entry.get("name", ""))))
+                entry_evidence = {entry["url"]: row} if row is not None else {}
+                chosen = entry.get("model_block")
+                if chosen is not None:
+                    current = chosen["text"].splitlines()
+                    if chosen["bare"]:
+                        label = str(entry.get("name") or (row or {}).get("page_title") or "Product").replace("[", "(").replace("]", ")")
+                        current[0] = current[0].replace("[Product]", f"[{label}]", 1)
+                    current = [line for line in current if not re.fullmatch(r"</?tool_call>", line.strip(), re.IGNORECASE)]
+                    if row is not None and not re.search(r"\bUNRESOLVED:", current[0]):
+                        current = repair_original_entries("\n".join(current), [row], tax_rate).splitlines()
+                    if entry["url"] in ambiguous:
+                        retained, option_indent = [current[0]], None
+                        for index, line in enumerate(current[1:], start=1):
+                            indent = len(line) - len(line.lstrip(" \t"))
+                            if option_indent is not None:
+                                if not line.strip() or indent > option_indent:
+                                    continue
+                                option_indent = None
+                            context = [line]
+                            if LIST_ITEM_RE.match(line):
+                                for child in current[index + 1:]:
+                                    if child.strip() and len(child) - len(child.lstrip(" \t")) <= indent:
+                                        break
+                                    context.append(child.strip())
+                            if _explicit_option_item(" ".join(context)):
+                                option_indent = indent
+                            else:
+                                retained.append(line)
+                        current = retained
+                else:
+                    current = [_missing_product_line(entry, entry_evidence, tax_rate)]
+                # Remove exact echoes before restoring the source-owned notes once.
+                owned = {line.strip() for line in notes if line.strip()}
+                current = [line for index, line in enumerate(current)
+                           if index == 0 or line.strip() not in owned]
+                while current and not current[-1].strip():
+                    current.pop()
+                if entry_index == 0:
+                    product = LIST_ITEM_RE.match(current[0])
+                    product_indent = len(product.group(1)) if product else 0
+                    for line in notes:
+                        if line.strip():
+                            indent = len(line) - len(line.lstrip(" \t"))
+                            current.append(" " * (product_indent + max(2, indent - source_indent)) + line.lstrip(" \t"))
+                        else:
+                            current.append("")
+                rendered_blocks.append("\n".join(current).rstrip())
+        result.append((rendered + "\n\n" if rendered else "") + "\n\n".join(rendered_blocks) + "\n")
+    return "\n".join(part.rstrip("\n") for part in result).rstrip() + "\n"
+
+def _alternative_relevant(original: dict, candidate: dict) -> bool:
+    """Require a shared specific product type; unknown purpose is not a match.
+
+    This deliberately small taxonomy is a conservative guard, not semantic proof
+    of interchangeable specifications. Brands/marketing/title overlap alone do
+    not establish functional relevance. Ambiguous mixed-type titles are omitted.
+    """
+    groups = {
+        "camera": {"camera", "cameras", "camcorder", "camcorders"},
+        "lens": {"lens", "lenses"}, "tripod": {"tripod", "tripods"},
+        "light_stand": {"light stand", "light stands"},
+        "microphone": {"microphone", "microphones", "mic"},
+        "headphones": {"headphones", "earbuds", "earphones"},
+        "monitor": {"monitor", "monitors"}, "keyboard": {"keyboard", "keyboards"},
+        "mouse": {"mouse", "mice"}, "battery": {"battery", "batteries"},
+        "charger": {"charger", "chargers"}, "bag": {"bag", "bags", "case", "cases"},
+        "floss": {"floss"}, "toothpaste": {"toothpaste"},
+        "toothbrush": {"toothbrush", "toothbrushes"},
+        "moisturizer": {"lotion", "moisturizer", "moisturiser", "cream"},
+        "shampoo": {"shampoo"}, "conditioner": {"conditioner"},
+        "deodorant": {"deodorant", "antiperspirant"},
+        "soap": {"soap", "body wash", "hand wash"}, "sunscreen": {"sunscreen", "sunblock"},
+        "hose": {"hose", "hoses"},
+    }
+
+    def product_types(page):
+        title = str(page.get("title") or page.get("page_title") or page.get("name") or "")
+        # Category may add a known type, but a broad merchant category is not proof.
+        text = (title + " " + str(page.get("category") or "")).lower()
+        return {group for group, words in groups.items()
+                if any(re.search(r"\b" + re.escape(word) + r"\b", text) for word in words)}
+
+    left, right = product_types(original), product_types(candidate)
+    return len(left) == 1 and left == right
+
+def _l06_reference_unresolved(source: str, kind: str) -> str:
+    """Fresh URL-only failure rows: never reuse stale source/model prices."""
+    reasons = {
+        "context": "local context budget; shorten mandatory instructions or increase the configured context",
+        "truncated": "local output was truncated before completion",
+        "credentials": "configured local endpoint rejected credentials",
+        "capability": "local request capabilities require configuration",
+        "endpoint": "configured local endpoint redirected",
+        "transient": "configured local endpoint remained unavailable",
+        "malformed_tool": "local model repeated invalid tool arguments",
+        "tool_limit": "bounded local research limit reached",
+        "protocol": "local endpoint did not return usable final Markdown",
+        "http": "local endpoint request failed",
+    }
+    reason = reasons.get(kind, "local research could not complete")
+    rows = []
+    for entry in extract_product_links(source):
+        name = re.sub(r"\$[\d,.]+(?:\s*->\s*\$[\d,.]+)?", "", entry.get("name", ""))
+        name = name.replace("[", "(").replace("]", ")").strip(" -—:") or "Product"
+        rows.append(f"- [{name}]({entry['url']}) — UNRESOLVED: {reason}")
+    return "\n".join(rows) + "\n"
+
+def _positive_price(value):
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return number if math.isfinite(number) and number > 0 else None
+
+def _evidence_currency(page: dict) -> str:
+    currency = str(page.get("currency") or "").strip().upper()
+    # Legacy US retailer adapters can establish USD; a bare '$' alone cannot.
+    host = (urllib.parse.urlsplit(str(page.get("url") or "")).hostname or "").lower()
+    us_retailer = any(host == domain or host.endswith('.' + domain)
+                      for domain in ('target.com', 'walmart.com', 'amazon.com', 'bhphotovideo.com'))
+    if not currency and us_retailer and str(page.get("price") or "").strip().startswith("$"):
+        return "USD"
+    return currency
+
+def _merchant_evidence(page: dict) -> bool:
+    state = page.get("verification_state")
+    if state is not None:
+        return state == "merchant" and not page.get("error")
+    # Compatibility with older page-data records, never with arbitrary model text.
+    source = str(page.get("source") or "").lower()
+    return not page.get("error") and (
+        "(page data)" in str(page.get("availability") or "").lower()
+        or any(marker in source for marker in ("merchant page", "json-ld", "retailer page"))
+    )
+
+def _unavailable(page: dict) -> bool:
+    text = re.sub(r"[^a-z]+", " ", str(page.get("availability") or "").lower())
+    return any(value in text for value in (
+        "out of stock", "outofstock", "not in stock", "unavailable", "sold out", "soldout",
+        "discontinued", "listing ended", "ended listing", "no longer available",
+    ))
+
+def _available(page: dict) -> bool:
+    if _unavailable(page):
+        return False
+    text = str(page.get("availability") or "").lower()
+    return bool(re.search(r"\bin\s*stock\b|\binstock\b|\bavailable\b", text)) and not any(
+        marker in text for marker in ("not confirmed", "unknown", "not available", "preorder", "pre-order")
+    )
+
+def _usd_original(page: dict) -> bool:
+    return (_merchant_evidence(page) and _evidence_currency(page) == "USD"
+            and _positive_price(page.get("price_value")) is not None and not _unavailable(page))
+
+def _cached_evidence(url: str, zipcode: str, cache: dict) -> dict:
+    # Both caches preserve complete URLs. The shared cache lives only in this run.
+    state = option_research.current_run()
+    key = (url, zipcode)
+    if url not in cache and state is not None and key in state.pages:
+        cache[url] = dict(state.pages[key])
+    if url not in cache:
+        try:
+            page = fetch_product_page(url, zipcode)
+            cache[url] = dict(page) if isinstance(page, dict) else {}
+        except Exception as exc:
+            cache[url] = {"url": url, "verification_state": "unknown", "error": str(exc)[:220]}
+    if state is not None:
+        state.pages[key] = dict(cache[url])
+    return cache[url]
+
+def _identity_fields(page: dict) -> dict[str, str]:
+    raw = page.get("identifiers") or {}
+    if isinstance(raw, dict):
+        pairs = raw.items()
+    else:
+        pairs = re.findall(r"([A-Za-z0-9_]+)\s*[:=]\s*([^,;]+)", str(raw))
+    output = {}
+    for key, value in pairs:
+        key = str(key).lower()
+        value = re.sub(r"[^a-z0-9]", "", str(value).lower())
+        if not value:
+            continue
+        if key in {"gtin", "gtin8", "gtin12", "gtin13", "gtin14", "upc", "ean"}:
+            if not value.isdigit() or len(value) not in {8, 12, 13, 14}:
+                continue
+            key, value = "gtin", value.zfill(14)
+        if key in {"gtin", "isbn", "mpn", "model"}:
+            output[key] = value
+    return output
+
+def _variant_fields(page: dict) -> dict[str, str]:
+    raw = page.get("variants") or page.get("variant_attributes") or {}
+    output = {str(k).lower(): str(v).strip().lower() for k, v in raw.items()} if isinstance(raw, dict) else {}
+    title = str(page.get("title") or page.get("page_title") or "").lower()
+    # Contradictions visible in ordinary titles must override shared model identifiers.
+    for field, values in {
+        "color": ("red", "blue", "green", "black", "white", "pink", "silver", "gold"),
+        "flavor": ("mint", "unflavored", "unscented", "lavender", "vanilla"),
+    }.items():
+        found = [value for value in values if re.search(r"\b" + value + r"\b", title)]
+        if len(found) == 1:
+            output.setdefault(field, found[0])
+    pack = re.search(r"\b(?:pack\s+of\s+|)(\d+)\s*(?:pack|pk|count|ct)\b|\bpack\s+of\s+(\d+)\b", title)
+    if pack:
+        output.setdefault("pack_count", next(group for group in pack.groups() if group))
+    size = re.search(r"\b(\d+(?:\.\d+)?)\s*(ml|oz|ounce|ounces|gram|grams|gb|tb|mm|inch|inches)\b", title)
+    if size:
+        output.setdefault("size", size.group(1) + size.group(2))
+    generation = re.search(r"\b(?:generation|gen)\s*(\d+)\b|\b(\d+)(?:st|nd|rd|th)\s+generation\b", title)
+    if generation:
+        output.setdefault("generation", next(group for group in generation.groups() if group))
+    return output
+
+def _exact_product_match(original: dict, candidate: dict) -> bool:
+    left, right = _identity_fields(original), _identity_fields(candidate)
+    shared = left.keys() & right.keys()
+    if any(left[key] != right[key] for key in shared):
+        return False
+    strong = bool(shared & {"gtin", "isbn"})
+    if not strong and shared & {"mpn", "model"}:
+        left_brand, right_brand = str(original.get("brand") or "").lower(), str(candidate.get("brand") or "").lower()
+        strong = bool(left_brand and left_brand == right_brand)
+    if not strong:
+        return False
+    left_variants, right_variants = _variant_fields(original), _variant_fields(candidate)
+    # A known original attribute must be established on the candidate, and vice versa.
+    return all(left_variants.get(key) == right_variants.get(key)
+               for key in left_variants.keys() | right_variants.keys())
+
+def _ewg_record_url(page: dict) -> str:
+    # Only structured evidence attached by a trusted certification adapter qualifies.
+    # An arbitrary search result or model-written hyperlink never supplies this field.
+    record = page.get("ewg_record")
+    if not isinstance(record, dict) or record.get("verification_state") != "official" or record.get("is_verified") is not True:
+        return ""
+    url = str(record.get("url") or "")
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme != "https" or parsed.hostname not in {"ewg.org", "www.ewg.org"}:
+        return ""
+    if not re.search(r"/(?:skindeep/products/[^/]+|ewgverified/products/[^/]+)", parsed.path):
+        return ""
+    return url if _exact_product_match(page, record) else ""
+
+def _offer_from_evidence(url: str, page: dict, original: dict, tax_rate: float, label: str) -> dict | None:
+    if not _usd_original(original) or not _usd_original(page) or not _available(page):
+        return None
+    quantity = max(1, int(original.get("quantity") or 1))
+    # Explicitly different pack counts are not comparable without unit normalization.
+    left_pack, right_pack = _variant_fields(original).get("pack_count"), _variant_fields(page).get("pack_count")
+    if left_pack != right_pack:
+        return None
+    exact = _exact_product_match(original, page)
+    if label == "same" and not exact:
+        return None
+    if label == "alternative" and exact:
+        return None  # An identical listing is not a different alternative product.
+    if label == "alternative" and not _alternative_relevant(original, page):
+        return None
+    title = str(page.get("title") or page.get("page_title") or "Product")
+    personal_care = bool(PERSONAL_CARE_RE.search(str(original.get("title") or original.get("page_title") or original.get("name") or ""))
+                         or PERSONAL_CARE_RE.search(title))
+    ewg_url = _ewg_record_url(page) if label == "alternative" and personal_care else ""
+    if label == "alternative" and personal_care and not ewg_url:
+        return None
+    price = _positive_price(page.get("price_value"))
+    original_price = _positive_price(original.get("price_value"))
+    estimate = delivered_estimate(url, price * quantity, tax_rate)
+    original_estimate = delivered_estimate(str(original.get("url") or ""), original_price * quantity, tax_rate)
+    total = float(estimate["delivered_total"])
+    if total >= float(original_estimate["delivered_total"]) - 0.005:
+        return None
+    original_title = str(original.get("title") or original.get("page_title") or original.get("name") or "")
+    return {"title": title, "url": url, "price": f"${price:,.2f}", "price_value": price, "currency": "USD",
+            "verification_state": "merchant", "availability": page.get("availability", ""),
+            "condition": page.get("condition", ""), "source": page.get("source", ""),
+            "identifiers": page.get("identifiers", ""), "variants": _variant_fields(page),
+            "brand": page.get("brand", ""), "quantity": quantity, "seller": page.get("seller", ""),
+            "title_similarity": round(_title_similarity(original_title, title), 2),
+            "core_similarity": round(_core_similarity(original_title, title), 2),
+            "same_brand": _brand_match(original_title, title),
+            "delivered_estimate": estimate, "ewg_record": page.get("ewg_record"), "ewg_url": ewg_url,
+            "kind": "same_product" if exact else "alternative"}
+
+def _render_offer(offer: dict, label: str, tax_rate: float, indent: str = "  ") -> str:
+    title = " ".join(str(offer["title"]).split()).replace("[", "(").replace("]", ")")
+    prefix = "Same product from another source" if label == "same" else "Cheaper alternative"
+    notes = [f"{_format_tax_rate(tax_rate)} tax", str(offer["delivered_estimate"].get("shipping_note") or "")]
+    notes.extend(str(offer.get(key) or "") for key in ("availability", "condition"))
+    quantity = int(offer.get("quantity") or 1)
+    if quantity > 1:
+        notes.append(f"{quantity} units; same requested quantity")
+    line = (f"{indent}- {prefix}: [{title}]({offer['url']}) — ${offer['price_value']:,.2f}"
+            + (" each" if quantity > 1 else "")
+            + f" -> ${offer['delivered_estimate']['delivered_total']:,.2f} delivered ({'; '.join(n for n in notes if n)})")
+    if offer.get("ewg_url"):
+        line += f" ([EWG record]({offer['ewg_url']}))"
+    return line
+
+def _original_suffix(row: dict, url: str, tax_rate: float) -> str:
+    price = _positive_price(row.get("price_value"))
+    currency = _evidence_currency(row)
+    availability = str(row.get("availability") or "").replace(" (page data)", "")
+    if not _usd_original(row):
+        detail = f"{currency or 'currency unknown'} {price:,.2f}; " if price else ""
+        return f" — {detail}delivered estimate unavailable" + (f" ({availability})" if availability else "")
+    quantity = max(1, int(row.get("quantity") or 1))
+    estimate = delivered_estimate(url, price * quantity, tax_rate)
+    notes = [f"{_format_tax_rate(tax_rate)} tax", str(estimate.get("shipping_note") or ""), availability or "stock unknown"]
+    if quantity > 1:
+        notes.append(f"{quantity} units")
+    return (f" — ${price:,.2f}" + (" each" if quantity > 1 else "")
+            + f" -> ${estimate['delivered_total']:,.2f} delivered ({'; '.join(n for n in notes if n)})")
 
 def resource_path(name: str) -> Path:
     root = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
@@ -208,9 +693,8 @@ def top_level_product_urls(text: str) -> list[str]:
 
 
 def source_product_urls(text: str) -> list[str]:
-    top_level = top_level_product_urls(text)
-    scoped_text = "\n".join(in_scope_lines(text))
-    return top_level if top_level else urls_in_text(scoped_text)
+    """Use the same in-scope mixed-format parser as research and batching."""
+    return [entry["url"] for entry in extract_product_links(text)]
 
 
 def match_supplied_urls(original: str, result: str) -> tuple[list[str], list[str]]:
@@ -382,6 +866,9 @@ def validate_markdown(original: str, result: str) -> list[str]:
     ]
     if missing_totals:
         warnings.append(f"{len(missing_totals)} option bullet(s) have a price but no delivered total.")
+    unresolved = len(re.findall(r"(?m)^\s*[-*+]\s+.*\bUNRESOLVED:", result))
+    if unresolved:
+        warnings.append(f"Local research left {unresolved} product(s) explicitly unresolved; completed products were retained.")
     return warnings
 
 
@@ -482,72 +969,20 @@ def quantity_from_name(name: str) -> int:
 
 
 def repair_original_entries(output: str, evidence: list[dict], tax_rate: float) -> str:
-    """Replace model-written original lines with the app's verified page data.
-
-    The model sometimes keeps the input's supplied price and adds "page price
-    could not be confirmed" even though the preflight request just verified the
-    price.  This rewrite makes the verified data authoritative.
-    """
     lines = output.splitlines()
     rows = [(index, LIST_ITEM_RE.match(line)) for index, line in enumerate(lines)]
-    indents = [len(match.group(1)) for _, match in rows if match]
-    if not indents:
-        return output
-    top_indent = min(indents)
-    verified = {
-        str(row.get("url", "")): row
-        for row in evidence
-        if row.get("url") and str(row.get("currency") or "USD").upper() in {"", "USD"}
-    }
-    if not verified:
-        return output
+    top_indent = min((len(match.group(1)) for _, match in rows if match), default=0)
+    by_url = {str(row.get("url")): row for row in evidence if row.get("url")}
     for index, item in rows:
         if not item or len(item.group(1)) != top_indent:
             continue
+        _, url = _first_link(lines[index])
+        if url not in by_url:
+            continue
         line = lines[index]
-        matched = next((url for url in verified if url in line), None)
-        if not matched:
-            continue
-        line = line.replace(f"<{matched}>", matched)
-        lines[index] = line
-        row = verified[matched]
-        url_at = line.find(matched)
-        close = line.find(")", url_at)
-        if close == -1:
-            continue
-        prefix = line[: close + 1]
-        availability_only = re.sub(
-            r"\s*\(page data\)\s*$", "", str(row.get("availability") or "").strip()
-        )
-        if not row.get("price_value"):
-            if availability_only:
-                lines[index] = f"{prefix} — {availability_only}"
-            continue
-        try:
-            price_value = float(row["price_value"])
-        except (TypeError, ValueError):
-            continue
-        quantity = max(1, int(row.get("quantity") or 1))
-        subtotal = price_value * quantity
-        estimate = row.get("delivered_estimate") or delivered_estimate(matched, subtotal, tax_rate)
-        total = float(estimate["delivered_total"])
-        notes = [f"{_format_tax_rate(tax_rate)} tax"]
-        shipping_note = str(estimate.get("shipping_note") or "").strip()
-        if shipping_note:
-            notes.append(shipping_note)
-        if quantity > 1:
-            notes.append(f"{quantity} units")
-        availability = re.sub(r"\s*\(page data\)\s*$", "", str(row.get("availability") or "").strip())
-        if availability:
-            notes.append(availability)
-        condition = str(row.get("condition") or "").strip()
-        if condition and condition.lower() != "new":
-            notes.append(f"{condition} condition")
-        price_text = f"${price_value:,.2f}" + (" each" if quantity > 1 else "")
-        lines[index] = (
-            f"{prefix} — {price_text} -> ${total:,.2f} delivered "
-            f"({'; '.join(notes)})"
-        )
+        close = line.find(")", line.find(url))
+        if close >= 0:
+            lines[index] = line[:close + 1] + _original_suffix(by_url[url], url, tax_rate)
     return "\n".join(lines).rstrip() + "\n"
 
 
@@ -555,42 +990,11 @@ def _heading_text(value: str) -> str:
     return re.sub(r"\s+\u2014\s+\$[\d,.]+\.\d{2}\s+total.*$", "", value.strip()).strip()
 
 
-def _missing_product_line(
-    entry: dict[str, str], evidence_by_url: dict[str, dict], tax_rate: float
-) -> str:
-    """Build a product line for a supplied link the model dropped."""
-    row = evidence_by_url.get(entry.get("url", "")) or {}
-    name = (
-        str(row.get("page_title") or "").strip()
-        or str(entry.get("name") or "").strip()
-        or "Product"
-    )
-    name = name.replace("[", "(").replace("]", ")")
+def _missing_product_line(entry: dict[str, str], evidence_by_url: dict[str, dict], tax_rate: float) -> str:
     url = entry.get("url", "")
-    line = f"- [{name}]({url})"
-    price_value = row.get("price_value")
-    if price_value:
-        try:
-            price = float(price_value)
-        except (TypeError, ValueError):
-            price = 0.0
-        if price > 0:
-            estimate = row.get("delivered_estimate") or delivered_estimate(url, price, tax_rate)
-            notes = [f"{_format_tax_rate(tax_rate)} tax", str(estimate.get("shipping_note") or "").strip()]
-            availability = re.sub(
-                r"\s*\(page data\)\s*$", "", str(row.get("availability") or "").strip()
-            )
-            if availability:
-                notes.append(availability)
-            note_text = "; ".join(note for note in notes if note)
-            line += f" \u2014 ${price:,.2f} -> ${float(estimate['delivered_total']):,.2f} delivered ({note_text})"
-            return line
-    availability_only = re.sub(
-        r"\s*\(page data\)\s*$", "", str(row.get("availability") or "").strip()
-    )
-    if availability_only:
-        line += f" \u2014 {availability_only}"
-    return line
+    row = evidence_by_url.get(url) or {}
+    name = str(row.get("page_title") or entry.get("name") or "Product").replace("[", "(").replace("]", ")")
+    return f"- [{name}]({url})" + _original_suffix(row, url, tax_rate)
 
 
 def _section_insert_index(lines: list[str], section: str, top_indent: int) -> int:
@@ -737,50 +1141,22 @@ def _option_label(line: str) -> str:
     return ""
 
 
-def _parse_option_line(
-    line: str,
-    original_total: float | None,
-    tax_rate: float,
-    zipcode: str,
-) -> dict | None:
+def _parse_option_line(line: str, original_total: float | None, tax_rate: float, zipcode: str,
+                       *, original_evidence: dict | None = None, evidence_cache: dict | None = None) -> dict | None:
     label = _option_label(line)
-    if not label:
-        return None
     link = LABELED_LINK_RE.search(line)
-    if not link:
+    if not label or not link or original_total is None or original_evidence is None:
         return None
     url = link.group(2).strip()
-    if SEARCH_URL_RE.search(url):
+    if SEARCH_URL_RE.search(url) or url == original_evidence.get("url"):
         return None
-    total = _line_delivered_total(line)
-    price_match = DOLLAR_AMOUNT_RE.search(line)
-    price_value = float(price_match.group(1).replace(",", "")) if price_match else 0.0
-    page: dict = {}
-    if total is None or price_value <= 0:
-        page = fetch_product_page(url, zipcode)
-        if str(page.get("currency") or "USD").upper() not in {"", "USD"}:
-            return None
-        try:
-            price_value = float(page.get("price_value") or 0)
-        except (TypeError, ValueError):
-            price_value = 0.0
-    if total is None:
-        if price_value <= 0:
-            return None
-        estimate = delivered_estimate(url, price_value, tax_rate)
-        total = float(estimate["delivered_total"])
-        notes = [f"{_format_tax_rate(tax_rate)} tax", str(estimate.get("shipping_note") or "").strip()]
-        availability = re.sub(r"\s*\(page data\)\s*$", "", str(page.get("availability") or "").strip())
-        if availability:
-            notes.append(availability)
-        condition = str(page.get("condition") or "").strip()
-        if condition and condition.lower() != "new":
-            notes.append(f"{condition} condition")
-        note_text = "; ".join(note for note in notes if note)
-        line = f"{line.rstrip()} — ${price_value:,.2f} -> ${total:,.2f} delivered ({note_text})"
-    if original_total is not None and total >= original_total - 0.005:
+    cache = evidence_cache if evidence_cache is not None else {}
+    page = _cached_evidence(url, zipcode, cache)
+    offer = _offer_from_evidence(url, page, original_evidence, tax_rate, label)
+    if offer is None:
         return None
-    return {"label": label, "line": line.rstrip(), "total": total}
+    return {"label": label, "line": _render_offer(offer, label, tax_rate),
+            "total": offer["delivered_estimate"]["delivered_total"]}
 
 
 def restore_section_headings(output: str, original: str) -> str:
@@ -821,56 +1197,45 @@ def restore_section_headings(output: str, original: str) -> str:
     return "\n".join(result).rstrip() + "\n"
 
 
-def repair_options(markdown: str, tax_rate: float, zipcode: str) -> str:
-    """Keep at most one cheaper same-product and one cheaper alternative per item.
-
-    Options without a verifiable delivered total are dropped, and each retained
-    option is normalized to include tax and shipping.  This is what guarantees
-    the two requested alternatives are actually cheaper than the original.
-    """
+def repair_options(markdown: str, tax_rate: float, zipcode: str, *, evidence: list[dict] | None = None,
+                   evidence_cache: dict | None = None) -> str:
+    cache = evidence_cache if evidence_cache is not None else {}
+    for row in evidence or []:
+        if row.get("url"):
+            cache.setdefault(str(row["url"]), row)
     lines = markdown.splitlines()
-    rows = [(index, LIST_ITEM_RE.match(line)) for index, line in enumerate(lines)]
-    indents = [len(match.group(1)) for _, match in rows if match]
-    if not indents:
-        return markdown
-    top_indent = min(indents)
-    output: list[str] = []
-    index = 0
+    top_indent = min((len(m.group(1)) for line in lines if (m := LIST_ITEM_RE.match(line))), default=0)
+    output, index = [], 0
     while index < len(lines):
         line = lines[index]
         item = LIST_ITEM_RE.match(line)
-        if not item or len(item.group(1)) != top_indent or not urls_in_text(line):
+        _, url = _first_link(line)
+        if not item or len(item.group(1)) != top_indent or not url:
             output.append(line)
             index += 1
             continue
-        original_total = _line_delivered_total(line)
-        options: dict[str, dict] = {}
-        extras: list[str] = []
-        cursor = index + 1
+        cursor, candidates = index + 1, []
         while cursor < len(lines):
             candidate = lines[cursor]
-            candidate_item = LIST_ITEM_RE.match(candidate)
-            if candidate_item and len(candidate_item.group(1)) > top_indent:
-                parsed = _parse_option_line(candidate, original_total, tax_rate, zipcode)
-                if parsed is None:
-                    if _option_label(candidate):
-                        pass  # Unverifiable option: remove it.
-                    else:
-                        extras.append(candidate)
-                else:
-                    existing = options.get(parsed["label"])
-                    if existing is None or parsed["total"] < existing["total"]:
-                        options[parsed["label"]] = parsed
-                cursor += 1
+            match = LIST_ITEM_RE.match(candidate)
+            if match and len(match.group(1)) > top_indent:
+                candidates.append(candidate)
+            elif candidate.strip():
+                break
+            cursor += 1
+        options, extras = {}, []
+        # Only inspect original pages if there are proposed options to verify.
+        original = _cached_evidence(url, zipcode, cache) if any(_option_label(c) for c in candidates) else {}
+        for candidate in candidates:
+            if not _option_label(candidate):
+                extras.append(candidate)
                 continue
-            if not candidate.strip():
-                cursor += 1
-                continue
-            break
+            parsed = _parse_option_line(candidate, _line_delivered_total(line), tax_rate, zipcode,
+                                        original_evidence=original, evidence_cache=cache)
+            if parsed and (parsed["label"] not in options or parsed["total"] < options[parsed["label"]]["total"]):
+                options[parsed["label"]] = parsed
         output.append(line)
-        for label in ("same", "alternative"):
-            if label in options:
-                output.append(options[label]["line"])
+        output.extend(options[label]["line"] for label in ("same", "alternative") if label in options)
         output.extend(extras)
         if cursor < len(lines) and lines[cursor].strip():
             output.append("")
@@ -950,7 +1315,7 @@ def add_section_totals(markdown: str) -> str:
             output.append(line)
             continue
         if in_product and item and len(item.group(1)) > top_indent:
-            total = _line_delivered_total(line)
+            total = _line_delivered_total(line) if _explicit_option_item(line) and LABELED_LINK_RE.search(line) else None
             if total is not None:
                 product_min = total if product_min is None else min(product_min, total)
             output.append(line)
@@ -989,9 +1354,13 @@ def sort_section_products(markdown: str) -> str:
                 candidate_item = LIST_ITEM_RE.match(candidate)
                 if candidate_item and len(candidate_item.group(1)) > top_indent:
                     block.append(candidate)
-                    nested_total = _line_delivered_total(candidate)
+                    nested_total = _line_delivered_total(candidate) if _explicit_option_item(candidate) and LABELED_LINK_RE.search(candidate) else None
                     if nested_total is not None:
                         cost = nested_total if cost is None else min(cost, nested_total)
+                    cursor += 1
+                    continue
+                if candidate.strip() and not candidate_item and len(candidate) - len(candidate.lstrip(" \t")) > top_indent:
+                    block.append(candidate)
                     cursor += 1
                     continue
                 if not candidate.strip():
@@ -1021,148 +1390,72 @@ def sort_section_products(markdown: str) -> str:
     return "\n".join(output).strip() + "\n"
 
 
-def auto_fill_cheaper_options(
-    markdown: str,
-    evidence: list[dict],
-    tax_rate: float,
-    zipcode: str,
-    progress=None,
-) -> str:
-    """Add missing same-product and alternative bullets using live option research."""
-    evidence_by_url = {str(row.get("url", "")): row for row in evidence if row.get("url")}
+@option_research.within_run
+def auto_fill_cheaper_options(markdown: str, evidence: list[dict], tax_rate: float, zipcode: str,
+                              progress=None, *, evidence_cache: dict | None = None) -> str:
+    cache = evidence_cache if evidence_cache is not None else {}
+    by_url = {str(row.get("url")): row for row in evidence if row.get("url")}
+    cache.update({url: row for url, row in by_url.items() if url not in cache})
+    # Invalid model labels must not suppress the missing-category search.
+    markdown = repair_options(markdown, tax_rate, zipcode, evidence=evidence, evidence_cache=cache)
     lines = markdown.splitlines()
-    rows = [(index, LIST_ITEM_RE.match(line)) for index, line in enumerate(lines)]
-    indents = [len(match.group(1)) for _, match in rows if match]
-    if not indents:
-        return markdown
-    top_indent = min(indents)
-    output: list[str] = []
-    index = 0
-    completed = 0
-    total_products = sum(
-        1
-        for _, match in rows
-        if match and len(match.group(1)) == top_indent and urls_in_text(lines[_])
-    )
+    top_indent = min((len(m.group(1)) for line in lines if (m := LIST_ITEM_RE.match(line))), default=0)
+    output, index = [], 0
     while index < len(lines):
         line = lines[index]
         item = LIST_ITEM_RE.match(line)
-        if not item or len(item.group(1)) != top_indent or not urls_in_text(line):
+        _, url = _first_link(line)
+        if not item or len(item.group(1)) != top_indent or not url:
             output.append(line)
             index += 1
             continue
-        output.append(line)
-        original_total = _line_delivered_total(line)
-        url = product_urls_in_body(line)[0] if product_urls_in_body(line) else ""
-        row = evidence_by_url.get(url, {})
-        existing_labels: set[str] = set()
-        cursor = index + 1
-        block_options: list[str] = []
+        cursor, block = index + 1, []
         while cursor < len(lines):
-            candidate = lines[cursor]
-            candidate_item = LIST_ITEM_RE.match(candidate)
-            if candidate_item and len(candidate_item.group(1)) > top_indent:
-                label = _option_label(candidate)
-                if label:
-                    existing_labels.add(label)
-                block_options.append(candidate)
-                cursor += 1
-                continue
-            if not candidate.strip():
-                cursor += 1
-                continue
-            break
-        output.extend(block_options)
-        if original_total is not None and row.get("price_value"):
-            missing = [label for label in ("same", "alternative") if label not in existing_labels]
-            if missing:
-                title = str(row.get("page_title") or row.get("name") or "")
-                personal_care = bool(PERSONAL_CARE_RE.search(title) or PERSONAL_CARE_RE.search(str(row.get("name", ""))))
-                if progress:
-                    progress(f"Finding cheaper options {completed + 1}/{total_products} · {title[:70]}")
-                result = _find_cheaper_options(
-                    url,
-                    title,
-                    original_total,
-                    personal_care,
-                    3,
-                    zipcode,
-                    tax_rate,
-                )
-                ewg_url = ""
-                if personal_care and result.get("ewg_records"):
-                    ewg_url = str(result["ewg_records"][0].get("url", ""))
-                for label in missing:
-                    key = "same_product_options" if label == "same" else "alternative_options"
-                    candidates = result.get(key) or []
-                    if not candidates:
-                        continue
-                    candidate = candidates[0]
-                    estimate = candidate.get("delivered_estimate") or {}
-                    notes = [f"{_format_tax_rate(tax_rate)} tax"]
-                    shipping_note = str(estimate.get("shipping_note") or "").strip()
-                    if shipping_note:
-                        notes.append(shipping_note)
-                    availability = re.sub(
-                        r"\s*\(page data\)\s*$", "", str(candidate.get("availability") or "").strip()
-                    )
-                    if availability:
-                        notes.append(availability)
-                    condition = str(candidate.get("condition") or "").strip()
-                    if condition and condition.lower() != "new":
-                        notes.append(f"{condition} condition")
-                    seller = str(candidate.get("seller") or "").strip()
-                    if seller:
-                        notes.append(f"seller: {seller}")
-                    label_text = "Same product from another source" if label == "same" else "Cheaper alternative"
-                    bullet = (
-                        f"  - {label_text}: [{candidate['title']}]({candidate['url']}) — "
-                        f"${float(candidate['price_value']):,.2f} -> "
-                        f"${float(estimate['delivered_total']):,.2f} delivered "
-                        f"({'; '.join(note for note in notes if note)})"
-                    )
-                    if label == "alternative" and personal_care:
-                        if ewg_url:
-                            bullet += f" ([EWG record]({ewg_url}))"
-                        else:
-                            bullet += " (EWG record not verified)"
-                    output.append(bullet)
-                completed += 1
+            match = LIST_ITEM_RE.match(lines[cursor])
+            if match and len(match.group(1)) > top_indent:
+                block.append(lines[cursor])
+            elif lines[cursor].strip():
+                break
+            cursor += 1
+        output.append(line)
+        output.extend(block)
+        row = by_url.get(url, {})
+        labels = {_option_label(candidate) for candidate in block}
+        missing = [label for label in ("same", "alternative") if label not in labels]
+        if missing and _usd_original(row) and _line_delivered_total(line) is not None:
+            title = str(row.get("page_title") or row.get("title") or row.get("name") or "")
+            personal_care = bool(PERSONAL_CARE_RE.search(title))
+            if progress:
+                progress(f"Finding verified cheaper options · {title[:70]}")
+            result = _find_cheaper_options(url, title, _line_delivered_total(line), personal_care, 3,
+                                            zipcode, tax_rate, original_evidence=row, evidence_cache=cache, progress=progress)
+            for label in missing:
+                key = "same_product_options" if label == "same" else "alternative_options"
+                for candidate in result.get(key) or []:
+                    candidate_url = str(candidate.get("url") or "")
+                    page = _cached_evidence(candidate_url, zipcode, cache)
+                    offer = _offer_from_evidence(candidate_url, page, row, tax_rate, label)
+                    if offer:
+                        output.append(_render_offer(offer, label, tax_rate))
+                        break
         index = cursor
     return "\n".join(output).rstrip() + "\n"
 
 
-def finalize_research_output(
-    raw_output: str,
-    original: str,
-    evidence: list[dict],
-    tax_rate: float,
-    zipcode: str,
-    progress=None,
-    *,
-    finalize: bool = True,
-) -> str:
-    """Run every repair pass in the order the pipeline guarantees.
-
-    1. restore the supplied links exactly (and re-add dropped products),
-    2. rewrite original entries from verified page data,
-    3. restore section headings the model omitted,
-    4. add a verified same-product and alternative option per item,
-    5. drop/normalise option bullets so only cheaper delivered totals remain,
-    6. sort each section by price and add section totals.
-    """
+@option_research.within_run
+def finalize_research_output(raw_output: str, original: str, evidence: list[dict], tax_rate: float,
+                             zipcode: str, progress=None, *, finalize: bool = True) -> str:
+    option_research.remember_originals(evidence, zipcode, progress)
+    cache = {str(row["url"]): row for row in evidence if row.get("url")}
     repaired = clean_model_markdown(raw_output)
+    repaired = restore_source_context(repaired, original, evidence, tax_rate)
     repaired = restore_original_urls(repaired, original, evidence, tax_rate)
     repaired = repair_original_entries(repaired, evidence, tax_rate)
-    repaired = restore_section_headings(repaired, original)
-    repaired = auto_fill_cheaper_options(
-        repaired, evidence, tax_rate, zipcode, progress=progress
-    )
-    repaired = repair_options(repaired, tax_rate, zipcode)
+    repaired = auto_fill_cheaper_options(repaired, evidence, tax_rate, zipcode, progress=progress, evidence_cache=cache)
+    repaired = repair_options(repaired, tax_rate, zipcode, evidence=evidence, evidence_cache=cache)
     repaired = restore_original_urls(repaired, original, evidence, tax_rate)
-    if finalize:
-        return add_section_totals(sort_section_products(repaired))
-    return repaired
+    repaired = restore_source_context(repaired, original, evidence, tax_rate)
+    return add_section_totals(sort_section_products(repaired)) if finalize else repaired
 
 
 def preflight_product_pages(
@@ -1193,37 +1486,19 @@ def preflight_product_pages(
     return [page or {"url": entry["url"], "error": "No page data returned."} for page, entry in zip(pages, entries)]
 
 
-def build_page_evidence(
-    entries: list[dict[str, str]],
-    pages: list[dict[str, str]],
-    tax_rate: float,
-) -> list[dict]:
-    evidence: list[dict] = []
+def build_page_evidence(entries: list[dict[str, str]], pages: list[dict[str, str]], tax_rate: float) -> list[dict]:
+    evidence = []
     for entry, page in zip(entries, pages):
-        row = {
-            "name": entry.get("name", ""),
-            "url": entry.get("url", ""),
-            "section": entry.get("section", ""),
-            "page_title": page.get("title", ""),
-            "price": page.get("price", ""),
-            "price_value": page.get("price_value", ""),
-            "availability": page.get("availability", ""),
-            "condition": page.get("condition", ""),
-            "source": page.get("source", ""),
-            "error": page.get("error", ""),
-            "identifiers": page.get("identifiers", ""),
-        }
-        try:
-            price_value = float(page.get("price_value") or 0)
-        except (TypeError, ValueError):
-            price_value = 0.0
-        quantity = quantity_from_name(entry.get("name", ""))
-        row["quantity"] = quantity
-        if price_value > 0 and str(page.get("currency") or "USD").upper() in {"", "USD"}:
-            subtotal = price_value * quantity
-            estimate = delivered_estimate(page.get("url", entry.get("url", "")), subtotal, tax_rate)
-            estimate["item_price"] = round(price_value, 2)
-            estimate["subtotal"] = round(subtotal, 2)
+        row = dict(page)
+        row.update({"url": entry.get("url", ""), "name": entry.get("name", ""),
+                    "section": entry.get("section", ""), "page_title": page.get("title", ""),
+                    "currency": _evidence_currency(page), "quantity": quantity_from_name(entry.get("name", ""))})
+        row["verification_state"] = "merchant" if _merchant_evidence(page) else (page.get("verification_state") or "unknown")
+        row.pop("delivered_estimate", None)
+        if _usd_original(row):
+            estimate = delivered_estimate(entry.get("url", ""), float(row["price_value"]) * row["quantity"], tax_rate)
+            estimate["item_price"] = float(row["price_value"])
+            estimate["subtotal"] = round(float(row["price_value"]) * row["quantity"], 2)
             row["delivered_estimate"] = estimate
         evidence.append(row)
     return evidence
@@ -1257,6 +1532,7 @@ def response_text(payload: dict) -> str:
     return clean_model_markdown(text)
 
 
+@option_research.within_run
 def run_research(
     api_key: str,
     model: str,
@@ -1278,6 +1554,7 @@ def run_research(
         progress(f"Checking {len(entries)} original product page(s) for live price and stock data…")
     pages = preflight_product_pages(entries, zipcode, progress=progress)
     evidence = build_page_evidence(entries, pages, tax_float)
+    option_research.remember_originals(evidence, zipcode, progress)
     evidence_json = json.dumps(evidence, ensure_ascii=False, indent=2)
     input_text = (
         f"Destination ZIP: {zipcode}\nEstimated sales-tax rate: {tax_rate}%\n"
@@ -1332,58 +1609,42 @@ def run_research(
 
 
 def local_list_models(base_url: str, api_key: str = "", timeout: int = 20) -> list[str]:
-    base_url = base_url.strip().rstrip("/")
-    if not re.match(r"https?://", base_url, re.IGNORECASE):
-        raise ValueError("Local base URL must start with http:// or https://.")
+    import local_runtime
+
+    base_url = local_runtime.validate_base_url(base_url)
     request = urllib.request.Request(
         base_url + "/models",
-        headers={
-            "Authorization": f"Bearer {api_key.strip() or 'lm-studio'}",
-            "Accept": "application/json",
-            "User-Agent": APP_NAME,
-        },
+        headers={"Authorization": f"Bearer {api_key.strip() or 'lm-studio'}", "Accept": "application/json", "User-Agent": APP_NAME},
     )
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with local_runtime.open_request(request, timeout=timeout) as response:
             payload = json.loads(response.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
-        detail = exc.read().decode("utf-8", errors="replace")[:500]
-        raise RuntimeError(f"Local server returned HTTP {exc.code}: {detail}") from exc
+        raise local_runtime._http_error(exc) from exc
     except (urllib.error.URLError, TimeoutError) as exc:
-        raise RuntimeError(f"Could not reach the local model server: {exc}") from exc
-    return [str(item["id"]) for item in payload.get("data", []) if item.get("id")]
+        raise local_runtime.LocalRuntimeError("transient", "Could not reach the configured local model server", retryable=True) from exc
+    if not isinstance(payload, dict) or not isinstance(payload.get("data"), list):
+        raise local_runtime.LocalRuntimeError("protocol", "Local model list has an invalid response shape")
+    return [str(item["id"]) for item in payload["data"] if isinstance(item, dict) and item.get("id")]
 
 
 def resolve_local_base_url(base_url: str, api_key: str = "") -> tuple[str, list[str]]:
-    """Return the first reachable local server URL and its model IDs."""
-    candidates: list[str] = []
-    for candidate in (
-        base_url.strip(),
-        "http://127.0.0.1:1234/v1",
-        "http://127.0.0.1:1235/v1",
-        "http://127.0.0.1:1236/v1",
-        "http://localhost:1235/v1",
-    ):
-        normalized = candidate.rstrip("/")
-        if normalized and normalized not in candidates:
-            candidates.append(normalized)
-    errors: list[str] = []
-    for candidate in candidates:
-        try:
-            models = local_list_models(candidate, api_key, timeout=3)
-            if models:
-                return candidate, models
-        except Exception as exc:
-            errors.append(f"{candidate}: {exc}")
-    detail = "; ".join(errors[-4:])
-    raise RuntimeError(
-        "Could not reach a local OpenAI-compatible server. Start LM Studio's local server "
-        "(Developer tab), then retry. Tried: " + detail
-    )
+    """Resolve only the endpoint the user chose; never scan ports with its key."""
+    import local_runtime
+
+    chosen = local_runtime.validate_base_url(base_url)
+    models = local_list_models(chosen, api_key)
+    if not models:
+        raise RuntimeError("The configured local server returned no models; load the intended model there")
+    return chosen, models
 
 
 def test_provider_connection(provider: str, api_key: str, model: str, base_url: str = "") -> str:
     """Send a tiny, product-free request to verify the selected AI endpoint and model."""
+    local_config = None
+    if provider == MODE_LOCAL:
+        import local_runtime
+        local_config = local_runtime.RuntimeConfig.from_sources(load_settings())
     if provider == MODE_OPENAI:
         request_body = {
             "model": model or "gpt-6.2-astra",
@@ -1402,9 +1663,7 @@ def test_provider_connection(provider: str, api_key: str, model: str, base_url: 
         }
         endpoint = "https://integrate.api.nvidia.com/v1/chat/completions"
     elif provider == MODE_LOCAL:
-        base_url = base_url.strip().rstrip("/")
-        if not re.match(r"https?://", base_url, re.IGNORECASE):
-            raise ValueError("Local base URL must start with http:// or https://.")
+        base_url = local_runtime.validate_base_url(base_url)
         if not model:
             models = local_list_models(base_url, api_key)
             if not models:
@@ -1413,15 +1672,15 @@ def test_provider_connection(provider: str, api_key: str, model: str, base_url: 
         request_body = {
             "model": model,
             "messages": [{"role": "user", "content": "Reply with OK."}],
-            "max_tokens": 128,
-            "temperature": 0.1,
-            "reasoning_effort": "none",
+            **local_runtime.request_options(local_config, output_cap=128),
             "stream": False,
         }
         endpoint = base_url + "/chat/completions"
     else:
         raise ValueError("Choose Local, OpenAI, or NVIDIA Nemotron before testing a connection.")
 
+    if local_config:
+        local_runtime.ensure_budget(request_body, local_config)
     request = urllib.request.Request(
         endpoint,
         data=json.dumps(request_body).encode("utf-8"),
@@ -1434,9 +1693,12 @@ def test_provider_connection(provider: str, api_key: str, model: str, base_url: 
     )
     provider_name = "OpenAI" if provider == MODE_OPENAI else "NVIDIA" if provider == MODE_NVIDIA else "Local model server"
     try:
-        with urllib.request.urlopen(request, timeout=60) as response:
+        opener = local_runtime.open_request if local_config else urllib.request.urlopen
+        with opener(request, timeout=60) as response:
             payload = json.loads(response.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
+        if local_config:
+            raise local_runtime._http_error(exc) from exc
         detail = exc.read().decode("utf-8", errors="replace")[:900]
         raise RuntimeError(f"{provider_name} rejected the connection (HTTP {exc.code}): {detail}") from exc
     except (urllib.error.URLError, TimeoutError) as exc:
@@ -1447,7 +1709,7 @@ def test_provider_connection(provider: str, api_key: str, model: str, base_url: 
     else:
         choices = payload.get("choices", [])
         content = choices[0].get("message", {}).get("content") if choices else ""
-        answer = content.strip() if isinstance(content, str) else ""
+        answer = local_runtime.final_text(choices[0].get("message", {})) if local_config and choices else content.strip() if isinstance(content, str) else ""
     if not answer:
         raise RuntimeError(f"{provider_name} accepted the request but returned no model text. Check the selected model name.")
     return answer[:120]
@@ -1558,175 +1820,116 @@ def _brand_match(original: str, candidate: str) -> bool:
     return bool(tokens) and any(token in candidate_text for token in tokens)
 
 
-def _find_cheaper_options(
-    product_url: str,
-    product_title: str,
-    original_total: float,
-    personal_care: bool,
-    limit: int,
-    zipcode: str,
-    tax_rate: float,
-) -> dict:
-    quoted = f'"{product_title}"'
-    queries: list[tuple[str, str]] = [
-        ("same", f"{quoted} used refurbished"),
-        ("same", quoted),
-        ("alternative", f"cheaper alternative to {quoted}"),
-    ]
-    if personal_care:
-        queries.append(("ewg", f"site:ewg.org/ewgverified {quoted}"))
+@option_research.within_run
+def _find_cheaper_options(product_url: str, product_title: str, original_total: float, personal_care: bool,
+                          limit: int, zipcode: str, tax_rate: float, *, original_evidence: dict | None = None,
+                          evidence_cache: dict | None = None, progress=None) -> dict:
+    """Attempt a small, explicit research budget without weakening offer evidence."""
+    import copy
+    import time
 
-    # Route the same-product search through the marketplace library so resale,
-    # comparison and multi-merchant catalogues are actually queried.
-    seen_queries = {query for _, query in queries}
-    for condition in ("any", "used"):
-        for _host, site_query in marketplace_queries(
-            product_title, condition=condition, limit=4
-        ):
-            if site_query in seen_queries:
+    limits = option_research.DEFAULT_LIMITS
+    deadline = time.monotonic() + limits.seconds
+    state = option_research.current_run()
+    progress = progress or (state.progress if state is not None else None)
+    cache = evidence_cache if evidence_cache is not None else {}
+    with option_research.network_budget(deadline, limits.request_seconds):
+        original = original_evidence or option_research.original_for(product_url, zipcode) or _cached_evidence(product_url, zipcode, cache)
+    original = {**original, "url": product_url}
+    original.setdefault("title", product_title)
+    quantity = max(1, int(original.get("quantity") or 1))
+    # Full URL (query parameters included) and quantity prevent variant reuse.
+    # Model-supplied titles/totals/limits cannot restart an exhausted search.
+    key = (product_url, quantity, zipcode, tax_rate)
+    limit = max(1, min(5, int(limit)))
+
+    def visible(result):
+        output = copy.deepcopy(result)
+        for category in ("same_product_options", "alternative_options"):
+            output[category] = output[category][:limit]
+        if personal_care:
+            output["alternative_options"] = [offer for offer in output["alternative_options"] if _ewg_record_url(offer)]
+        return output
+
+    if state is not None and key in state.options:
+        if progress:
+            progress(f"Reusing this run's checked options · {product_title[:70]}")
+        result = visible(state.options[key])
+        result["research"]["cache_reused"] = True
+        return result
+    result = {"product_url": product_url, "product_title": product_title, "original_total": original_total,
+              "same_product_options": [], "alternative_options": [], "ewg_records": [], "checked_listings": 0,
+              "research": {"query_limit": limits.queries, "candidate_page_limit": limits.candidate_pages,
+                           "seconds_limit": limits.seconds, "queries_used": 0, "cache_reused": False,
+                           "scope": "Bounded search; other cheaper listings may exist."}}
+    if not _usd_original(original) or _positive_price(original_total) is None:
+        result["notice"] = "Original comparable price is unknown; no cheaper claim can be verified."
+        # Unknown originals do not consume/cache a completed option attempt.
+        return result
+    title = str(original.get("page_title") or original.get("title") or product_title)
+    identity = _identity_fields(original)
+    exact_query = f'"{next(iter(identity.values()))}"' if identity else f'"{title}"'
+    # Three provider calls total, covering exact identity, used/refurbished, and
+    # alternatives. Shopping snippets remain discovery leads, never price proof.
+    queries = [("same", exact_query, duckduckgo_search),
+               ("same", f'"{title}" used refurbished', bing_shopping_search),
+               ("alternative", f'cheaper alternative to "{title}"', duckduckgo_search)]
+    stopped = "completed bounded search"
+    candidates = {}
+    with option_research.network_budget(deadline, limits.request_seconds):
+        for kind, query, search in queries[:limits.queries]:
+            if time.monotonic() >= deadline:
+                stopped = "time budget reached"
+                break
+            result["research"]["queries_used"] += 1
+            if progress:
+                progress(f"Checking cheaper options · search {result['research']['queries_used']}/{limits.queries} · {title[:55]}")
+            try:
+                found = search(query, limit=5)
+            except Exception:
+                found = []
+            for item in found:
+                url = str(item.get("url") or "")
+                if url != product_url and _looks_like_product_url(url):
+                    candidates.setdefault(url, set()).add(kind)
+        # Round-robin the discovery kinds so a full exact-product search cannot
+        # crowd every alternative out of the small candidate budget.
+        groups = [[url for url, kinds in candidates.items() if kind in kinds]
+                  for kind in ("same", "alternative")]
+        ordered = []
+        for pair in zip(*[group + [None] * (max(map(len, groups), default=0) - len(group)) for group in groups]):
+            for url in pair:
+                if url is not None and url not in ordered:
+                    ordered.append(url)
+        for url in ordered[:limits.candidate_pages]:
+            if time.monotonic() >= deadline:
+                stopped = "time budget reached"
+                break
+            result["checked_listings"] += 1
+            if progress:
+                progress(f"Verifying cheaper options · listing {result['checked_listings']}/{limits.candidate_pages} · {title[:55]}")
+            page = _cached_evidence(url, zipcode, cache)
+            exact = _exact_product_match(original, page)
+            label = "same" if exact else "alternative"
+            if label == "alternative" and "alternative" not in candidates[url]:
                 continue
-            seen_queries.add(site_query)
-            queries.append(("same", site_query))
-
-    candidates: dict[str, dict] = {}
-    ewg_records: list[dict] = []
-    for kind, query in queries:
-        try:
-            results = duckduckgo_search(query, limit=5)
-        except Exception:
-            continue
-        for result in results:
-            url = result["url"]
-            if urls_equivalent(url, product_url):
-                continue
-            if kind == "ewg" or "ewg.org" in url:
-                ewg_records.append(result)
-                continue
-            if not _looks_like_product_url(url):
-                continue
-            entry = candidates.setdefault(
-                url,
-                {
-                    "title": result["title"],
-                    "url": url,
-                    "snippet": result.get("snippet", ""),
-                    "kinds": set(),
-                    "known_source": marketplace_library.is_known_source(url),
-                },
-            )
-            entry["kinds"].add(kind)
-
-    seen_offers: set[str] = set()
-    for shopping_query in (product_title, f"{product_title} used refurbished"):
-        try:
-            shopping_offers = bing_shopping_search(shopping_query, limit=max(6, limit * 2))
-        except Exception:
-            shopping_offers = []
-        for offer in shopping_offers:
-            url = offer["url"]
-            if (
-                urls_equivalent(url, product_url)
-                or url in seen_offers
-                or not _looks_like_product_url(url)
-            ):
-                continue
-            seen_offers.add(url)
-            entry = candidates.setdefault(
-                url,
-                {
-                    "title": offer["title"],
-                    "url": url,
-                    "snippet": "",
-                    "kinds": set(),
-                    "offer_price": offer.get("price_value", ""),
-                    "seller": offer.get("seller", ""),
-                    "known_source": marketplace_library.is_known_source(url),
-                },
-            )
-            entry["kinds"].add("shopping")
-            entry.setdefault("offer_price", offer.get("price_value", ""))
-            entry.setdefault("seller", offer.get("seller", ""))
-
-    same_product: list[dict] = []
-    alternatives: list[dict] = []
-
-    def inspect(item: dict) -> dict | None:
-        page = fetch_product_page(item["url"], zipcode)
-        try:
-            page_price = float(page.get("price_value") or 0)
-        except (TypeError, ValueError):
-            page_price = 0.0
-        try:
-            offer_price = float(item.get("offer_price") or 0)
-        except (TypeError, ValueError):
-            offer_price = 0.0
-        prices = [price for price in (page_price, offer_price) if price > 0]
-        if not prices:
-            return None
-        price_value = min(prices)
-        if str(page.get("currency") or "USD").upper() not in {"", "USD"}:
-            return None
-        availability = str(page.get("availability") or "")
-        if "out of stock" in availability.lower() or "unavailable" in availability.lower():
-            return None
-        estimate = delivered_estimate(item["url"], price_value, tax_rate)
-        total = float(estimate["delivered_total"])
-        if original_total > 0 and total >= original_total - 0.005:
-            return None
-        page_title = str(page.get("title") or item["title"])
-        similarity = _title_similarity(product_title, page_title)
-        core_similarity = _core_similarity(product_title, page_title)
-        same_brand = _brand_match(product_title, page_title)
-        used_offer_price = offer_price > 0 and offer_price <= page_price
-        payload = {
-            "title": page_title,
-            "url": item["url"],
-            "price": f"${price_value:,.2f}",
-            "price_value": round(price_value, 2),
-            "condition": page.get("condition", ""),
-            "availability": availability,
-            "source": "Bing Shopping offer" if used_offer_price else (page.get("source", "") or "Merchant page"),
-            "seller": item.get("seller", ""),
-            "delivered_estimate": estimate,
-            "title_similarity": round(similarity, 2),
-            "core_similarity": round(core_similarity, 2),
-            "same_brand": same_brand,
-            "kind": "same_product" if (same_brand and core_similarity >= 0.75) or similarity >= 0.9 else "alternative",
-        }
-        return payload
-
-    if candidates:
-        with ThreadPoolExecutor(max_workers=min(4, len(candidates))) as executor:
-            futures = {executor.submit(inspect, item): item for item in candidates.values()}
-            for future in as_completed(futures):
-                try:
-                    payload = future.result()
-                except Exception:
-                    continue
-                if not payload:
-                    continue
-                if payload["kind"] == "same_product":
-                    same_product.append(payload)
-                elif "alternative" in futures[future]["kinds"] or (
-                    "shopping" in futures[future]["kinds"]
-                    and max(payload["title_similarity"], payload["core_similarity"]) >= 0.15
-                ):
-                    alternatives.append(payload)
-
-    same_product.sort(key=lambda item: item["delivered_estimate"]["delivered_total"])
-    alternatives.sort(key=lambda item: item["delivered_estimate"]["delivered_total"])
-    result = {
-        "product_url": product_url,
-        "product_title": product_title,
-        "original_total": round(original_total, 2),
-        "same_product_options": same_product[:limit],
-        "alternative_options": alternatives[:limit],
-        "ewg_records": ewg_records[:5],
-        "checked_listings": len(candidates),
-    }
-    if not same_product and not alternatives:
-        result["notice"] = "No cheaper verified listing was found. Try a different retailer query with search_web."
-    return result
+            offer = _offer_from_evidence(url, page, original, tax_rate, label)
+            if offer:
+                category = "same_product_options" if label == "same" else "alternative_options"
+                result[category].append(offer)
+        if time.monotonic() >= deadline:
+            stopped = "time budget reached"
+        elif len(ordered) > limits.candidate_pages:
+            stopped = "candidate page budget reached"
+    for category in ("same_product_options", "alternative_options"):
+        result[category].sort(key=lambda item: item["delivered_estimate"]["delivered_total"])
+    result["research"]["stop_reason"] = stopped
+    result["notice"] = "Bounded search complete; only verified cheaper listings are returned. Other offers may exist."
+    if progress:
+        progress(f"Checked cheaper options · {result['checked_listings']} listings · {stopped} · {title[:55]}")
+    if state is not None:
+        state.options[key] = copy.deepcopy(result)
+    return visible(result)
 
 
 def _looks_like_product_url(url: str) -> bool:
@@ -1742,12 +1945,10 @@ def _looks_like_product_url(url: str) -> bool:
 
 def _tool_page_payload(page: dict, tax_rate: float) -> dict:
     payload = dict(page)
-    try:
-        price_value = float(payload.get("price_value") or 0)
-    except (TypeError, ValueError):
-        price_value = 0.0
-    if price_value > 0 and str(payload.get("currency") or "USD").upper() in {"", "USD"}:
-        payload["delivered_estimate"] = delivered_estimate(str(payload.get("url", "")), price_value, tax_rate)
+    payload["currency"] = _evidence_currency(page)
+    payload.pop("delivered_estimate", None)
+    if _usd_original(payload):
+        payload["delivered_estimate"] = delivered_estimate(str(payload.get("url") or ""), float(payload["price_value"]), tax_rate)
     return payload
 
 
@@ -1825,13 +2026,14 @@ def nvidia_tool_result(
             url = str(arguments.get("url", "")).strip()
             if not url:
                 raise ValueError("A product-page URL is required.")
-            page = fetch_product_page(url, zipcode)
+            page = _cached_evidence(url, zipcode, {})
             return json.dumps(_tool_page_payload(page, tax_rate), ensure_ascii=False)
         raise ValueError("Unknown research tool.")
     except (OSError, urllib.error.URLError, TimeoutError, ValueError, json.JSONDecodeError) as exc:
         return json.dumps({"error": str(exc)[:240]}, ensure_ascii=False)
 
 
+@option_research.within_run
 def _run_chat_research(
     api_key: str,
     model: str,
@@ -1848,6 +2050,7 @@ def _run_chat_research(
     include_parallel_tools: bool = True,
     system_role: str = "developer",
     finalize: bool = True,
+    local_runtime_config=None,
 ) -> str:
     entries = extract_product_links(markdown)
     if not entries:
@@ -1867,6 +2070,7 @@ def _run_chat_research(
         progress(f"Checking {len(entries)} original product page(s) for live price and stock data…")
     pages = preflight_product_pages(entries, zipcode, progress=progress)
     evidence = build_page_evidence(entries, pages, tax_float)
+    option_research.remember_originals(evidence, zipcode, progress)
     evidence_json = json.dumps(evidence, ensure_ascii=False, indent=2)
 
     input_text = (
@@ -1907,6 +2111,30 @@ def _run_chat_research(
         {"role": system_role, "content": SYSTEM_RULES + enriched_pipeline(pipeline)},
         {"role": "user", "content": input_text},
     ]
+    if provider_label == "Local model":
+        import local_runtime
+
+        config = local_runtime_config or local_runtime.RuntimeConfig.from_sources(load_settings())
+        if not config.tools_enabled:
+            messages[1]["content"] = re.sub(
+                r"Then for every product call find_cheaper_options.*?(?=Never use search, category, or storefront URLs)",
+                "LOCAL TOOL-FREE MODE: Draft only from the supplied original-page evidence. "
+                "The app will attempt cheaper-option research and validation after your draft. "
+                "Omit unknown prices/options and never write textual function calls.\n",
+                messages[1]["content"], count=1, flags=re.DOTALL,
+            )
+        answer = local_runtime.run_chat(
+            endpoint=endpoint, api_key=api_key, model=model, messages=messages,
+            tools=NVIDIA_TOOLS, product_count=len(entries), config=config,
+            evidence_records=evidence, progress=progress,
+            execute_tool=lambda name, arguments: nvidia_tool_result(
+                name, arguments, zipcode=zipcode, tax_rate=tax_float
+            ),
+        )
+        return finalize_research_output(
+            answer, markdown, evidence, tax_float, zipcode, progress=progress, finalize=finalize
+        )
+
     product_count = len(entries)
     tool_budget = min(240, max(24, product_count * 4))
     calls_used = 0
@@ -2031,6 +2259,74 @@ def split_markdown_sections(markdown: str) -> list[str]:
     return [section for section in sections if section.strip()]
 
 
+def _l01_reference_document_sections(markdown: str) -> list[dict]:
+    """Keep heading sections separate and excluded blocks outside model requests."""
+    sections: list[dict] = []
+    current: list[str] = []
+    protected = False
+    skipped_depth: int | None = None
+    for line in markdown.splitlines(keepends=True):
+        heading = HEADING_RE.match(line.rstrip("\r\n"))
+        if heading:
+            depth = len(heading.group(1))
+            if skipped_depth is None or depth <= skipped_depth:
+                skipped_depth = depth if NEED_RESEARCH_RE.search(heading.group(2)) else None
+        next_protected = skipped_depth is not None
+        if current and (next_protected != protected or (heading and not next_protected)):
+            sections.append({"text": "".join(current), "protected": protected})
+            current = []
+        protected = next_protected
+        current.append(line)
+    if current:
+        sections.append({"text": "".join(current), "protected": protected})
+    return sections
+
+def _l01_reference_section_batches(section: str, limit: int) -> tuple[str, list[str]]:
+    """Pack complete source rows with their notes, never exceeding the URL limit."""
+    prefix, source_blocks = _l01_reference_section_blocks(section)
+    batches, blocks, count_in_batch = [], [], 0
+    for block in source_blocks:
+        count = len(block["entries"])
+        if count > limit:
+            raise ValueError(
+                f"One source row contains {count} product links, exceeding the local "
+                f"batch limit of {limit}. Put each product on its own row."
+            )
+        if blocks and count_in_batch + count > limit:
+            batches.append(prefix + "".join(blocks))
+            blocks, count_in_batch = [], 0
+        blocks.append(block["text"])
+        count_in_batch += count
+    if blocks:
+        batches.append(prefix + "".join(blocks))
+    if any(len(extract_product_links(batch)) > limit for batch in batches):
+        raise ValueError(
+            "Section context contributes additional product links beyond the local batch limit. "
+            "Move product links out of headings/context and onto their own rows."
+        )
+    return prefix, batches
+
+def _l01_reference_batch_body(output: str, prefix: str) -> str:
+    """Remove only repeated source context, retaining the section once on merge."""
+    body = output.replace("\r\n", "\n").strip()
+    normalized_prefix = prefix.replace("\r\n", "\n").strip()
+    if normalized_prefix and body.startswith(normalized_prefix):
+        # Require a line boundary; do not remove a coincidental title prefix.
+        tail = body[len(normalized_prefix):]
+        if not tail or tail.startswith("\n"):
+            return tail.lstrip("\n")
+    expected_heading = next(
+        (HEADING_RE.match(line) for line in prefix.splitlines() if HEADING_RE.match(line)),
+        None,
+    )
+    lines = body.splitlines()
+    if lines and expected_heading:
+        actual_heading = HEADING_RE.match(lines[0])
+        if actual_heading and _heading_text(actual_heading.group(2)) == _heading_text(expected_heading.group(2)):
+            lines = lines[1:]
+    return "\n".join(lines).strip()
+
+@option_research.within_run
 def run_local_research(
     api_key: str,
     model: str,
@@ -2041,69 +2337,150 @@ def run_local_research(
     pipeline: str,
     markdown: str,
     progress=None,
+    *,
+    batch_max_products: int | None = None,
+    runtime_config=None,
 ) -> str:
+    """Draft bounded local batches, retaining successes and explicit failures."""
+    import local_runtime
+
     if not model.strip():
         raise ValueError("Select a local model before starting research.")
-    base_url = base_url.strip().rstrip("/")
-    if not re.match(r"https?://", base_url, re.IGNORECASE):
-        raise ValueError("Local base URL must start with http:// or https://.")
-    sections = split_markdown_sections(markdown)
-    product_sections = [section for section in sections if source_product_urls(section)]
+    base_url = local_runtime.validate_base_url(base_url)
+    config = runtime_config or local_runtime.RuntimeConfig.from_sources(load_settings())
+    if not isinstance(config, local_runtime.RuntimeConfig):
+        raise ValueError("runtime_config must be a local RuntimeConfig")
+    if batch_max_products is None:
+        batch_max_products = LOCAL_BATCH_MAX_PRODUCTS
+    if isinstance(batch_max_products, bool) or not isinstance(batch_max_products, int) or batch_max_products < 1:
+        raise ValueError("Local batch_max_products must be a positive integer.")
+    try:
+        tax_float = float(tax_rate)
+    except (TypeError, ValueError):
+        tax_float = 0.0
+
+    sections = _l01_reference_document_sections(markdown)
+    state = option_research.current_run()
+    quantities_by_url = {}
+    for entry in extract_product_links(markdown):
+        quantities_by_url.setdefault(entry["url"], set()).add(quantity_from_name(entry.get("name", "")))
+    if state is not None:
+        state.ambiguous_original_quantities.update(url for url, quantities in quantities_by_url.items() if len(quantities) > 1)
+    for section in sections:
+        prefix, batches = (section["text"], []) if section["protected"] else _l01_reference_section_batches(
+            section["text"], batch_max_products
+        )
+        section.update(prefix=prefix, batches=batches)
+    product_sections = [section for section in sections if section["batches"]]
     if not product_sections:
         raise ValueError("No in-scope product links were found.")
-    if len(product_sections) <= 1:
-        return _run_chat_research(
-            api_key,
-            model.strip(),
-            zipcode,
-            tax_rate,
-            location,
-            pipeline,
-            markdown,
-            progress=progress,
-            endpoint=base_url + "/chat/completions",
-            provider_label="Local model",
-            request_options={
-                "temperature": 0.6,
-                "top_p": 0.95,
-                "max_tokens": 16000,
-                "reasoning_effort": "none",
-            },
-            include_parallel_tools=False,
-            system_role="system",
-        )
-    outputs: list[str] = []
-    for index, section in enumerate(sections):
-        if not source_product_urls(section):
-            outputs.append(section.strip() + "\n")
-            continue
+    total_products = sum(len(extract_product_links(section["text"])) for section in product_sections)
+    max_attempts = max(1, 4 * total_products)
+    attempts = 0
+    unresolved = []
+    common_options = {
+        "endpoint": base_url + "/chat/completions",
+        "provider_label": "Local model",
+        "request_options": local_runtime.request_options(config),
+        "include_parallel_tools": False,
+        "system_role": "system",
+        "local_runtime_config": config,
+    }
+
+    def invoke(batch: str, *, final: bool = False):
+        nonlocal attempts
+        if attempts >= max_attempts:
+            raise local_runtime.LocalRuntimeError("tool_limit", "Local batch attempt limit reached")
+        attempts += 1
         if progress:
-            progress(f"Local model section {index + 1}/{len(sections)}…")
-        outputs.append(
-            _run_chat_research(
-                api_key,
-                model.strip(),
-                zipcode,
-                tax_rate,
-                location,
-                pipeline,
-                section,
-                progress=progress,
-                endpoint=base_url + "/chat/completions",
-                provider_label="Local model",
-                request_options={
-                    "temperature": 0.6,
-                    "top_p": 0.95,
-                    "max_tokens": 16000,
-                    "reasoning_effort": "none",
-                },
-                include_parallel_tools=False,
-                system_role="system",
-                finalize=False,
-            )
+            progress(f"Local product batches: attempt {attempts}/{max_attempts}; {len(extract_product_links(batch))} product(s)")
+        kwargs = {} if final else {"finalize": False}
+        return _run_chat_research(
+            api_key, model.strip(), zipcode, tax_rate, location, pipeline, batch,
+            progress=progress, **kwargs, **common_options,
         )
-    merged = "\n\n".join(outputs)
-    return add_section_totals(sort_section_products(merged))
+
+    def draft(batch: str, *, error=None, transient_retries: int = 1) -> str:
+        if error is None:
+            try:
+                return invoke(batch)
+            except local_runtime.LocalRuntimeError as exc:
+                error = exc
+        count = len(extract_product_links(batch))
+        if error.kind in {"context", "truncated"} and count > 1:
+            try:
+                prefix, smaller = _l01_reference_section_batches(batch, max(1, count // 2))
+            except ValueError:
+                smaller = []  # One atomic multi-product row cannot be split safely.
+            if len(smaller) > 1:
+                if progress:
+                    progress(f"Splitting only failed local batch ({count} products; {error.kind})")
+                return "\n\n".join(_l01_reference_batch_body(draft(part), prefix) for part in smaller)
+        if error.kind == "transient" and error.retryable and transient_retries and attempts < max_attempts:
+            try:
+                return invoke(batch)
+            except local_runtime.LocalRuntimeError as exc:
+                return draft(batch, error=exc, transient_retries=0)
+        unresolved.extend(entry["url"] for entry in extract_product_links(batch))
+        return _l06_reference_unresolved(batch, error.kind)
+
+    direct_error = None
+    single_request = (
+        len(product_sections) == 1 and len(product_sections[0]["batches"]) == 1
+        and not any(section["protected"] for section in sections)
+        and len(extract_product_links(markdown)) <= batch_max_products
+    )
+    if single_request:
+        try:
+            return invoke(markdown, final=True)
+        except local_runtime.LocalRuntimeError as exc:
+            direct_error = exc
+
+    rendered = []
+    for section in sections:
+        if not section["batches"]:
+            rendered.append((section["protected"], section["text"]))
+            continue
+        outputs = []
+        for batch in section["batches"]:
+            output = draft(batch, error=direct_error)
+            direct_error = None
+            outputs.append(_l01_reference_batch_body(output, section["prefix"]))
+        # Old generated totals are not a basis for incomplete-result headings.
+        prefix_lines = []
+        for line in section["prefix"].splitlines():
+            heading = HEADING_RE.match(line)
+            prefix_lines.append(f"{heading.group(1)} {_heading_text(heading.group(2))}" if heading else line)
+        merged = "\n".join(prefix_lines).rstrip()
+        merged = (merged + "\n\n" if merged else "") + "\n\n".join(part for part in outputs if part) + "\n"
+        state = option_research.current_run()
+        section_evidence = []
+        for entry in extract_product_links(section["text"]):
+            key = (entry["url"], zipcode, quantity_from_name(entry.get("name", "")))
+            row = state.originals.get(key) if state is not None else None
+            if row is not None:
+                section_evidence.append(row)
+        merged = restore_original_urls(merged, section["text"], section_evidence, tax_float)
+        merged = restore_source_context(merged, section["text"], section_evidence, tax_float)
+        rendered.append((False, merged))
+    result, active = [], []
+
+    def flush_active():
+        if active:
+            result.append(add_section_totals(sort_section_products("".join(active))))
+            active.clear()
+
+    for protected, text in rendered:
+        if protected:
+            flush_active()
+            result.append(text)
+        else:
+            active.append(text)
+    flush_active()
+    output = "".join(result)
+    if unresolved:
+        output = f"> Local research incomplete: {len(unresolved)} product(s) explicitly UNRESOLVED below. Completed products were retained.\n\n" + output
+    return output
 
 
 def system_asset_name() -> str:
@@ -2562,7 +2939,7 @@ class WishlistApp:
         self.joplin_notes_cache: dict[str, dict] = {}
         self.joplin_preview_note_id = ""
         self.last_warnings: list[str] = []
-        self.last_input_markdown = "" 
+        self.last_input_markdown = ""
         self._configure_style()
         self._build_ui()
         self.notebook.bind("<<NotebookTabChanged>>", self._on_notebook_tab_changed)
@@ -2924,8 +3301,11 @@ class WishlistApp:
             rows = price_history.products()
             stats = price_history.stats()
         except Exception as exc:
-            self.history_stats_var.set(f"History unavailable: {exc}")
-            rows, stats = [], {"runs": 0, "points": 0}
+            message = f"History unavailable: {exc}"
+            self.history_stats_var.set(message)
+            self.history_chart.show_empty("History unavailable. Research and export are still available.")
+            self.history_caption_var.set(message)
+            return
         for index, row in enumerate(rows):
             change = row.get("change")
             change_text = "-" if change is None else f"{change:+,.2f}"
@@ -2933,10 +3313,7 @@ class WishlistApp:
             self.history_rows[iid] = row
             label = row["title"][:70] or row["key"]
             self.history_tree.insert(
-                "",
-                "end",
-                iid=iid,
-                text=label,
+                "", "end", iid=iid, text=label,
                 values=(f"${row['latest_total']:,.2f}", change_text, row["observations"]),
                 tags=("up" if (change or 0) > 0 else "down" if (change or 0) < 0 else "",),
             )
@@ -2949,6 +3326,7 @@ class WishlistApp:
         if children:
             self.history_tree.selection_set(children[0])
         else:
+            self.history_caption_var.set("")
             self.history_chart.show_empty(
                 "No history yet. Each research run records the delivered total of every product."
             )
@@ -2960,17 +3338,27 @@ class WishlistApp:
         row = self.history_rows.get(selection[0])
         if not row:
             return
-        points = price_history.series(row["key"])
-        self.history_chart.show(points, title=row["title"][:70])
-        best = min((point["total"] for point in points), default=None)
-        self.history_caption_var.set(
-            f"{row['key']} · lowest seen ${best:,.2f}" if best is not None else row["key"]
-        )
+        try:
+            points = price_history.series(row["key"])
+            self.history_chart.show(points, title=row["title"][:70])
+            best = min((point["total"] for point in points if point.get("total") is not None), default=None)
+            self.history_caption_var.set(
+                f"{row['key']} · lowest seen ${best:,.2f}" if best is not None else row["key"]
+            )
+        except Exception as exc:
+            message = f"History unavailable: {exc}"
+            self.history_stats_var.set(message)
+            self.history_caption_var.set(message)
+            self.history_chart.show_empty("History unavailable. Research and export are still available.")
 
     def clear_history(self) -> None:
         if not messagebox.askyesno("Clear price history", "Delete every stored price observation?"):
             return
-        price_history.clear()
+        try:
+            price_history.clear()
+        except Exception as exc:
+            self.history_stats_var.set(f"History could not be cleared: {exc}")
+            return
         self.refresh_history()
         self.status_var.set("Price history cleared.")
 
@@ -4055,228 +4443,253 @@ class WishlistApp:
         threading.Thread(target=worker, daemon=True).start()
 
     def _poll_queue(self) -> None:
+        if getattr(self, "_queue_shutdown", False):
+            return
         try:
             while True:
-                item = self.bus.get_nowait()
-                kind = item[0]
-                if kind == "research_done":
-                    _, output, warnings, output_mode, method = item
-                    self.research_running = False
-                    self.research_button.configure(state="normal")
-                    self.output_text.delete("1.0", "end")
-                    self.output_text.insert("1.0", output)
-                    self._set_output_mode(output_mode)
-                    self.last_warnings = warnings
-                    coverage = option_coverage(output)
-                    provider_label = (
-                        "NVIDIA Nemotron" if method == MODE_NVIDIA
-                        else "OpenAI" if method == MODE_OPENAI
-                        else "Local model" if method == MODE_LOCAL
-                        else "Public web search"
-                    )
-                    saved = record_history(
-                        output,
-                        getattr(self, "last_input_markdown", ""),
-                        provider_label,
-                        self.document_path.name if self.document_path else "",
-                    )
-                    if saved.get("points"):
-                        self.status_var.set(
-                            f"Recorded {saved['points']} price point(s) for {saved['products']} product(s)."
-                        )
-                    self.refresh_history()
-                    self._notify_research_complete(output, warnings, provider_label)
-                    options_summary = (
-                        f"{coverage['same']}/{coverage['products']} same-product and "
-                        f"{coverage['alternative']}/{coverage['products']} alternative cheaper options"
-                        if coverage["products"] else ""
-                    )
-                    if warnings:
-                        if output_mode == "web_research":
-                            self.status_var.set("Public web research finished; no AI model was used. Verify source pages before using the leads.")
-                        else:
-                            self.status_var.set(f"{provider_label} finished · review the notes below before export.")
-                        messagebox.showwarning("Review research output", "\n".join(warnings))
-                    else:
-                        if output_mode == "web_research":
-                            self.status_var.set("Public web research finished · no AI model was used; review the leads.")
-                        else:
-                            detail = f" · {options_summary}" if options_summary else ""
-                            self.status_var.set(f"{provider_label} finished · original links preserved{detail}.")
-                elif kind == "research_progress":
-                    _, done, total, name = item
-                    self.status_var.set(f"Web search progress: {done}/{total} products · {name[:60]}")
-                elif kind == "agent_progress":
-                    self.status_var.set(item[1])
-                elif kind == "local_models_loaded":
-                    _, candidate, ids = item
-                    self.local_models_button.configure(state="normal")
-                    self.local_base_url_var.set(candidate)
-                    self.model_entry.configure(values=ids)
-                    if ids and not self.model_var.get().strip():
-                        self.model_var.set(ids[0])
-                    if ids:
-                        self.status_var.set(f"Loaded {len(ids)} local model(s). Choose one in the Model field.")
-                    else:
-                        self.status_var.set("The local server returned no models.")
-                        messagebox.showwarning(
-                            "No local models",
-                            "The local server is reachable but returned no models. Load a model in LM Studio first.",
-                        )
-                elif kind == "local_models_error":
-                    self.local_models_button.configure(state="normal")
-                    self.status_var.set("Could not load local models.")
-                    messagebox.showerror("Local models", item[1])
-                elif kind == "api_test_done":
-                    _, provider, model, answer = item
-                    self.test_running = False
-                    self.research_method_combo.configure(state="readonly")
-                    self._update_provider_fields()
-                    provider_name = (
-                        "NVIDIA Nemotron" if provider == MODE_NVIDIA
-                        else "Local model" if provider == MODE_LOCAL
-                        else "OpenAI"
-                    )
-                    resolved_model = model or (
-                        NVIDIA_MODEL_DEFAULT if provider == MODE_NVIDIA
-                        else self.model_var.get().strip() if provider == MODE_LOCAL
-                        else "gpt-6.2-astra"
-                    )
-                    self.status_var.set(f"{provider_name} connection confirmed · {resolved_model}")
-                    messagebox.showinfo("Connection successful", f"{provider_name} accepted the connection and the selected model responded.\n\nModel: {resolved_model}\nResponse: {answer}")
-                elif kind == "api_test_error":
-                    _, provider, detail = item
-                    self.test_running = False
-                    self.research_method_combo.configure(state="readonly")
-                    self._update_provider_fields()
-                    provider_name = (
-                        "NVIDIA" if provider == MODE_NVIDIA
-                        else "Local model server" if provider == MODE_LOCAL
-                        else "OpenAI"
-                    )
-                    self.status_var.set(f"{provider_name} connection test failed.")
-                    messagebox.showerror("Connection failed", detail)
-                elif kind == "joplin_tested":
-                    _, notebook_item = item
-                    self.joplin_testing = False
-                    self.joplin_test_button.configure(state="normal")
-                    notebook_title = str(notebook_item.get("title", ""))
-                    self.joplin_status_var.set(f"Connected to Joplin notebook: {notebook_title}")
-                    messagebox.showinfo(
-                        "Joplin connected",
-                        f"Found notebook:\n{notebook_title}\n\nNotebook ID: {notebook_item.get('id', '')}",
-                    )
-                    self.joplin_tree_loaded = False
-                    self.refresh_joplin_explorer()
-                elif kind == "joplin_tree_loaded":
-                    _, folders, notes = item
-                    self.joplin_tree_loading = False
-                    self.joplin_refresh_button.configure(state="normal")
-                    self._populate_joplin_tree(folders, notes)
-                elif kind == "joplin_note_loaded":
-                    _, note_id, note = item
-                    self.joplin_notes_cache[note_id] = note
-                    if note_id == self.joplin_preview_note_id:
-                        self._set_joplin_preview(str(note.get("body", "")))
-                        self.joplin_status_var.set(f"Note: {note.get('title', '')}")
-                elif kind == "joplin_note_imported":
-                    _, note = item
-                    self._apply_imported_joplin_note(note)
-                elif kind == "joplin_tree_error":
-                    self.joplin_tree_loading = False
-                    self.joplin_testing = False
-                    self.joplin_refresh_button.configure(state="normal")
-                    self.joplin_test_button.configure(state="normal")
-                    self.joplin_import_button.configure(state="normal")
-                    self.joplin_status_var.set("Joplin tree failed to load.")
-                    messagebox.showerror("Joplin error", item[1])
-                elif kind == "joplin_published":
-                    _, note, title, notebook_item, versions = item
-                    self.joplin_publishing = False
-                    self.joplin_versions = versions
-                    self.joplin_publish_button.configure(state="normal")
-                    self.joplin_tab_publish_button.configure(state="normal")
-                    self._save_preferences()
-                    notebook_title = str(notebook_item.get("title", ""))
-                    self.joplin_status_var.set(f"Published '{title}' to {notebook_title}.")
-                    messagebox.showinfo(
-                        "Published to Joplin",
-                        f"Created note:\n{title}\n\nNotebook: {notebook_title}\nNote ID: {note.get('id', '')}",
-                    )
-                elif kind == "joplin_error":
-                    self.joplin_testing = False
-                    self.joplin_publishing = False
-                    self.joplin_test_button.configure(state="normal")
-                    self.joplin_publish_button.configure(state="normal")
-                    self.joplin_tab_publish_button.configure(state="normal")
-                    self.joplin_status_var.set("Joplin request failed.")
-                    messagebox.showerror("Joplin error", item[1])
-                elif kind == "error":
-                    self.research_running = False
-                    self.research_button.configure(state="normal")
-                    self.status_var.set("Research failed.")
-                    messagebox.showerror("Research failed", item[1])
-                elif kind == "update_none":
-                    self.check_button.configure(state="normal")
-                    self.status_var.set(f"You have the latest release ({item[1]}).")
-                    messagebox.showinfo("No update available", f"You are running v{load_version()}, the latest release.")
-                elif kind == "update_found":
-                    _, self.current_release, self.update_asset = item
-                    self.check_button.configure(state="normal")
-                    self.install_button.configure(state="normal")
-                    tag = self.current_release.get("tag_name", "new version")
-                    self.status_var.set(f"Update available: {tag}")
-                    messagebox.showinfo("Update available", f"Version {tag} is available. Choose Install update to download and apply it.")
-                elif kind == "telegram_test_ok":
-                    self.telegram_testing = False
-                    self.telegram_test_button.configure(state="normal")
-                    self.status_var.set(item[1])
-                    messagebox.showinfo("Telegram", item[1])
-                elif kind == "telegram_test_error":
-                    self.telegram_testing = False
-                    self.telegram_test_button.configure(state="normal")
-                    self.status_var.set("Telegram test failed.")
-                    messagebox.showerror("Telegram test failed", item[1])
-                elif kind == "update_error":
-                    self.check_button.configure(state="normal")
-                    self.install_button.configure(state="disabled")
-                    self.status_var.set("Update failed; see the update log.")
-                    detail = item[1]
-                    if self.current_release and self.current_release.get("html_url"):
-                        detail += f"\n\nRelease page:\n{self.current_release['html_url']}"
-                    detail += f"\n\nUpdate log:\n{update_log_path()}"
-                    messagebox.showerror("Update failed", detail)
-                elif kind == "install_ready":
-                    _, target, staged, is_installer = item
-                    try:
-                        self._save_preferences()
-                        tag = str(self.current_release.get("tag_name", "") if self.current_release else "")
-                        if is_installer:
-                            launch_installer_and_relaunch(staged, tag)
-                        else:
-                            write_pending_update(tag)
-                            schedule_install(target, staged)
-                    except Exception as exc:
-                        try:
-                            staged.unlink(missing_ok=True)
-                        except OSError:
-                            pass
-                        messagebox.showerror("Could not install update", str(exc))
-                        self.check_button.configure(state="normal")
+                try:
+                    item = self.bus.get_nowait()
+                except queue.Empty:
+                    break
+                try:
+                    if self._handle_queue_event(item) is False:
+                        self._queue_shutdown = True
                         return
-                    self.status_var.set(
-                        f"Installing update; the app will reopen automatically. Log: {update_log_path()}"
-                    )
-                    # Give the detached helper time to start and take ownership.
-                    self.root.after(1200, self.root.destroy)
-                    return
-        except queue.Empty:
-            pass
-        self.root.after(180, self._poll_queue)
+                except Exception as exc:
+                    # Isolate a failed optional display step from subsequent events.
+                    try:
+                        self.status_var.set("A background result could not be displayed; other work can continue.")
+                        reporter = getattr(self.root, "report_callback_exception", None)
+                        if reporter:
+                            reporter(type(exc), exc, exc.__traceback__)
+                    except Exception:
+                        pass
+        finally:
+            if not getattr(self, "_queue_shutdown", False):
+                try:
+                    if self.root.winfo_exists():
+                        self.root.after(180, self._poll_queue)
+                except tk.TclError:
+                    pass
 
     def on_close(self) -> None:
         self._save_preferences()
         self.root.destroy()
+
+    def _handle_queue_event(self, item):
+        kind = item[0]
+        if kind == "research_done":
+            _, output, warnings, output_mode, method = item
+            self.research_running = False
+            self.research_button.configure(state="normal")
+            self.output_text.delete("1.0", "end")
+            self.output_text.insert("1.0", output)
+            self._set_output_mode(output_mode)
+            self.last_warnings = warnings
+            coverage = option_coverage(output)
+            provider_label = (
+                "NVIDIA Nemotron" if method == MODE_NVIDIA
+                else "OpenAI" if method == MODE_OPENAI
+                else "Local model" if method == MODE_LOCAL
+                else "Public web search"
+            )
+            saved = record_history(
+                output,
+                getattr(self, "last_input_markdown", ""),
+                provider_label,
+                self.document_path.name if self.document_path else "",
+            )
+            if saved.get("points"):
+                self.status_var.set(
+                    f"Recorded {saved['points']} price point(s) for {saved['products']} product(s)."
+                )
+            self.refresh_history()
+            self._notify_research_complete(output, warnings, provider_label)
+            options_summary = (
+                f"{coverage['same']}/{coverage['products']} same-product and "
+                f"{coverage['alternative']}/{coverage['products']} alternative cheaper options"
+                if coverage["products"] else ""
+            )
+            if warnings:
+                if output_mode == "web_research":
+                    self.status_var.set("Public web research finished; no AI model was used. Verify source pages before using the leads.")
+                else:
+                    self.status_var.set(f"{provider_label} finished · review the notes below before export.")
+                messagebox.showwarning("Review research output", "\n".join(warnings))
+            else:
+                if output_mode == "web_research":
+                    self.status_var.set("Public web research finished · no AI model was used; review the leads.")
+                else:
+                    detail = f" · {options_summary}" if options_summary else ""
+                    self.status_var.set(f"{provider_label} finished · original links preserved{detail}.")
+        elif kind == "research_progress":
+            _, done, total, name = item
+            self.status_var.set(f"Web search progress: {done}/{total} products · {name[:60]}")
+        elif kind == "agent_progress":
+            self.status_var.set(item[1])
+        elif kind == "local_models_loaded":
+            _, candidate, ids = item
+            self.local_models_button.configure(state="normal")
+            self.local_base_url_var.set(candidate)
+            self.model_entry.configure(values=ids)
+            if ids and not self.model_var.get().strip():
+                self.model_var.set(ids[0])
+            if ids:
+                self.status_var.set(f"Loaded {len(ids)} local model(s). Choose one in the Model field.")
+            else:
+                self.status_var.set("The local server returned no models.")
+                messagebox.showwarning(
+                    "No local models",
+                    "The local server is reachable but returned no models. Load a model in LM Studio first.",
+                )
+        elif kind == "local_models_error":
+            self.local_models_button.configure(state="normal")
+            self.status_var.set("Could not load local models.")
+            messagebox.showerror("Local models", item[1])
+        elif kind == "api_test_done":
+            _, provider, model, answer = item
+            self.test_running = False
+            self.research_method_combo.configure(state="readonly")
+            self._update_provider_fields()
+            provider_name = (
+                "NVIDIA Nemotron" if provider == MODE_NVIDIA
+                else "Local model" if provider == MODE_LOCAL
+                else "OpenAI"
+            )
+            resolved_model = model or (
+                NVIDIA_MODEL_DEFAULT if provider == MODE_NVIDIA
+                else self.model_var.get().strip() if provider == MODE_LOCAL
+                else "gpt-6.2-astra"
+            )
+            self.status_var.set(f"{provider_name} connection confirmed · {resolved_model}")
+            messagebox.showinfo("Connection successful", f"{provider_name} accepted the connection and the selected model responded.\n\nModel: {resolved_model}\nResponse: {answer}")
+        elif kind == "api_test_error":
+            _, provider, detail = item
+            self.test_running = False
+            self.research_method_combo.configure(state="readonly")
+            self._update_provider_fields()
+            provider_name = (
+                "NVIDIA" if provider == MODE_NVIDIA
+                else "Local model server" if provider == MODE_LOCAL
+                else "OpenAI"
+            )
+            self.status_var.set(f"{provider_name} connection test failed.")
+            messagebox.showerror("Connection failed", detail)
+        elif kind == "joplin_tested":
+            _, notebook_item = item
+            self.joplin_testing = False
+            self.joplin_test_button.configure(state="normal")
+            notebook_title = str(notebook_item.get("title", ""))
+            self.joplin_status_var.set(f"Connected to Joplin notebook: {notebook_title}")
+            messagebox.showinfo(
+                "Joplin connected",
+                f"Found notebook:\n{notebook_title}\n\nNotebook ID: {notebook_item.get('id', '')}",
+            )
+            self.joplin_tree_loaded = False
+            self.refresh_joplin_explorer()
+        elif kind == "joplin_tree_loaded":
+            _, folders, notes = item
+            self.joplin_tree_loading = False
+            self.joplin_refresh_button.configure(state="normal")
+            self._populate_joplin_tree(folders, notes)
+        elif kind == "joplin_note_loaded":
+            _, note_id, note = item
+            self.joplin_notes_cache[note_id] = note
+            if note_id == self.joplin_preview_note_id:
+                self._set_joplin_preview(str(note.get("body", "")))
+                self.joplin_status_var.set(f"Note: {note.get('title', '')}")
+        elif kind == "joplin_note_imported":
+            _, note = item
+            self._apply_imported_joplin_note(note)
+        elif kind == "joplin_tree_error":
+            self.joplin_tree_loading = False
+            self.joplin_testing = False
+            self.joplin_refresh_button.configure(state="normal")
+            self.joplin_test_button.configure(state="normal")
+            self.joplin_import_button.configure(state="normal")
+            self.joplin_status_var.set("Joplin tree failed to load.")
+            messagebox.showerror("Joplin error", item[1])
+        elif kind == "joplin_published":
+            _, note, title, notebook_item, versions = item
+            self.joplin_publishing = False
+            self.joplin_versions = versions
+            self.joplin_publish_button.configure(state="normal")
+            self.joplin_tab_publish_button.configure(state="normal")
+            self._save_preferences()
+            notebook_title = str(notebook_item.get("title", ""))
+            self.joplin_status_var.set(f"Published '{title}' to {notebook_title}.")
+            messagebox.showinfo(
+                "Published to Joplin",
+                f"Created note:\n{title}\n\nNotebook: {notebook_title}\nNote ID: {note.get('id', '')}",
+            )
+        elif kind == "joplin_error":
+            self.joplin_testing = False
+            self.joplin_publishing = False
+            self.joplin_test_button.configure(state="normal")
+            self.joplin_publish_button.configure(state="normal")
+            self.joplin_tab_publish_button.configure(state="normal")
+            self.joplin_status_var.set("Joplin request failed.")
+            messagebox.showerror("Joplin error", item[1])
+        elif kind == "error":
+            self.research_running = False
+            self.research_button.configure(state="normal")
+            self.status_var.set("Research failed.")
+            messagebox.showerror("Research failed", item[1])
+        elif kind == "update_none":
+            self.check_button.configure(state="normal")
+            self.status_var.set(f"You have the latest release ({item[1]}).")
+            messagebox.showinfo("No update available", f"You are running v{load_version()}, the latest release.")
+        elif kind == "update_found":
+            _, self.current_release, self.update_asset = item
+            self.check_button.configure(state="normal")
+            self.install_button.configure(state="normal")
+            tag = self.current_release.get("tag_name", "new version")
+            self.status_var.set(f"Update available: {tag}")
+            messagebox.showinfo("Update available", f"Version {tag} is available. Choose Install update to download and apply it.")
+        elif kind == "telegram_test_ok":
+            self.telegram_testing = False
+            self.telegram_test_button.configure(state="normal")
+            self.status_var.set(item[1])
+            messagebox.showinfo("Telegram", item[1])
+        elif kind == "telegram_test_error":
+            self.telegram_testing = False
+            self.telegram_test_button.configure(state="normal")
+            self.status_var.set("Telegram test failed.")
+            messagebox.showerror("Telegram test failed", item[1])
+        elif kind == "update_error":
+            self.check_button.configure(state="normal")
+            self.install_button.configure(state="disabled")
+            self.status_var.set("Update failed; see the update log.")
+            detail = item[1]
+            if self.current_release and self.current_release.get("html_url"):
+                detail += f"\n\nRelease page:\n{self.current_release['html_url']}"
+            detail += f"\n\nUpdate log:\n{update_log_path()}"
+            messagebox.showerror("Update failed", detail)
+        elif kind == "install_ready":
+            _, target, staged, is_installer = item
+            try:
+                self._save_preferences()
+                tag = str(self.current_release.get("tag_name", "") if self.current_release else "")
+                if is_installer:
+                    launch_installer_and_relaunch(staged, tag)
+                else:
+                    write_pending_update(tag)
+                    schedule_install(target, staged)
+            except Exception as exc:
+                try:
+                    staged.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                messagebox.showerror("Could not install update", str(exc))
+                self.check_button.configure(state="normal")
+                return
+            self.status_var.set(
+                f"Installing update; the app will reopen automatically. Log: {update_log_path()}"
+            )
+            # Give the detached helper time to start and take ownership.
+            self.root.after(1200, self.root.destroy)
+            return False
+
 
 
 def create_app_mutex() -> None:
@@ -4292,6 +4705,10 @@ def create_app_mutex() -> None:
 
 
 def main() -> None:
+    if "--verify-build" in sys.argv[1:]:
+        import build_verification
+
+        raise SystemExit(build_verification.main(sys.argv[1:]))
     if "--headless" in sys.argv[1:]:
         import headless
 

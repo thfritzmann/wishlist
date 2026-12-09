@@ -4,12 +4,44 @@ This is the active version-history document for Wishlist Researcher. It records
 each released version, the user-visible changes, and the research pipeline used
 by that version.
 
-- Current version: **2.1.1**
+- Current version: **2.1.2**
 - Current pipeline: [research_pipeline.md](research_pipeline.md)
 - Pipeline snapshots: [docs/pipelines](docs/pipelines)
 - Improvement recommendations: [RECOMMENDATIONS.md](RECOMMENDATIONS.md)
 
 ## Version history
+
+### v2.1.2 — 2026-12-09
+
+**Fixes**
+
+- Local research uses batches of up to three products, including plain URL,
+  Markdown, and CSV lists. Source headings, context, product notes, exact URLs,
+  and excluded “need research” sections survive drafting and merge repairs.
+- Failed local batches can be split or retried within a bounded attempt count.
+  Completed batches are retained; remaining failures are marked `UNRESOLVED`.
+- Local requests use the configured endpoint and an explicit context/output
+  budget. Textual tool-call responses receive a bounded correction attempt and
+  are never executed as instructions.
+- Verified original-page prices are retained through incomplete drafts, noisy
+  tool payloads, angle-bracket links, bare URLs, and outer batch merges. Missing
+  or unverified merchant evidence does not become a verified price.
+- Cheaper-option research reuses evidence only within the current run and uses
+  cooperative query, page, and time budgets. Options still require current
+  merchant evidence, a lower delivered total, and the appropriate product match;
+  personal-care alternatives require the exact official EWG record.
+- Source notes and historical note prices no longer set product sort order or
+  section totals. Old option subtrees are not copied into fresh research.
+
+**Validation**
+
+A controlled eight-link live run completed with Mellum at
+`http://localhost:1235/v1`, 32,768 context tokens, an 8,192-token output budget,
+model tools disabled, and a 300-second request timeout. The app performed page
+retrieval and option validation. This validates that tested profile and input;
+retailer access, cheaper-option availability, and other models can differ.
+
+**Pipeline snapshot:** [docs/pipelines/v2.1.2.md](docs/pipelines/v2.1.2.md)
 
 ### v2.1.1 — 2026-12-08
 

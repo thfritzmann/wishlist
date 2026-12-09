@@ -93,6 +93,7 @@ def resolve_settings(args) -> dict:
         "pipeline": settings.get("pipeline", app.DEFAULT_PIPELINE),
         "local_base_url": settings.get("local_base_url", app.LOCAL_BASE_URL_DEFAULT),
         "local_api_key": settings.get("local_api_key", ""),
+        "browser_enabled": bool(settings.get("browser_enabled", True)),
     }
 
 
@@ -118,12 +119,14 @@ def run(args) -> int:
     config = resolve_settings(args)
     provider = config["provider"]
     settings = config["settings"]
+    app.wishlist_browser.set_enabled(config.get("browser_enabled", bool(settings.get("browser_enabled", True))))
     if args.check:
         log(f"provider={provider}", quiet=quiet)
         log(f"model={config['model'] or '(default)'}", quiet=quiet)
         log(f"zip={config['zipcode']} tax={config['tax']} location={config['location']}", quiet=quiet)
         log(f"input={args.input or '(none)'}", quiet=quiet)
-        log(f"history={price_history.stats()['path']}", quiet=quiet)
+        log(f"history={price_history.default_db_path()}", quiet=quiet)
+        log(f"page_fetch={'browser' if app.wishlist_browser.enabled() else 'http'}", quiet=quiet)
         log(f"joplin={'on' if args.joplin else 'off'} telegram={'on' if args.notify else 'off'}", quiet=quiet)
         return 0 if args.input else 2
 

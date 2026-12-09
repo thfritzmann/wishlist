@@ -5,3 +5,11 @@ dist/
 .venv/
 wishlist-researched*.md
 wishlist-research-notes*.md
+
+# Local research artifacts and backups stay outside release commits.
+.wishlist-ready-backups/
+live-test/
+run.log
+.env
+.env.*
+!.env.example

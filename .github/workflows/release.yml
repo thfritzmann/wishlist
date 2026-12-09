@@ -52,24 +52,54 @@ jobs:
               f'UPDATE_REPOSITORY = "{os.environ["GITHUB_REPOSITORY"]}"\n',
               encoding="utf-8",
           )
-          Path("VERSION").write_text(os.environ["RELEASE_VERSION"].lstrip("v"), encoding="utf-8")
+          version = os.environ["RELEASE_VERSION"].lstrip("v")
+          Path("VERSION").write_text(version, encoding="utf-8")
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as environment:
+              environment.write(f"APP_VERSION={version}\n")
       - name: Build Windows portable executable
         if: runner.os == 'Windows'
-        run: pyinstaller --noconfirm --clean --onefile --windowed --name WishlistResearcherPortable --add-data "VERSION;." --add-data "research_pipeline.md;." --add-data "online_marketplace_library.md;." --collect-submodules selenium --hidden-import headless wishlist_app.py
+        run: pyinstaller --noconfirm --clean --onefile --windowed --name WishlistResearcherPortable --add-data "VERSION;." --add-data "research_pipeline.md;." --add-data "online_marketplace_library.md;." --collect-all selenium --hidden-import headless --hidden-import build_verification --hidden-import readiness_diagnostics wishlist_app.py
       - name: Build Windows app for installer
         if: runner.os == 'Windows'
-        run: pyinstaller --noconfirm --clean --onedir --windowed --name WishlistResearcher --add-data "VERSION;." --add-data "research_pipeline.md;." --add-data "online_marketplace_library.md;." --collect-submodules selenium --hidden-import headless wishlist_app.py
+        run: pyinstaller --noconfirm --clean --onedir --windowed --name WishlistResearcher --add-data "VERSION;." --add-data "research_pipeline.md;." --add-data "online_marketplace_library.md;." --collect-all selenium --hidden-import headless --hidden-import build_verification --hidden-import readiness_diagnostics wishlist_app.py
+      - name: Verify both frozen Windows builds and generated browser fixture
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $builds = @("dist\WishlistResearcherPortable.exe", "dist\WishlistResearcher\WishlistResearcher.exe")
+          for ($index = 0; $index -lt $builds.Count; $index++) {
+            $report = Join-Path $env:RUNNER_TEMP "wishlist-build-$index.json"
+            $process = Start-Process -FilePath (Resolve-Path $builds[$index]) -ArgumentList @("--verify-build", "--report", "`"$report`"", "--browser") -Wait -PassThru
+            if ($process.ExitCode -ne 0) { throw "Frozen build verification failed: $($builds[$index])" }
+            $result = Get-Content -Raw $report | ConvertFrom-Json
+            if (-not $result.ok -or -not $result.frozen -or $result.version -ne $env:APP_VERSION) {
+              throw "Invalid build verification report: $($builds[$index])"
+            }
+            Get-Content -Raw $report
+          }
       - name: Build Windows installer
         if: runner.os == 'Windows'
         shell: pwsh
-        env:
-          APP_VERSION: ${{ env.RELEASE_VERSION }}
         run: |
           choco install innosetup --no-progress -y
           & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" "installer\wishlist_researcher.iss"
+          if ($LASTEXITCODE -ne 0) { throw "Inno Setup compilation failed" }
       - name: Build Linux executable
         if: runner.os == 'Linux'
-        run: pyinstaller --noconfirm --clean --onefile --name WishlistResearcher --add-data "VERSION:." --add-data "research_pipeline.md:." --add-data "online_marketplace_library.md:." --collect-submodules selenium --hidden-import headless wishlist_app.py
+        run: pyinstaller --noconfirm --clean --onefile --name WishlistResearcher --add-data "VERSION:." --add-data "research_pipeline.md:." --add-data "online_marketplace_library.md:." --collect-all selenium --hidden-import headless --hidden-import build_verification --hidden-import readiness_diagnostics wishlist_app.py
+      - name: Verify frozen Linux resources and imports
+        if: runner.os == 'Linux'
+        shell: python
+        run: |
+          import json
+          import os
+          from pathlib import Path
+          import subprocess
+          report = Path(os.environ["RUNNER_TEMP"]) / "wishlist-linux-build.json"
+          subprocess.run([str(Path("dist/WishlistResearcher").resolve()), "--verify-build", "--report", str(report)], check=True)
+          result = json.loads(report.read_text(encoding="utf-8"))
+          assert result["ok"] and result["frozen"] and result["version"] == os.environ["APP_VERSION"], result
+          print(json.dumps(result, indent=2))
       - name: Rename release binary
         shell: python
         env:
@@ -109,5 +139,5 @@ jobs:
           if gh release view "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
             gh release upload "${RELEASE_TAG}" release-assets/* --clobber --repo "${GITHUB_REPOSITORY}"
           else
-            gh release create "${RELEASE_TAG}" release-assets/* --generate-notes --repo "${GITHUB_REPOSITORY}"
+            gh release create "${RELEASE_TAG}" release-assets/* --target "${GITHUB_SHA}" --generate-notes --repo "${GITHUB_REPOSITORY}"
           fi

@@ -214,41 +214,48 @@ class OutputCleanupTests(unittest.TestCase):
         self.assertIn("[floss]", output)
 
     def test_auto_fill_adds_missing_same_and_alternative(self):
-        evidence = [
-            {
-                "url": "https://a.example/1",
-                "page_title": "Example Product",
-                "name": "example",
-                "price_value": "10.00",
+            evidence = [
+                {
+                    "url": "https://a.example/1",
+                    "page_title": "Example Camera",
+                    "name": "example",
+                    "price_value": "10.00",
+                    "currency": "USD", "verification_state": "merchant", "availability": "In stock",
+                    "identifiers": {"gtin13": "1234567890123"},
+                }
+            ]
+            candidate = {
+                "title": "Example Camera",
+                "url": "https://b.example/2",
+                "price_value": 8.0,
+                "delivered_estimate": {"delivered_total": 14.0, "shipping_note": "estimated $5.00 shipping"},
+                "availability": "In stock",
+                "condition": "",
+                "seller": "Example Store",
             }
-        ]
-        candidate = {
-            "title": "Example Product",
-            "url": "https://b.example/2",
-            "price_value": 8.0,
-            "delivered_estimate": {"delivered_total": 14.0, "shipping_note": "estimated $5.00 shipping"},
-            "availability": "In stock",
-            "condition": "",
-            "seller": "Example Store",
-        }
-        original = wa._find_cheaper_options
-        wa._find_cheaper_options = lambda *args, **kwargs: {
-            "same_product_options": [candidate],
-            "alternative_options": [{**candidate, "title": "Other Product", "url": "https://c.example/3"}],
-            "ewg_records": [],
-        }
-        try:
-            output = wa.auto_fill_cheaper_options(
-                "## bathroom\n\n- [example](https://a.example/1) — $10.00 -> $16.00 delivered\n",
-                evidence,
-                10.5,
-                "60646",
-            )
-        finally:
-            wa._find_cheaper_options = original
-        self.assertIn("Same product from another source", output)
-        self.assertIn("Cheaper alternative", output)
-        self.assertIn("delivered", output)
+            original = wa._find_cheaper_options
+            wa._find_cheaper_options = lambda *args, **kwargs: {
+                "same_product_options": [candidate],
+                "alternative_options": [{**candidate, "title": "Other Camera", "url": "https://c.example/3"}],
+                "ewg_records": [],
+            }
+            def verified_page(url, zipcode):
+                return {"url": url, "title": "Example Camera" if "b.example" in url else "Other Camera",
+                        "price_value": 8, "currency": "USD", "verification_state": "merchant",
+                        "availability": "In stock", "identifiers": {"gtin13": "1234567890123" if "b.example" in url else "9999999999999"}}
+            try:
+                with patch.object(wa, "fetch_product_page", side_effect=verified_page):
+                    output = wa.auto_fill_cheaper_options(
+                    "## bathroom\n\n- [example](https://a.example/1) — $10.00 -> $16.00 delivered\n",
+                    evidence,
+                    10.5,
+                    "60646",
+                )
+            finally:
+                wa._find_cheaper_options = original
+            self.assertIn("Same product from another source", output)
+            self.assertIn("Cheaper alternative", output)
+            self.assertIn("delivered", output)
 
     def test_section_total_uses_cheapest_option_per_product(self):
         markdown = (
@@ -261,19 +268,26 @@ class OutputCleanupTests(unittest.TestCase):
         self.assertIn("## bathroom — $28.00 total", output)
 
     def test_repair_options_keeps_only_cheaper_same_and_alternative(self):
-        markdown = (
-            "## bathroom\n\n"
-            "- [a](https://a.example/1) — $1.00 -> $10.00 delivered\n"
-            "  - Same product from another source: [expensive](https://b.example/2) — $1.00 -> $12.00 delivered\n"
-            "  - Same product from another source: [cheap](https://c.example/3) — $1.00 -> $9.00 delivered\n"
-            "  - Cheaper alternative: [alt](https://d.example/4) — $1.00 -> $7.00 delivered\n"
-        )
-        output = wa.repair_options(markdown, 10.5, "60646")
-        self.assertIn("cheap", output)
-        self.assertIn("alt", output)
-        self.assertNotIn("expensive", output)
-        self.assertEqual(output.count("Same product from another source"), 1)
-        self.assertEqual(output.count("Cheaper alternative"), 1)
+            markdown = (
+                "## bathroom\n\n"
+                "- [a](https://a.example/1) — $1.00 -> $10.00 delivered\n"
+                "  - Same product from another source: [expensive](https://b.example/2) — $1.00 -> $12.00 delivered\n"
+                "  - Same product from another source: [cheap](https://c.example/3) — $1.00 -> $9.00 delivered\n"
+                "  - Cheaper alternative: [alt](https://d.example/4) — $1.00 -> $7.00 delivered\n"
+            )
+            prices = {"a.example": 4, "b.example": 8, "c.example": 3, "d.example": 1}
+            def verified_page(url, zipcode):
+                host = url.split("/")[2]
+                return {"url": url, "title": {"a.example": "original Camera", "b.example": "expensive Camera", "c.example": "cheap Camera", "d.example": "alt Camera"}[host],
+                        "price_value": prices[host], "currency": "USD", "verification_state": "merchant", "availability": "In stock",
+                        "identifiers": {"gtin13": "9999999999999" if host == "d.example" else "1234567890123"}}
+            with patch.object(wa, "fetch_product_page", side_effect=verified_page):
+                output = wa.repair_options(markdown, 10.5, "60646")
+            self.assertIn("cheap", output)
+            self.assertIn("alt", output)
+            self.assertNotIn("expensive", output)
+            self.assertEqual(output.count("Same product from another source"), 1)
+            self.assertEqual(output.count("Cheaper alternative"), 1)
 
     def test_brand_match_avoids_cross_brand_same_product(self):
         self.assertTrue(
@@ -311,7 +325,7 @@ class LocalProviderTests(unittest.TestCase):
             def __exit__(self, *args):
                 return False
 
-        with patch.object(wa.urllib.request, "urlopen", return_value=FakeResponse()):
+        with patch("local_runtime.open_request", return_value=FakeResponse()):
             ids = wa.local_list_models("http://localhost:1234/v1", "")
         self.assertEqual(ids, ["model-a", "model-b"])
 

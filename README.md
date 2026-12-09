@@ -40,7 +40,7 @@ The app starts with ZIP code `60646`, a 10.5% estimated tax rate, and Chicago, I
 
 Download `WishlistResearcher-setup.exe` from the latest release. The installer is per-user, does not require administrator rights, and installs to `%LOCALAPPDATA%\Programs\WishlistResearcher`. It installs an on-dir build rather than a one-file executable, which avoids the `python312.dll` temporary-extraction failure. It also creates Start Menu and optional desktop shortcuts and an uninstall entry.
 
-If you saw the `Failed to load Python DLL ... _MEI...python312.dll` error, install v0.11.0 once with the setup file. After that, future Windows updates run the installer automatically.
+If you saw the `Failed to load Python DLL ... _MEI...python312.dll` error, install the current setup file. Windows self-updates use the installer to replace the installed folder build.
 
 If a self-update fails, use **Get installer** in the app footer to open the latest release page. Update logs are written to `%APPDATA%\WishlistResearcher\update.log`.
 
@@ -48,26 +48,31 @@ If a self-update fails, use **Get installer** in the app footer to open the late
 
 The **Local / OpenAI-compatible** research method uses a local server's `/v1/models` and `/v1/chat/completions` endpoints. No cloud API key is required; the local API key field is optional.
 
-1. Load your model in LM Studio.
-2. Open the **Developer** tab and start the local server (default port `1234`).
+1. Load your model in LM Studio and set its loaded context to match the app's configured context budget.
+2. Open the **Developer** tab and start the local server on the port you intend to use.
 3. In Wishlist Researcher, select **Local / OpenAI-compatible**.
-4. Leave the base URL at `http://localhost:1234/v1` or enter the host/port for another machine. If LM Studio is using a different port, **List local models** also checks 1235 and 1236 automatically.
-5. Use **List local models**, choose a model, then **Test local model**.
+4. Set the base URL to the server's exact address. The app default and tested profile use `http://localhost:1235/v1`; use `http://localhost:1234/v1` if your server is listening on 1234. The app contacts the configured endpoint and does not silently switch ports.
+5. Use **List local models**, choose the loaded model, then **Test local model**.
 
-If the app reports `No connection could be made because the target machine actively refused it`, LM Studio's local server is not running on that port. Start the server in LM Studio's Developer tab and retry.
+If the app reports a refused connection, start the local server and check that its address and port match the app. Product-page retrieval needs an installed Chrome or Edge browser for the rendered-page path; the installer includes the Python browser dependencies, but does not install a browser. Plain HTTP fallback cannot read every JavaScript-rendered or blocked retailer page.
 
-The app uses the same tool-calling research loop as NVIDIA mode. Local research is processed one Markdown section at a time so a long wishlist does not exceed the local model's output limit. If a local model does not support tools, the app's deterministic preflight, automatic option fill, sorting, and totals still run, but the model cannot call `search_web` or `find_cheaper_options` directly.
+Local research uses batches of up to three products, retaining completed batches when another batch fails. The app fetches original-page evidence before drafting and attempts cheaper-option research and validation afterward. Models with tool support can also use the app's research tools. With model tools disabled, the model drafts from supplied evidence while the app still performs its research and validation stages. Unresolved products remain explicitly marked for review.
 
-### Recommended models for a GTX 1080 Ti (11 GB VRAM)
+### Tested Mellum profile
 
-| Model | Quant | Approx. size | Recommendation |
-| --- | --- | --- | --- |
-| Mellum2.1 12B A2.5B Thinking MTP | Q4_K_S | 7.7 GB | Best overall fit. 2.5B active parameters, tool-trained, fast. Start with 16K context; try 24K–32K if it fits. |
-| Gemma 4 12B Instruct | Q4_K_M | 7.6 GB | Good drafting quality. Dense 12B will be slower than Mellum. Use 8K–16K context. |
-| Qwen2.5-14B-Instruct | Q4_K_M | ~9 GB | Higher-quality tool calling if it fits. Use 4K–8K context and expect slower generation. |
-| Llama 3.1 8B Instruct | Q5_K_M | ~5.7 GB | Fastest fallback; weaker reasoning and tool use. |
+A controlled eight-link live check completed with model ID `mellum2.1-12b-a2.5b-thinking-mtp-i1`, endpoint `http://localhost:1235/v1`, a 32,768-token loaded context, an 8,192-token output budget, model tools disabled, and a 300-second request timeout. This is a tested configuration, not a guarantee that the same context fits every computer or that every retailer can be read.
 
-Avoid the local **Nemotron 3.5 Super VL 120B** build on 11 GB VRAM: the installed Q4_K_M file is about 71.8 GB. For a 1080 Ti, use Q4 GGUF models, offload as many layers as possible, keep context to what fits, and expect no BF16/tensor-core acceleration.
+Set these environment variables before starting the app from the same PowerShell session, and load the model with a matching context in LM Studio:
+
+```powershell
+$env:WISHLIST_LOCAL_CONTEXT_TOKENS = "32768"
+$env:WISHLIST_LOCAL_OUTPUT_TOKENS = "8192"
+$env:WISHLIST_LOCAL_TOOLS_ENABLED = "false"
+$env:WISHLIST_LOCAL_TIMEOUT_SECONDS = "300"
+& "$env:LOCALAPPDATA\Programs\WishlistResearcher\WishlistResearcher.exe"
+```
+
+These values can also be stored as `local_context_tokens`, `local_output_tokens`, `local_tools_enabled`, and `local_timeout_seconds` in the app's local settings. Environment variables take precedence. Keep the app's context setting aligned with the model server; increasing only the app's budget does not increase the loaded model context. The request timeout applies per model request; a multi-batch research run can take longer.
 
 ## Publish to Joplin
 
@@ -146,25 +151,22 @@ python -m unittest discover -s tests -v
 
 ## Build locally
 
-```bash
-python -m pip install -r requirements-build.txt
-pyinstaller --noconfirm --clean --onefile --windowed --name WishlistResearcher --add-data "VERSION;." --add-data "research_pipeline.md;." --add-data "online_marketplace_library.md;." --collect-submodules selenium --hidden-import headless wishlist_app.py
-```
-
-On Linux, use `--add-data "VERSION:."` and omit `--windowed`. Build separately on each target operating system; PyInstaller does not cross-compile Windows and Linux binaries.
-
-To build the Windows installer after the portable executable exists, install Inno Setup and run:
+Build on the target operating system; PyInstaller does not cross-compile Windows and Linux binaries. For the Windows installer, create the folder build expected by Inno Setup:
 
 ```powershell
-$env:APP_VERSION = "0.11.0"
+python -m pip install -r requirements-build.txt
+pyinstaller --noconfirm --clean --onedir --windowed --name WishlistResearcher --add-data "VERSION;." --add-data "research_pipeline.md;." --add-data "online_marketplace_library.md;." --collect-all selenium --hidden-import headless --hidden-import build_verification --hidden-import readiness_diagnostics wishlist_app.py
+$env:APP_VERSION = (Get-Content VERSION -Raw).Trim()
 iscc installer\wishlist_researcher.iss
 ```
 
-The installer is written to `dist\WishlistResearcher-setup.exe`.
+Install Inno Setup before running `iscc`. Its input is the complete `dist\WishlistResearcher` folder; keep the executable and its `_internal` dependencies together. The resulting installer is `dist\WishlistResearcher-setup.exe`. A one-file portable build is a separate artifact and cannot replace this installer input folder.
+
+For a separate Windows portable executable, use `--onefile --name WishlistResearcherPortable` instead of `--onedir --name WishlistResearcher`. For Linux, use a separate build with `--onefile`, omit `--windowed`, and change every `--add-data` separator from `;` to `:`. Chrome or Edge must be installed on the machine that runs rendered product-page research.
 
 ## GitHub releases and updates
 
-Push a version tag such as `v0.11.0`, or run the `Build and publish desktop releases` workflow manually with a version input. The release workflow builds the Windows x64 portable executable, the per-user Windows installer, and the Linux x64 binary, creates a SHA-256 manifest, and publishes a GitHub release. In the app's Research tab, enter the repository as `owner/name`, choose **Check for updates**, then **Install update**. The install button appears only when a newer release for the current operating system is available. Keep the app in a folder writable by your account to install updates.
+Push a version tag such as `v2.1.2`, or run the `Build and publish desktop releases` workflow manually with a version input. The release workflow builds the Windows x64 portable executable, the per-user Windows installer, and the Linux x64 binary, creates a SHA-256 manifest, and publishes a GitHub release. In the app's Research tab, enter the repository as `owner/name`, choose **Check for updates**, then **Install update**. The install button appears only when a newer release for the current operating system is available. Keep the app in a folder writable by your account to install updates.
 
 The update checker reads public GitHub Releases. A GitHub repository must be created and the source pushed before release checking can work. On Windows, updates now download and run the per-user installer, which replaces the installed on-dir app and relaunches it. The portable one-file executable remains available as a separate asset for manual use. Updates are logged to `%APPDATA%\WishlistResearcher\update.log`.
 

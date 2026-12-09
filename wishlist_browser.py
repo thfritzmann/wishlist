@@ -30,6 +30,9 @@ from __future__ import annotations
 
 import atexit
 import os
+
+import option_research
+
 import queue
 import re
 import subprocess
@@ -67,6 +70,9 @@ _CACHE_LOCK = threading.Lock()
 _STATE_LOCK = threading.Lock()
 _STATE: dict[str, object] = {"enabled": None, "reason": "", "error": ""}
 
+
+
+import product_url_policy as _url_policy
 
 class BrowserUnavailable(RuntimeError):
     """Raised when no usable browser can be started."""
@@ -125,6 +131,8 @@ def status() -> dict[str, object]:
     """Small dict for the app's status bar and settings panel."""
     return {
         "enabled": enabled(),
+        "network_policy": "public_initial_url_only",
+        "network_policy_limitations": "Browser redirects, subresources, and DNS rebinding are not prevented by the initial URL check.",
         "running": _POOL.live_count(),
         "reason": str(_STATE.get("reason") or ""),
         "error": str(_STATE.get("error") or ""),
@@ -282,16 +290,17 @@ def _make_driver():
     try:
         from selenium import webdriver  # noqa: F401  (import check)
     except Exception as exc:  # pragma: no cover - depends on the machine
-        raise BrowserUnavailable(
-            "Selenium is not installed. Run: python -m pip install selenium"
-        ) from exc
+        message = "Selenium is not installed. Run: python -m pip install selenium"
+        with _STATE_LOCK:
+            _STATE["error"] = message
+        raise BrowserUnavailable(message) from exc
 
     binaries = _candidate_binaries()
     if not binaries:
-        raise BrowserUnavailable(
-            "No Chrome or Edge installation was found. Install Google Chrome, or set "
-            "WISHLIST_CHROME_BINARY to a Chromium executable."
-        )
+        message = "No Chrome or Edge installation was found. Install Google Chrome, or set WISHLIST_CHROME_BINARY to a Chromium executable."
+        with _STATE_LOCK:
+            _STATE["error"] = message
+        raise BrowserUnavailable(message)
 
     errors: list[str] = []
     for browser, path in binaries:
@@ -334,7 +343,8 @@ def _build_driver(browser: str, binary: str):
         options.add_argument("--headless=new")
     options.add_argument(f"--window-size={1366 if _headless() else 1280},{900 if _headless() else 800}")
     options.add_argument("--disable-gpu")
-    options.add_argument("--no-sandbox")
+    if _env_flag("WISHLIST_BROWSER_NO_SANDBOX", False):
+        options.add_argument("--no-sandbox")
     options.add_argument("--disable-dev-shm-usage")
     options.add_argument("--disable-blink-features=AutomationControlled")
     options.add_argument("--disable-background-networking")
@@ -413,7 +423,8 @@ class _DriverPool:
     def acquire(self, timeout: float = 45.0):
         if not enabled():
             raise BrowserUnavailable("Browser access is disabled.")
-        deadline = time.monotonic() + max(5.0, timeout)
+        timeout = option_research.remaining_timeout(timeout)
+        deadline = time.monotonic() + (timeout if option_research.network_limited() else max(5.0, timeout))
         while True:
             try:
                 driver = self._idle.get_nowait()
@@ -431,7 +442,7 @@ class _DriverPool:
                         raise
                 if time.monotonic() >= deadline:
                     raise BrowserUnavailable("Timed out waiting for a free browser instance.")
-                time.sleep(0.15)
+                option_research.bounded_sleep(0.15)
                 continue
             try:
                 driver.current_url  # noqa: B018 - liveness probe
@@ -540,6 +551,7 @@ def fetch_html(
     final URL after redirects.  Raises :class:`BrowserUnavailable` when no
     browser can run and :class:`BrowserBlocked` when a bot challenge is served.
     """
+    _url_policy.require_public_http_url(url)
     parsed = urllib.parse.urlsplit(url)
     if parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname:
         raise ValueError("Only public HTTP and HTTPS pages can be fetched.")
@@ -551,18 +563,19 @@ def fetch_html(
 
     from selenium.common.exceptions import TimeoutException, WebDriverException
 
-    wait_seconds = float(timeout or default_timeout())
-    driver = _POOL.acquire(timeout=wait_seconds + 30)
+    wait_seconds = option_research.remaining_timeout(float(timeout or default_timeout()))
+    driver = _POOL.acquire(timeout=wait_seconds if option_research.network_limited() else wait_seconds + 30)
     healthy = True
     try:
-        driver.set_page_load_timeout(wait_seconds)
+        driver.set_page_load_timeout(option_research.remaining_timeout(wait_seconds))
+        driver.set_script_timeout(option_research.remaining_timeout(wait_seconds))
         try:
             driver.get(url)
         except TimeoutException:
             # Long-polling analytics keep the load event open; the DOM is
             # usually usable by now, so read what is there.
             pass
-        deadline = time.monotonic() + 10.0
+        deadline = time.monotonic() + option_research.remaining_timeout(10.0)
         while time.monotonic() < deadline:
             try:
                 readiness = driver.execute_script("return document.readyState")
@@ -570,13 +583,13 @@ def fetch_html(
                 break
             if readiness in {"interactive", "complete"}:
                 break
-            time.sleep(0.2)
+            option_research.bounded_sleep(0.2)
         if scroll:
             try:
                 driver.execute_script(
                     "window.scrollTo(0, Math.min(document.body ? document.body.scrollHeight : 0, 2000));"
                 )
-                time.sleep(0.35)
+                option_research.bounded_sleep(0.35)
                 driver.execute_script("window.scrollTo(0, 0);")
             except WebDriverException:
                 pass
