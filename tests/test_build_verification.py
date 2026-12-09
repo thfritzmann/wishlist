@@ -106,6 +106,41 @@ class BuildVerificationTests(unittest.TestCase):
             self.assertIn('"error_type": "ImportError"', output.getvalue())
             self.assertIn("fixture dependency", output.getvalue())
 
+    def test_manager_uses_selenium_resolver_for_current_and_legacy_platform_layouts(self):
+        import selenium
+        from selenium.webdriver.common.selenium_manager import SeleniumManager
+
+        with tempfile.TemporaryDirectory() as directory:
+            package = Path(directory) / "selenium"
+            package.mkdir()
+            for layout in ("linux-x86_64", "linux-arm64", "linux"):
+                with self.subTest(layout=layout):
+                    binary = package / "webdriver" / "common" / layout / "selenium-manager"
+                    binary.parent.mkdir(parents=True, exist_ok=True)
+                    binary.write_bytes(b"bundled-manager-fixture")
+                    with patch.object(selenium, "__file__", str(package / "__init__.py")), \
+                         patch.object(SeleniumManager, "_get_binary", return_value=binary, create=True) as resolve, \
+                         patch("subprocess.run", side_effect=AssertionError("manager execution forbidden")):
+                        self.assertEqual(checker._selenium_manager_path(), binary.resolve())
+                    resolve.assert_called_once_with()
+
+    def test_external_manager_override_cannot_mask_missing_bundled_manager(self):
+        import selenium
+        from selenium.webdriver.common.selenium_manager import SeleniumManager
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            package = root / "selenium"
+            package.mkdir()
+            external = root / "external-manager"
+            external.write_bytes(b"external-binary-fixture")
+            with patch.object(selenium, "__file__", str(package / "__init__.py")), \
+                 patch.dict(os.environ, {"SE_MANAGER_PATH": str(external)}), \
+                 patch.object(SeleniumManager, "_get_binary", return_value=external, create=True), \
+                 patch("subprocess.run", side_effect=AssertionError("manager execution forbidden")):
+                with self.assertRaisesRegex(ValueError, "bundled inside the selenium package"):
+                    checker._selenium_manager_path()
+
 
 if __name__ == "__main__":
     unittest.main()

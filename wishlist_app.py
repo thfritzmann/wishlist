@@ -45,7 +45,7 @@ from web_research import (
 
 
 APP_NAME = "Wishlist Researcher"
-APP_VERSION = "2.1.2"
+APP_VERSION = "2.1.3"
 LOCAL_BATCH_MAX_PRODUCTS = 3
 MODE_WEB = "Public web search (no API key)"
 MODE_LOCAL = "Local / OpenAI-compatible"

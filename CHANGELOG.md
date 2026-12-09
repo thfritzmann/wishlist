@@ -4,12 +4,26 @@ This is the active version-history document for Wishlist Researcher. It records
 each released version, the user-visible changes, and the research pipeline used
 by that version.
 
-- Current version: **2.1.2**
+- Current version: **2.1.3**
 - Current pipeline: [research_pipeline.md](research_pipeline.md)
 - Pipeline snapshots: [docs/pipelines](docs/pipelines)
 - Improvement recommendations: [RECOMMENDATIONS.md](RECOMMENDATIONS.md)
 
 ## Version history
+
+### v2.1.3 — 2026-12-09
+
+**Packaging verification**
+
+- Corrects the build checker's obsolete `common/linux` lookup. Selenium 4.54
+  ships its Linux manager under `linux-x86_64` or `linux-arm64`; the binary was
+  already bundled. Verification now uses Selenium's own local path resolver.
+- Leaves the core research behavior and pipeline unchanged from v2.1.2. This
+  packaging correction does not claim a new live research validation.
+- The v2.1.2 workflow failed Linux build verification. Its tag remains unchanged;
+  the packaging correction is versioned separately as v2.1.3.
+
+**Pipeline snapshot:** [docs/pipelines/v2.1.3.md](docs/pipelines/v2.1.3.md)
 
 ### v2.1.2 — 2026-12-09
 

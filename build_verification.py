@@ -5,7 +5,6 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
-import platform
 import re
 import sys
 
@@ -46,11 +45,14 @@ def _core_modules() -> list[str]:
 
 def _selenium_manager_path() -> Path:
     import selenium
+    from selenium.webdriver.common.selenium_manager import SeleniumManager
 
-    system = platform.system()
-    folder = {"Windows": "windows", "Darwin": "macos", "Linux": "linux"}[system]
-    filename = "selenium-manager.exe" if system == "Windows" else "selenium-manager"
-    return Path(selenium.__file__).resolve().parent / "webdriver" / "common" / folder / filename
+    # Resolve only: binary_paths() would execute Manager and may download drivers.
+    manager = Path(SeleniumManager._get_binary()).resolve()
+    package = Path(selenium.__file__).resolve().parent
+    if not manager.is_relative_to(package):
+        raise ValueError("Selenium Manager must be bundled inside the selenium package")
+    return manager
 
 
 def verify(*, browser: bool = False) -> dict:

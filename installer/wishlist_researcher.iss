@@ -1,6 +1,6 @@
 ; Inno Setup script for the Wishlist Researcher Windows installer.
 ; Build from the repository root with:
-;   set APP_VERSION=2.1.2
+;   set APP_VERSION=2.1.3
 ;   iscc installer\wishlist_researcher.iss
 
 #define AppName "Wishlist Researcher"
