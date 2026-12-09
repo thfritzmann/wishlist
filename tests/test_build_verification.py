@@ -1,8 +1,13 @@
 """Build-verification contract without browsers, model calls, or credentials."""
 import json
+import contextlib
+import io
+import os
 from pathlib import Path
 import sys
 import tempfile
+import textwrap
+import types
 import unittest
 from unittest.mock import patch
 
@@ -69,6 +74,7 @@ class BuildVerificationTests(unittest.TestCase):
                 result = checker.verify()
             self.assertFalse(result["ok"])
             self.assertFalse(result["core_imports"]["ok"])
+            self.assertEqual(result["core_imports"]["detail"], "fixture dependency")
             self.assertFalse(result["selenium_manager"]["ok"])
 
     def test_app_routes_verification_before_gui_or_settings(self):
@@ -81,6 +87,24 @@ class BuildVerificationTests(unittest.TestCase):
                 app.main()
         self.assertEqual(exit_status.exception.code, 2)
         verify.assert_called_once_with(arguments)
+
+    def test_package_workflow_prints_failure_json_before_propagating_exit_status(self):
+        workflow = Path(__file__).resolve().parents[1] / ".github" / "workflows" / "package-check.yml"
+        source = workflow.read_text()
+        block = source.split("      - name: Verify frozen resources and imports\n", 1)[1].split("        run: |\n", 1)[1].split("      - name:", 1)[0]
+        code = textwrap.dedent(block)
+        with tempfile.TemporaryDirectory() as directory:
+            report = Path(directory) / "wishlist-linux-build.json"
+            report.write_text(json.dumps({"ok": False, "core_imports": {"error_type": "ImportError", "detail": "fixture dependency"}}))
+            output = io.StringIO()
+            with patch.dict(os.environ, {"RUNNER_TEMP": directory}), \
+                 patch("subprocess.run", return_value=types.SimpleNamespace(returncode=2)), \
+                 contextlib.redirect_stdout(output):
+                with self.assertRaises(SystemExit) as status:
+                    exec(compile(code, str(workflow), "exec"), {})
+            self.assertEqual(status.exception.code, 2)
+            self.assertIn('"error_type": "ImportError"', output.getvalue())
+            self.assertIn("fixture dependency", output.getvalue())
 
 
 if __name__ == "__main__":

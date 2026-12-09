@@ -12,6 +12,12 @@ import sys
 RESOURCES = ("VERSION", "research_pipeline.md", "online_marketplace_library.md")
 
 
+def _build_failure(exc: Exception) -> dict:
+    # These errors come only from packaged-file/import checks, never settings.
+    detail = re.sub(r"https?://\S+", "[URL]", str(exc))[:300]
+    return {"ok": False, "error_type": type(exc).__name__, "detail": detail}
+
+
 def _core_modules() -> list[str]:
     # Literal imports are also the frozen bundle's dependency contract.
     import chart
@@ -70,14 +76,14 @@ def verify(*, browser: bool = False) -> dict:
     try:
         result["core_imports"] = {"ok": True, "modules": _core_modules()}
     except Exception as exc:
-        result["core_imports"] = {"ok": False, "error_type": type(exc).__name__}
+        result["core_imports"] = _build_failure(exc)
     checks.append(result["core_imports"]["ok"])
     try:
         manager = _selenium_manager_path()
         result["selenium_manager"] = {"ok": manager.is_file() and manager.stat().st_size > 0,
                                       "filename": manager.name}
     except Exception as exc:
-        result["selenium_manager"] = {"ok": False, "error_type": type(exc).__name__}
+        result["selenium_manager"] = _build_failure(exc)
     checks.append(result["selenium_manager"]["ok"])
     if browser:
         try:
@@ -100,7 +106,7 @@ def main(argv=None) -> int:
     try:
         result = verify(browser=args.browser)
     except Exception as exc:
-        result = {"ok": False, "error_type": type(exc).__name__}
+        result = _build_failure(exc)
     try:
         args.report.parent.mkdir(parents=True, exist_ok=True)
         args.report.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
