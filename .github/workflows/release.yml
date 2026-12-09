@@ -55,10 +55,10 @@ jobs:
           Path("VERSION").write_text(os.environ["RELEASE_VERSION"].lstrip("v"), encoding="utf-8")
       - name: Build Windows portable executable
         if: runner.os == 'Windows'
-        run: pyinstaller --noconfirm --clean --onefile --windowed --name WishlistResearcherPortable --add-data "VERSION;." --add-data "research_pipeline.md;." wishlist_app.py
+        run: pyinstaller --noconfirm --clean --onefile --windowed --name WishlistResearcherPortable --add-data "VERSION;." --add-data "research_pipeline.md;." --add-data "online_marketplace_library.md;." --collect-submodules selenium wishlist_app.py
       - name: Build Windows app for installer
         if: runner.os == 'Windows'
-        run: pyinstaller --noconfirm --clean --onedir --windowed --name WishlistResearcher --add-data "VERSION;." --add-data "research_pipeline.md;." wishlist_app.py
+        run: pyinstaller --noconfirm --clean --onedir --windowed --name WishlistResearcher --add-data "VERSION;." --add-data "research_pipeline.md;." --add-data "online_marketplace_library.md;." --collect-submodules selenium wishlist_app.py
       - name: Build Windows installer
         if: runner.os == 'Windows'
         shell: pwsh
@@ -69,7 +69,7 @@ jobs:
           & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" "installer\wishlist_researcher.iss"
       - name: Build Linux executable
         if: runner.os == 'Linux'
-        run: pyinstaller --noconfirm --clean --onefile --name WishlistResearcher --add-data "VERSION:." --add-data "research_pipeline.md:." wishlist_app.py
+        run: pyinstaller --noconfirm --clean --onefile --name WishlistResearcher --add-data "VERSION:." --add-data "research_pipeline.md:." --add-data "online_marketplace_library.md:." --collect-submodules selenium wishlist_app.py
       - name: Rename release binary
         shell: python
         env:

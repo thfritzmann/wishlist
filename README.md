@@ -5,7 +5,10 @@ Wishlist Researcher is a small desktop app for Windows and Linux. Paste or open 
 ## What it does
 
 - Accepts pasted URLs and Markdown, plain-text, or CSV lists of links. It uses nearby labels for names and infers a name from the product page when a link has no label. A separate entry is created for every in-scope URL.
+- Reads product pages with a real headless Chromium browser (Selenium), so JavaScript-rendered prices and stock are visible; plain HTTP requests are only a fallback.
 - Offers public web searches without an API key, with retailer-specific price and stock extraction for Target, Walmart, and Amazon plus structured page data for other retailers.
+- Routes cheaper-option searches through the bundled [online marketplace library](online_marketplace_library.md) (540 curated marketplaces, resale services and comparison sites) and matches products by GTIN/UPC/MPN when the page exposes it.
+- Sends optional Telegram notifications, with a **Send test notification** button. The bot can only message the allow-listed chat and never reads incoming messages.
 - Adds a delivered-total sum to each section heading and, for each product, up to two verified cheaper options: an exact same product (used or refurbished allowed) and a different alternative product, both with tax and shipping calculated.
 - Sorts products within each section from the cheapest verified delivered total to the most expensive.
 - Automatically fills missing cheaper options even when the model does not call the research tool.
@@ -21,7 +24,7 @@ Wishlist Researcher is a small desktop app for Windows and Linux. Paste or open 
 
 ## Requirements
 
-No API key is required for **Public web search** mode. It searches DuckDuckGo's non-JavaScript results, falls back to Bing when DuckDuckGo rate-limits a run, compares merchant offers from Bing Shopping, and reads structured product data from the original product pages. Target, Walmart, and Amazon have dedicated price/stock readers; other retailers are read through JSON-LD and Open Graph data, with a read-only Jina Reader fallback for pages that block direct requests. Results are research leads, not verified offers: confirm the product match, current price, stock, shipping, tax, and any EWG Verified record at the source before using them. Public search can be throttled, and some retailers (notably Etsy and eBay) block automated page requests.
+No API key is required for **Public web search** mode. It searches DuckDuckGo's non-JavaScript results, falls back to Bing when DuckDuckGo rate-limits a run, compares merchant offers from Bing Shopping, and reads structured product data from the original product pages. Target, Walmart, and Amazon have dedicated price/stock readers; other retailers are read through JSON-LD and Open Graph data from the rendered page, with a read-only Jina Reader fallback for pages that still block automated browsing. Results are research leads, not verified offers: confirm the product match, current price, stock, shipping, tax, and any EWG Verified record at the source before using them. Public search can be throttled, and some retailers (notably Etsy and eBay) block automated page requests.
 
 For automated research and complete Markdown drafting, select **Automated research (OpenAI API)** and enter an OpenAI API key or set `OPENAI_API_KEY` before launching. The key is kept only in memory for that run and is not written to settings. API requests and model usage are billed to the API account separately from ChatGPT subscriptions. The app itself is free and open source.
 
@@ -78,6 +81,15 @@ Each publish creates a new note named after the imported Markdown file with a ve
 
 This path publishes to Joplin Desktop, which then syncs to your configured Joplin Server or Cloud account. It does not call a headless Joplin Server API directly.
 
+## Telegram notifications
+
+1. Create a bot with **@BotFather** and copy its token.
+2. Send your new bot any message once so it is allowed to reply to you.
+3. In Wishlist Researcher, paste the token and your numeric chat ID into the Telegram rows in Research settings.
+4. Press **Send test notification**. The message should arrive within a few seconds.
+
+Only allow-listed chat IDs are permitted (`9250414461` by default; extend with the `WISHLIST_TELEGRAM_CHAT_ALLOWLIST` environment variable). The app never polls for incoming messages, so the bot cannot be used to talk to anyone else. The token is stored in Windows Credential Manager through `keyring`.
+
 ## Run from source
 
 Python 3.10 or newer with Tkinter is required.
@@ -90,7 +102,13 @@ python wishlist_app.py
 python3 wishlist_app.py
 ```
 
-The runtime uses Python's standard library. `requirements-build.txt` is only needed to package a desktop release.
+Product-page access uses Selenium with an installed Chrome or Edge browser. Install the optional runtime dependencies once:
+
+```powershell
+python -m pip install selenium webdriver-manager keyring
+```
+
+If Chrome or Selenium is missing, the app falls back to plain HTTP requests automatically and the *Product page access* row in Research settings shows which engine is in use. `requirements-build.txt` lists the packages needed to package a desktop release.
 
 Run the regression tests with:
 
@@ -102,7 +120,7 @@ python -m unittest discover -s tests -v
 
 ```bash
 python -m pip install -r requirements-build.txt
-pyinstaller --noconfirm --clean --onefile --windowed --name WishlistResearcher --add-data "VERSION;." --add-data "research_pipeline.md;." wishlist_app.py
+pyinstaller --noconfirm --clean --onefile --windowed --name WishlistResearcher --add-data "VERSION;." --add-data "research_pipeline.md;." --add-data "online_marketplace_library.md;." --collect-submodules selenium wishlist_app.py
 ```
 
 On Linux, use `--add-data "VERSION:."` and omit `--windowed`. Build separately on each target operating system; PyInstaller does not cross-compile Windows and Linux binaries.

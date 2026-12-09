@@ -15,36 +15,105 @@ by that version.
 
 **Changes**
 
-- Implement headless Chromium browser automation with Selenium for robust product page access, replacing fragile urllib requests.
-- Integrate `online_marketplace_library.md` to route searches through approved marketplaces and apply cost normalization rules.
-- Add "Test Notification" button in the UI to send Telegram test messages via the configured bot.
-- Fix original-link check warnings by improving product URL validation and fallback handling.
-- Update Windows installer to v2.0.1 with improved logging and recovery.
-- Enhance Joplin integration with file explorer and versioned note publishing.
+**Focus:** product pages are now read by a real browser, supplied links are never
+lost, and the two requested cheaper options are actually produced.
+
+**New: headless Chromium product-page access**
+
+- Adds `wishlist_browser.py`: a pooled, headless Chrome/Edge (Selenium) page
+  reader with an 8-minute response cache, bot-challenge detection, and automatic
+  fallback to plain HTTP when no browser is available.
+- Detects the installed browser version and downloads a matching driver, fixing
+  "This version of ChromeDriver only supports Chrome version N".
+- Every retailer adapter (Target, Walmart, Amazon, generic, eBay, Etsy and the
+  smaller shops) now parses the rendered DOM instead of a raw HTTP response.
+- Adds a per-run switch in **Research settings**: *Use headless Chrome for
+  product pages*. Turning it off restores the HTTP-only behaviour.
+
+**Fixed: "original-link check failed ... supplied product link(s) missing or changed"**
+
+- Links are compared by normalized URL and retailer product ID, so tracking
+  parameters, added slugs, `http`/`https`, `www.` and trailing slashes no longer
+  count as a changed product.
+- Adds a deterministic repair pass that runs before validation:
+  - every supplied link is rewritten back onto its own top-level entry;
+  - an entry the model invented is demoted to a cheaper-option bullet instead of
+    failing the run;
+  - a product the model dropped is re-inserted with the app's verified page data
+    (price, delivered total, availability).
+- The "Verified cheaper options: N same-product and M alternative" message is no
+  longer treated as an error. Coverage is reported in the status bar and only a
+  genuinely missing link raises a warning.
+
+**New: real alternate-product search**
+
+- Integrates `online_marketplace_library.md` (540 curated sources) as routing
+  data: `marketplace_library.py` ranks domestic marketplaces, resale services and
+  comparison sites for each product and generates `site:` searches against them.
+- Alternative search now runs title queries, used/refurbished queries, Bing
+  Shopping offers and marketplace-library `site:` queries, then verifies every
+  candidate on its own product page (through the browser) before it is used.
+- Uses GTIN/UPC/EAN/ISBN/MPN/SKU scraped from the original page when present.
+- The routing rules and cost-normalisation formula are appended to every AI
+  provider's prompt.
+
+**New: Telegram notifications**
+
+- Adds `notifications.py` with an allow-listed chat (only `9250414461`) and no
+  incoming-message polling, so the bot cannot talk to anyone else.
+- Adds **Send test notification** in Research settings.
+- Optionally notifies when a research run finishes (product count, sections,
+  validation notes).
+- The bot token is stored in Windows Credential Manager via `keyring`, never in
+  `settings.json`.
+
+**Fixed: update installs, then the app never reopens**
+
+- The app now hands the update to a detached PowerShell helper that waits for the
+  app to exit, runs the installer silently, and starts the new build.
+- Portable/Linux replacement retries the file swap for 20 seconds instead of
+  failing on the first attempt.
+- A `pending_update.json` marker is written before installing; on next start the
+  app reports whether the update actually applied and points at the update log.
+- Installer gains `AppMutex=WishlistResearcherAppMutex` (published by the app),
+  a silent-mode relaunch entry, and setup logging.
+
+**Other**
+
+- Default local model is now `Llama-3-8B-Instruct-Q4_0`.
+- Build metadata includes `online_marketplace_library.md` and the Selenium
+  submodules; `requirements-build.txt` lists selenium, webdriver-manager, keyring.
+- 14 new regression tests (URL identity, link repair, marketplace ranking,
+  notification allow-list).
+
+**Pipeline snapshot:** [docs/pipelines/v2.0.1.md](docs/pipelines/v2.0.1.md)
 
 ### v2.0.0 — 2026-12-08
 
 **Changes**
 
-- Update to version 2.0.0 with secrets management using Windows Credential Manager,
-  price history charts, Telegram notifications, Joplin integration, and improved
-  alternate product finding.
-- Implement secrets management via `keyring` and `cmdkey` for storing SerpAPI key
-  and other API secrets.
-- Add price history storage and dynamic charts tab for each product's price over time.
-- Implement Telegram bot notifications for price drops and app updates.
-- Publish research results to Joplin notebook "02 notes" with versioned notes.
-- Enhance product matching to support GTIN/UPC/MPN and fallback to title similarity.
-- Integrate EWG public records for product safety information.
-- Add support for multiple retailer APIs including Amazon PA-API, eBay Browse API,
-  Walmart API, Best Buy API, Etsy API, B&H API, iHerb API, Back Market, Swappa,
-  Poshmark, Mercari, Whatnet where available.
-- Implement alternate product finding: for each product, find one exact same product
-  from another source (used/refurbished allowed) and one cheaper alternative product.
-- Sort products within each section by delivered total from least to most expensive.
-- Update installer and signing process; code signing deferred.
-- Cache retention set to 90 days.
-- Fix local research batching and Windows installer issues from v0.11.0.
+- Adds Joplin publishing: every run creates a new note named `<file name> vN` in
+  notebook **02 notes**, with a timestamp appended on duplicate titles, no tags,
+  through the local Desktop Data API.
+- Adds the Joplin notebook/note explorer with preview and *Import selected note*.
+- Adds the local / OpenAI-compatible provider with model listing, a connection
+  test, a configurable base URL, and per-section research for local models.
+- Adds section totals (`## Section — $X.XX total`) and per-section sorting by
+  cheapest delivered total.
+- Adds delivered-total estimation (item + tax + shipping) with retailer shipping
+  rules.
+- Adds two-option repair: at most one cheaper same-product and one cheaper
+  alternative per item, both required to be cheaper after tax and shipping.
+- Adds secret storage for the SerpAPI key via Windows Credential Manager.
+- Adds the Windows installer (Inno Setup) and in-app updater.
+- Adds EWG record links for toiletry and personal-care alternatives.
+
+**Not implemented in 2.0.0 (deferred, tracked in RECOMMENDATIONS.md)**
+
+- Price-history charts and the 90-day price cache.
+- Direct retailer API adapters (Amazon PA-API, eBay Browse, Walmart, Best Buy,
+  Etsy, B&H, iHerb). eBay credentials are pending; the others wait on a decision.
+- Code signing.
 
 **Pipeline snapshot:** [docs/pipelines/v2.0.0.md](docs/pipelines/v2.0.0.md)
 

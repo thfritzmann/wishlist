@@ -15,6 +15,8 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+import marketplace_library as ml
+import notifications as notif
 import web_research as wr
 
 try:
@@ -394,3 +396,115 @@ class JoplinTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class UrlIdentityTests(unittest.TestCase):
+    def test_tracking_parameters_and_trailing_slash_are_ignored(self):
+        base = "https://www.target.com/p/-/A-12345678"
+        tracked = "http://target.com/p/-/A-12345678/?utm_source=now&gclid=abc"
+        self.assertTrue(wr.urls_equivalent(base, tracked))
+
+    def test_different_products_are_not_equivalent(self):
+        self.assertFalse(
+            wr.urls_equivalent(
+                "https://www.target.com/p/-/A-11111111",
+                "https://www.target.com/p/-/A-22222222",
+            )
+        )
+
+    def test_product_identity_uses_retailer_ids(self):
+        self.assertEqual(
+            wr.product_identity("https://www.amazon.com/Some-Title/dp/B08N5WRWNW/ref=sr_1_1"),
+            "amazon.com:b08n5wrwnw",
+        )
+
+
+class OriginalLinkRepairTests(unittest.TestCase):
+    def test_rewritten_and_dropped_links_are_restored(self):
+        original = (
+            "## bathroom\n"
+            "- [Floss](https://www.target.com/p/-/A-11111111)\n"
+            "- [Toothpaste](https://www.walmart.com/ip/222222222)\n"
+        )
+        model_output = (
+            "## bathroom\n"
+            "- [Floss](https://www.target.com/p/floss/-/A-11111111?utm_source=x) — $4.99 -> $7.10 delivered (tax)\n"
+        )
+        repaired = wa.restore_original_urls(model_output, original, [], 10.0)
+        self.assertIn("https://www.target.com/p/-/A-11111111", repaired)
+        self.assertIn("https://www.walmart.com/ip/222222222", repaired)
+        missing, unexpected = wa.match_supplied_urls(original, repaired)
+        self.assertEqual(missing, [])
+        self.assertEqual(unexpected, [])
+
+    def test_unexpected_top_level_entry_becomes_a_cheaper_option(self):
+        original = "- [Floss](https://www.target.com/p/-/A-11111111)\n"
+        model_output = (
+            "- [Floss](https://www.target.com/p/-/A-11111111) — $4.99 -> $7.10 delivered (tax)\n"
+            "- [Other floss](https://www.iherb.com/pr/x) — $3.99 -> $5.90 delivered (tax)\n"
+        )
+        repaired = wa.restore_original_urls(model_output, original, [], 10.0)
+        self.assertIn("  - Cheaper alternative: [Other floss]", repaired)
+        missing, unexpected = wa.match_supplied_urls(original, repaired)
+        self.assertEqual(unexpected, [])
+
+    def test_validate_markdown_accepts_normalised_links(self):
+        original = "- [Floss](https://www.target.com/p/-/A-11111111)\n"
+        result = (
+            "## Bathroom\n"
+            "- [Floss](http://target.com/p/-/A-11111111/?utm_campaign=z) — $4.99 -> $7.10 delivered (tax)\n"
+        )
+        self.assertEqual(wa.validate_markdown(original, result), [])
+
+    def test_option_coverage_counts_verified_options(self):
+        markdown = (
+            "- [Floss](https://www.target.com/p/-/A-11111111) — $4.99 -> $7.10 delivered\n"
+            "  - Same product from another source: [x](https://www.walmart.com/ip/1) — $4.49 -> $6.50 delivered\n"
+        )
+        coverage = wa.option_coverage(markdown)
+        self.assertEqual(coverage["products"], 1)
+        self.assertEqual(coverage["same"], 1)
+        self.assertEqual(coverage["alternative"], 0)
+
+
+class MarketplaceLibraryTests(unittest.TestCase):
+    def test_library_parses_bundled_catalogue(self):
+        stats = ml.stats()
+        self.assertTrue(stats["found"], stats["path"])
+        self.assertGreater(stats["total"], 500)
+
+    def test_ranking_prefers_large_general_marketplaces(self):
+        hosts = [source.host for source in ml.rank_sources("Sony wireless headphones", limit=5)]
+        self.assertIn("ebay.com", hosts)
+        self.assertIn("amazon.com", hosts)
+
+    def test_site_queries_use_site_prefix(self):
+        queries = ml.site_search_queries("used iPhone 13", condition="used", limit=3)
+        self.assertTrue(queries)
+        for host, query in queries:
+            self.assertTrue(query.startswith("site:" + host))
+
+    def test_missing_library_falls_back(self):
+        with patch.object(ml, "library_path", return_value=Path("does-not-exist.md")):
+            sources = ml.load(force=True)
+            self.assertTrue(sources)
+            self.assertTrue(all(source.source_id.startswith("fallback-") for source in sources))
+        ml.load(force=True)
+
+
+class NotificationTests(unittest.TestCase):
+    def test_refuses_non_allowlisted_chat(self):
+        with self.assertRaises(PermissionError):
+            notif.send_message("token", "12345", "hello")
+
+    def test_sends_to_allowlisted_chat(self):
+        with patch.object(notif, "_api", return_value={"ok": True, "result": {"message_id": 1}}) as api:
+            notif.send_message("token", "9250414461", "hello")
+        payload = api.call_args[0][2]
+        self.assertEqual(payload["chat_id"], "9250414461")
+
+    def test_long_messages_are_truncated(self):
+        with patch.object(notif, "_api", return_value={"ok": True, "result": {}}) as api:
+            notif.send_message("token", "9250414461", "x" * (notif.MAX_MESSAGE_CHARS + 500))
+        payload = api.call_args[0][2]
+        self.assertLessEqual(len(payload["text"]), notif.MAX_MESSAGE_CHARS)

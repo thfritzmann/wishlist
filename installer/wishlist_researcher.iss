@@ -1,6 +1,6 @@
 ; Inno Setup script for the Wishlist Researcher Windows installer.
 ; Build from the repository root with:
-;   set APP_VERSION=0.7.0
+;   set APP_VERSION=2.0.1
 ;   iscc installer\wishlist_researcher.iss
 
 #define AppName "Wishlist Researcher"
@@ -26,9 +26,13 @@ SolidCompression=yes
 WizardStyle=modern
 PrivilegesRequired=lowest
 ArchitecturesInstallIn64BitMode=x64compatible
+; The app creates this mutex so Setup can detect (and close) a running copy.
+AppMutex=WishlistResearcherAppMutex
 CloseApplications=yes
-RestartApplications=yes
+CloseApplicationsFilter=*.exe
+RestartApplications=no
 UninstallDisplayIcon={app}\{#AppExeName}
+SetupLogging=yes
 
 [Tasks]
 Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription: "Additional shortcuts:"; Flags: unchecked
@@ -41,5 +45,12 @@ Name: "{group}\{#AppName}"; Filename: "{app}\{#AppExeName}"
 Name: "{group}\Uninstall {#AppName}"; Filename: "{uninstallexe}"
 Name: "{userdesktop}\{#AppName}"; Filename: "{app}\{#AppExeName}"; Tasks: desktopicon
 
+; Interactive installs get a "Launch" checkbox on the Finished page.
+; Silent installs (the in-app updater) always relaunch so the app never
+; disappears after an update.
 [Run]
-Filename: "{app}\{#AppExeName}"; Description: "Launch {#AppName}"; Flags: nowait
+Filename: "{app}\{#AppExeName}"; Description: "Launch {#AppName}"; Flags: nowait postinstall; Check: not WizardSilent
+Filename: "{app}\{#AppExeName}"; Flags: nowait; Check: WizardSilent
+
+[UninstallRun]
+Filename: "{cmd}"; Parameters: "/C taskkill /IM {#AppExeName} /F"; Flags: runhidden; RunOnceId: "KillApp"

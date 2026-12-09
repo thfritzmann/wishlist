@@ -26,6 +26,16 @@ from decimal import Decimal, InvalidOperation
 from html.parser import HTMLParser
 from typing import Callable
 
+try:  # Optional: the app ships with Selenium, but the module stays importable without it.
+    import wishlist_browser as _browser
+except Exception:  # pragma: no cover - only on machines without the module
+    _browser = None
+
+try:  # Retailer routing comes from the bundled marketplace library.
+    import marketplace_library as _marketplace_library
+except Exception:  # pragma: no cover - only if the module is missing
+    _marketplace_library = None
+
 
 APP_NAME = "Wishlist Researcher"
 SEARCH_URL_RE = re.compile(
@@ -198,9 +208,169 @@ def _decode(body: bytes, charset: str) -> str:
         return body.decode("utf-8", errors="replace")
 
 
+# ---------------------------------------------------------------------------
+# URL identity helpers
+# ---------------------------------------------------------------------------
+
+# Retailers append campaign parameters that change on every visit.  Comparing
+# the raw strings therefore reports "changed" links that are the same product.
+TRACKING_PARAM_NAMES = {
+    "gclid", "gclsrc", "dclid", "fbclid", "msclkid", "yclid", "twclid", "igshid",
+    "mc_cid", "mc_eid", "mkt_tok", "ref", "ref_", "ref_src", "referrer", "referer",
+    "source", "src", "campaign", "tag", "aff", "affid", "affiliate", "clickid",
+    "cmp", "srsltid", "th", "psc", "smid", "keywords", "qid", "sr", "sprefix",
+    "crid", "sp_csd", "linkcode", "creative", "creativeasin", "ascsubtag", "pd_rd_r",
+    "pd_rd_w", "pd_rd_wg", "pf_rd_i", "pf_rd_m", "pf_rd_p", "pf_rd_r", "pf_rd_s",
+    "pf_rd_t", "_encoding", "ie", "sei", "language", "locale", "tracking_id",
+}
+
+PRODUCT_ID_PATTERNS: tuple[tuple[str, str], ...] = (
+    (r"(?:^|\.)amazon\.", r"/(?:dp|gp/product|gp/aw/d|exec/obidos/asin)/([A-Za-z0-9]{10})"),
+    (r"target\.com$", r"/A-(\d+)"),
+    (r"walmart\.com$", r"/ip/(?:[^/]+/)?(\d+)"),
+    (r"bestbuy\.com$", r"/(\d{6,})(?:\.p)?"),
+    (r"ebay\.com$", r"/itm/(?:[^/]+/)?(\d{9,})"),
+    (r"etsy\.com$", r"/listing/(\d+)"),
+    (r"homedepot\.com$", r"/(\d{6,})"),
+    (r"lowes\.com$", r"/pd/(?:[^/]+/)?(\d+)"),
+    (r"bhphotovideo\.com$", r"/product/(\d+)"),
+    (r"iherb\.com$", r"/pr/([^/?#]+)"),
+    (r"chewy\.com$", r"/(?:dp|app)/[^/]+/(\d+)"),
+    (r"wayfair\.com$", r"/pdp/([A-Za-z0-9_-]+)"),
+    (r"newegg\.com$", r"/p/([A-Za-z0-9_-]+)"),
+    (r"costco\.com$", r"/(\d{6,})"),
+    (r"staples\.com$", r"/(\d{6,})"),
+    (r"officedepot\.com$", r"/(\d{6,})"),
+    (r"kohls\.com$", r"/prd/(\d+)"),
+    (r"macys\.com$", r"/(\d{6,})"),
+    (r"nike\.com$", r"/([A-Z]{2}\d{4}-\d{3})"),
+    (r"backmarket\.com$", r"/([a-z0-9-]+)/([a-z0-9]+)$"),
+    (r"swappa\.com$", r"/([a-z0-9-]+)/([a-z0-9-]+)$"),
+)
+
+
+def _is_tracking_param(name: str) -> bool:
+    lowered = name.lower()
+    if lowered in TRACKING_PARAM_NAMES:
+        return True
+    return (
+        lowered.startswith(("utm_", "pf_rd_", "_trk", "trk_", "pk_", "mtm_", "hsa_", "cvid"))
+        or lowered.endswith(("_ref", "_cid"))
+    )
+
+
+def normalize_product_url(url: str) -> str:
+    """Return a stable comparison key: no tracking params, no fragment, no slash noise."""
+    url = (url or "").strip()
+    if not url:
+        return ""
+    parsed = urllib.parse.urlsplit(url)
+    host = (parsed.hostname or "").lower().rstrip(".")
+    if host.startswith("www."):
+        host = host[4:]
+    path = urllib.parse.unquote(parsed.path or "/")
+    path = re.sub(r"/{2,}", "/", path)
+    if len(path) > 1:
+        path = path.rstrip("/")
+    kept = []
+    for name, value in urllib.parse.parse_qsl(parsed.query, keep_blank_values=False):
+        if _is_tracking_param(name):
+            continue
+        kept.append(f"{name.lower()}={value}")
+    kept.sort()
+    query = "&".join(kept)
+    return f"{host}{path.lower()}" + (f"?{query}" if query else "")
+
+
+def product_identity(url: str) -> str:
+    """Return ``host:item-id`` when a retailer exposes a stable product id."""
+    parsed = urllib.parse.urlsplit((url or "").strip())
+    host = (parsed.hostname or "").lower()
+    if host.startswith("www."):
+        host = host[4:]
+    if not host:
+        return ""
+    path = urllib.parse.unquote(parsed.path or "")
+    for host_pattern, id_pattern in PRODUCT_ID_PATTERNS:
+        if re.search(host_pattern, host):
+            match = re.search(id_pattern, path)
+            if match:
+                ident = "-".join(group for group in match.groups() if group)
+                return f"{host}:{ident.lower()}"
+    tail = path.rstrip("/").rsplit("/", 1)[-1]
+    tail = re.sub(r"\.(?:html?|php|aspx?)$", "", tail, flags=re.IGNORECASE)
+    if tail and len(tail) >= 6 and re.search(r"\d", tail):
+        return f"{host}:{tail.lower()}"
+    return ""
+
+
+def urls_equivalent(left: str, right: str) -> bool:
+    """True when two links point at the same product listing."""
+    if not left or not right:
+        return False
+    if left.strip() == right.strip():
+        return True
+    left_norm, right_norm = normalize_product_url(left), normalize_product_url(right)
+    if left_norm and left_norm == right_norm:
+        return True
+    left_id, right_id = product_identity(left), product_identity(right)
+    if left_id and left_id == right_id:
+        return True
+    # Same host and one path extends the other (e.g. added slug or breadcrumb).
+    left_host = urllib.parse.urlsplit(left).hostname or ""
+    right_host = urllib.parse.urlsplit(right).hostname or ""
+    if left_host.removeprefix("www.") == right_host.removeprefix("www."):
+        left_path = normalize_product_url(left).split("?", 1)[0]
+        right_path = normalize_product_url(right).split("?", 1)[0]
+        if left_path and right_path and left_path != right_path:
+            shorter, longer = sorted((left_path, right_path), key=len)
+            if longer.startswith(shorter) and longer[len(shorter):].startswith(("/", "-")):
+                return True
+    return False
+
+
+def canonical_url_for(url: str, candidates: list[str]) -> str:
+    """Return the supplied URL that ``url`` refers to, or an empty string."""
+    if not url:
+        return ""
+    for candidate in candidates:
+        if candidate == url:
+            return candidate
+    for candidate in candidates:
+        if urls_equivalent(url, candidate):
+            return candidate
+    return ""
+
+
 def _strip_tags(value: str) -> str:
     text = html.unescape(html.unescape(re.sub(r"<[^>]+>", " ", value)))
     return " ".join(text.split())
+
+
+def _browser_enabled() -> bool:
+    return _browser is not None and _browser.enabled()
+
+
+def _open_document(url: str, *, timeout: int = 25) -> tuple[str, str]:
+    """Fetch a product page as HTML, preferring the headless browser.
+
+    Returns ``(final_url, document)``.  When the browser is unavailable or the
+    page comes back as a bot challenge the plain HTTP path is used instead, so a
+    machine without Chrome still produces results.
+    """
+    if _browser_enabled():
+        try:
+            page = _browser.fetch_html(url, timeout=timeout)
+            document = str(page.get("html") or "")
+            if document.strip():
+                return str(page.get("url") or url), document
+        except Exception:
+            # BrowserUnavailable / BrowserBlocked / driver crash: fall through.
+            pass
+    final_url, body, charset = _open_public_url(
+        url, timeout=timeout, limit=4_000_000, use_session=True
+    )
+    return final_url, _decode(body, charset)
 
 
 def _as_list(value: object) -> list[object]:
@@ -943,6 +1113,7 @@ def _page_result(
     condition: str = "",
     source: str = "",
     error: str = "",
+    identifiers: str = "",
 ) -> dict[str, str]:
     return {
         "url": url,
@@ -954,14 +1125,45 @@ def _page_result(
         "condition": condition,
         "source": source,
         "error": error,
+        "identifiers": identifiers,
     }
 
 
+_IDENTIFIER_PATTERNS: tuple[tuple[str, str], ...] = (
+    ("gtin13", r'"gtin13"\s*:\s*"(\d{8,14})"'),
+    ("gtin12", r'"gtin12"\s*:\s*"(\d{8,14})"'),
+    ("gtin", r'"gtin"\s*:\s*"(\d{8,14})"'),
+    ("upc", r'"(?:upc|UPC)"\s*:\s*"?([0-9A-Za-z-]{6,20})"?'),
+    ("ean", r'"(?:ean|EAN)"\s*:\s*"?([0-9A-Za-z-]{6,20})"?'),
+    ("isbn", r'"(?:isbn|ISBN)"\s*:\s*"?([0-9Xx-]{10,17})"?'),
+    ("mpn", r'"(?:mpn|MPN)"\s*:\s*"([^"]{2,60})"'),
+    ("sku", r'"(?:sku|SKU)"\s*:\s*"([^"]{2,60})"'),
+    ("productID", r'"productID"\s*:\s*"([^"]{4,40})"'),
+)
+
+
+def _extract_identifiers(document: str) -> str:
+    """Pull GTIN/UPC/EAN/ISBN/MPN/SKU from the page's structured data."""
+    found: list[str] = []
+    for label, pattern in _IDENTIFIER_PATTERNS:
+        match = re.search(pattern, document, re.IGNORECASE)
+        if not match:
+            continue
+        value = html.unescape(match.group(1)).strip()
+        if not value or value.lower() in {"unknown", "none", "n/a"}:
+            continue
+        item = f"{label.upper()}:{value}"
+        if item not in found:
+            found.append(item)
+        if len(found) >= 4:
+            break
+    return ", ".join(found)
+
+
 def _fetch_generic_page(url: str) -> dict[str, str]:
-    final_url, body, charset = _open_public_url(url, timeout=16, use_session=True)
-    if not body:
+    final_url, document = _open_document(url, timeout=28)
+    if not document.strip():
         return _page_result(url=final_url, error="The page returned no HTML content.")
-    document = _decode(body, charset)
     parser = _ProductPageParser()
     parser.feed(document)
     parser.close()
@@ -976,11 +1178,13 @@ def _fetch_generic_page(url: str) -> dict[str, str]:
     if not data.get("price"):
         data.update(_extract_embedded_price(document))
     availability = data.get("availability") or meta.get("availability", "")
+    identifiers = _extract_identifiers(document)
 
     if not title:
         title = data.get("title", "")
     return _page_result(
         url=final_url,
+        identifiers=identifiers,
         title=title,
         price=data.get("price", ""),
         price_value=data.get("price_value", ""),
@@ -1101,10 +1305,9 @@ def _fetch_target_page(url: str, zipcode: str) -> dict[str, str]:
 
 
 def _fetch_walmart_page(url: str) -> dict[str, str]:
-    final_url, body, charset = _open_public_url(url, timeout=20, limit=4_000_000, use_session=True)
-    if not body:
+    final_url, document = _open_document(url, timeout=30)
+    if not document.strip():
         return _page_result(url=final_url, error="Walmart returned no HTML content.")
-    document = _decode(body, charset)
     match = re.search(r'<script[^>]*id="__NEXT_DATA__"[^>]*>(.*?)</script>', document, re.S)
     if not match:
         raise ValueError("Walmart page did not include its product data.")
@@ -1179,12 +1382,26 @@ def _fetch_amazon_page(url: str) -> dict[str, str]:
         raise ValueError("Could not find an Amazon ASIN in the URL.")
     asin = asin_match.group(1).upper()
     mobile_url = f"https://www.amazon.com/gp/aw/d/{asin}"
-    final_url, body, charset = _open_public_url(
-        mobile_url, timeout=24, limit=2_500_000, headers=MOBILE_HEADERS
-    )
-    if not body or len(body) < 20_000:
-        raise ValueError("Amazon returned a bot-check page instead of the product.")
-    document = _decode(body, charset)
+    document = ""
+    final_url = mobile_url
+    if _browser_enabled():
+        try:
+            page = _browser.fetch_html(mobile_url, timeout=32)
+            candidate = str(page.get("html") or "")
+            if len(candidate) >= 20_000 and not re.search(
+                r"type the characters you see|<title>\s*robot check", candidate, re.IGNORECASE
+            ):
+                document = candidate
+                final_url = str(page.get("url") or mobile_url)
+        except Exception:
+            document = ""
+    if not document:
+        final_url, body, charset = _open_public_url(
+            mobile_url, timeout=24, limit=2_500_000, headers=MOBILE_HEADERS
+        )
+        if not body or len(body) < 20_000:
+            raise ValueError("Amazon returned a bot-check page instead of the product.")
+        document = _decode(body, charset)
     title_match = re.search(r"<title[^>]*>(.*?)</title>", document, re.S | re.IGNORECASE)
     title = _strip_tags(title_match.group(1)) if title_match else ""
     if not title or title.lower() in {"amazon.com", "robot check"}:
@@ -1321,7 +1538,7 @@ def _fetch_via_reader(url: str) -> dict[str, str]:
     reader_url = "https://r.jina.ai/" + url
     _, body, charset = _open_public_url(
         reader_url,
-        timeout=45,
+        timeout=25,
         limit=2_000_000,
         headers=READER_HEADERS,
         content_types={"text/plain", "text/markdown", "text/x-markdown"},
@@ -1332,46 +1549,56 @@ def _fetch_via_reader(url: str) -> dict[str, str]:
 
 
 def _fetch_product_page_uncached(url: str, host: str, zipcode: str) -> dict[str, str]:
-    result: dict[str, str]
-    try:
-        if host.endswith("target.com"):
-            result = _fetch_target_page(url, zipcode)
-        elif host.endswith("walmart.com"):
-            result = _fetch_walmart_page(url)
-            if not result.get("price"):
-                try:
-                    result = _fetch_via_reader(url)
-                except (OSError, urllib.error.URLError, TimeoutError, ValueError):
-                    pass
-        elif host.endswith("amazon.com"):
-            result = _fetch_amazon_page(url)
-        else:
-            result = _fetch_generic_page(url)
-            if not result.get("price") and host.endswith(("etsy.com", "ebay.com")):
-                try:
-                    result = _fetch_via_reader(url)
-                except (OSError, urllib.error.URLError, TimeoutError, ValueError):
-                    pass
-                if not result.get("price"):
-                    fallback = _fetch_from_search_result(url)
-                    if fallback.get("title") or fallback.get("price"):
-                        result = fallback
-    except (OSError, urllib.error.URLError, TimeoutError, ValueError, json.JSONDecodeError) as exc:
-        if host.endswith("amazon.com"):
-            try:
-                result = _fetch_via_reader(url)
-            except (OSError, urllib.error.URLError, TimeoutError, ValueError):
-                result = _page_result(url=url, error=str(exc)[:220])
-        elif host.endswith("walmart.com"):
-            try:
-                result = _fetch_via_reader(url)
-            except (OSError, urllib.error.URLError, TimeoutError, ValueError):
-                result = _page_result(url=url, error=str(exc)[:220])
-        elif host.endswith(("etsy.com", "ebay.com")):
-            fallback = _fetch_from_search_result(url)
-            result = fallback if fallback.get("title") or fallback.get("price") else _page_result(url=url, error=str(exc)[:220])
-        else:
-            result = _page_result(url=url, error=str(exc)[:220])
+    """Try each adapter for this retailer and keep the richest answer."""
+
+    def generic() -> dict[str, str]:
+        return _fetch_generic_page(url)
+
+    def reader() -> dict[str, str]:
+        return _fetch_via_reader(url)
+
+    if host.endswith("target.com"):
+        attempts = [lambda: _fetch_target_page(url, zipcode), generic, reader]
+    elif host.endswith("walmart.com"):
+        attempts = [lambda: _fetch_walmart_page(url), generic, reader]
+    elif host.endswith("amazon.com"):
+        attempts = [lambda: _fetch_amazon_page(url), reader]
+    else:
+        attempts = [generic, reader]
+
+    errors: list[str] = []
+    result: dict[str, str] | None = None
+    for attempt in attempts:
+        try:
+            candidate = attempt()
+        except (
+            OSError,
+            urllib.error.URLError,
+            TimeoutError,
+            ValueError,
+            KeyError,
+            json.JSONDecodeError,
+        ) as exc:
+            errors.append(str(exc)[:160])
+            continue
+        except Exception as exc:  # pragma: no cover - browser/driver surprises
+            errors.append(str(exc)[:160])
+            continue
+        if not candidate:
+            continue
+        if candidate.get("price"):
+            result = candidate
+            break
+        if result is None and (candidate.get("title") or candidate.get("availability")):
+            result = candidate
+
+    if result is None or not result.get("price"):
+        fallback = _fetch_from_search_result(url)
+        if fallback.get("price") or (result is None and fallback.get("title")):
+            result = fallback
+    if result is None:
+        detail = "; ".join(dict.fromkeys(errors))[:220]
+        result = _page_result(url=url, error=detail or "No page data was returned.")
     if not result.get("title"):
         result["title"] = ""
     return result
@@ -1419,6 +1646,20 @@ def fetch_product_page(url: str, zipcode: str = "") -> dict[str, str]:
 # ---------------------------------------------------------------------------
 
 
+def marketplace_queries(
+    name: str, *, condition: str = "any", limit: int = 3, identifiers: str = ""
+) -> list[tuple[str, str]]:
+    """``site:`` searches against the best-matching library sources."""
+    if _marketplace_library is None or not name.strip():
+        return []
+    try:
+        return _marketplace_library.site_search_queries(
+            name, condition=condition, limit=limit, identifiers=identifiers
+        )
+    except Exception:  # pragma: no cover - library parsing is defensive already
+        return []
+
+
 def _query_results(
     name: str, zipcode: str, personal_care: bool
 ) -> list[tuple[str, str, list[dict[str, str]], str]]:
@@ -1435,6 +1676,9 @@ def _query_results(
         )
     else:
         groups.append(("Potential cheaper alternative search leads", f'cheaper alternative to "{name}" product price {place}'))
+
+    for host, query in marketplace_queries(name, condition="any", limit=3):
+        groups.append((f"Marketplace search \u00b7 {host}", query))
 
     output = []
     for label, query in groups:
