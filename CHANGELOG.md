@@ -4,12 +4,23 @@ This is the active version-history document for Wishlist Researcher. It records
 each released version, the user-visible changes, and the research pipeline used
 by that version.
 
-- Current version: **2.0.0**
+- Current version: **2.0.1**
 - Current pipeline: [research_pipeline.md](research_pipeline.md)
 - Pipeline snapshots: [docs/pipelines](docs/pipelines)
 - Improvement recommendations: [RECOMMENDATIONS.md](RECOMMENDATIONS.md)
 
 ## Version history
+
+### v2.0.1 — 2026-12-08
+
+**Changes**
+
+- Implement headless Chromium browser automation with Selenium for robust product page access, replacing fragile urllib requests.
+- Integrate `online_marketplace_library.md` to route searches through approved marketplaces and apply cost normalization rules.
+- Add "Test Notification" button in the UI to send Telegram test messages via the configured bot.
+- Fix original-link check warnings by improving product URL validation and fallback handling.
+- Update Windows installer to v2.0.1 with improved logging and recovery.
+- Enhance Joplin integration with file explorer and versioned note publishing.
 
 ### v2.0.0 — 2026-12-08
 
@@ -217,18 +228,3 @@ and "not verified" placeholder bullets.
 - Windows and Linux portable builds with SHA-256 checksums.
 
 **Pipeline snapshot:** [docs/pipelines/v0.1.0.md](docs/pipelines/v0.1.0.md)
-
-## Release checklist
-
-When preparing a release:
-
-1. Update `VERSION` and `APP_VERSION`.
-2. Copy the current `research_pipeline.md` to
-   `docs/pipelines/vX.Y.Z.md`.
-3. Add a new version section at the top of this file with the date, changes,
-   and pipeline link.
-4. Update [RECOMMENDATIONS.md](RECOMMENDATIONS.md) if a new data source or
-   distribution method is added.
-5. Run `python -m unittest discover -s tests -v`.
-6. Push the commit and tag `vX.Y.Z`; the release workflow builds the portable
-   binaries, the Windows installer, and `SHA256SUMS.txt`.
