@@ -3,6 +3,16 @@
 This document explains the most reliable way to meet the app's goals and the
 limits of the current no-key scraping approach.
 
+## Status in 2.0.1
+
+- **Done:** headless Chromium page access, marketplace-library routing over 540
+  sources, GTIN/UPC/MPN matching, deterministic link repair, verified two-option
+  repair, Telegram notifications, updater relaunch fix, Joplin publishing.
+- **Deferred:** eBay Browse / Amazon PA-API / Best Buy / Walmart adapters (need
+  credentials), Google Shopping via SerpAPI, Keepa price history, code signing.
+- **Next:** price-history storage and charts, a match-confidence column,
+  scheduled headless runs, price-drop alerts.
+
 ## 1. Finding better prices
 
 The current app uses public search engines, Bing Shopping offers, and direct
