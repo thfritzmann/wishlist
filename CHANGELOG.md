@@ -4,12 +4,25 @@ This is the active version-history document for Wishlist Researcher. It records
 each released version, the user-visible changes, and the research pipeline used
 by that version.
 
-- Current version: **2.1.0**
+- Current version: **2.1.1**
 - Current pipeline: [research_pipeline.md](research_pipeline.md)
 - Pipeline snapshots: [docs/pipelines](docs/pipelines)
 - Improvement recommendations: [RECOMMENDATIONS.md](RECOMMENDATIONS.md)
 
 ## Version history
+
+### v2.1.1 — 2026-12-08
+
+**Fixes**
+
+- Headless logging no longer crashes in a windowed build, where `sys.stdout` is
+  `None`. The scheduled task and `--check` now always write to
+  `scheduled-runs.log` even without a console.
+- Duplicate observations in a single run are rejected by a unique index, and run
+  timestamps keep microsecond precision so two runs in the same second still
+  produce two chart points.
+
+**Pipeline snapshot:** [docs/pipelines/v2.1.1.md](docs/pipelines/v2.1.1.md)
 
 ### v2.1.0 — 2026-12-08
 

@@ -34,7 +34,12 @@ def log_path() -> Path:
 def log(message: str, *, quiet: bool = False) -> None:
     line = f"{datetime.now():%Y-%m-%d %H:%M:%S}  {message}"
     if not quiet:
-        print(line, flush=True)
+        try:
+            print(line, flush=True)
+        except (AttributeError, OSError, ValueError):
+            # A windowed (no-console) build has sys.stdout = None; the log file
+            # below is the real destination in that case.
+            pass
     try:
         path = log_path()
         path.parent.mkdir(parents=True, exist_ok=True)
