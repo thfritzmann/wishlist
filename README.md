@@ -9,6 +9,8 @@ Wishlist Researcher is a small desktop app for Windows and Linux. Paste or open 
 - Offers public web searches without an API key, with retailer-specific price and stock extraction for Target, Walmart, and Amazon plus structured page data for other retailers.
 - Routes cheaper-option searches through the bundled [online marketplace library](online_marketplace_library.md) (540 curated marketplaces, resale services and comparison sites) and matches products by GTIN/UPC/MPN when the page exposes it.
 - Sends optional Telegram notifications, with a **Send test notification** button. The bot can only message the allow-listed chat and never reads incoming messages.
+- Records every run in a local price history and charts each product's delivered total over time.
+- Runs the whole pipeline headless on a Windows Task Scheduler entry (daily, weekly, hourly or once), with Joplin publishing and a Telegram summary.
 - Adds a delivered-total sum to each section heading and, for each product, up to two verified cheaper options: an exact same product (used or refurbished allowed) and a different alternative product, both with tax and shipping calculated.
 - Sorts products within each section from the cheapest verified delivered total to the most expensive.
 - Automatically fills missing cheaper options even when the model does not call the research tool.
@@ -90,6 +92,32 @@ This path publishes to Joplin Desktop, which then syncs to your configured Jopli
 
 Only allow-listed chat IDs are permitted (`9250414461` by default; extend with the `WISHLIST_TELEGRAM_CHAT_ALLOWLIST` environment variable). The app never polls for incoming messages, so the bot cannot be used to talk to anyone else. The token is stored in Windows Credential Manager through `keyring`.
 
+## Price history and charts
+
+The **History** tab keeps a local SQLite file (`%APPDATA%\WishlistResearcher\history.db`) with one observation per product and per verified option for every run. The table shows the latest delivered total, the change since the previous run, and how many runs have been recorded. Selecting a product draws its delivered-total line chart with the original, same-product and alternative series.
+
+- Products are keyed by retailer product identity (ASIN, TCIN, Walmart item id, …), so a tracked item keeps its history when its URL gains tracking parameters or a slug.
+- Observations older than 730 days are pruned automatically; **Clear history** deletes everything.
+- Set `WISHLIST_HISTORY_DB` to point at a different database file (useful for testing).
+
+## Scheduled runs
+
+The **Schedule** tab creates a per-user Windows Task Scheduler entry that starts the app with `--headless`, so the research run happens without a window.
+
+1. Choose the input link list and an optional output path.
+2. Pick a cadence: daily, weekly (for example `MON,THU`), every N hours, or once.
+3. Choose whether the run should publish to Joplin and send the Telegram summary.
+4. **Create or update task**. The app writes a small `.cmd` launcher next to its settings and registers it; **Run now** tests it immediately, **Show command** displays the exact command and the cron equivalent.
+
+Every headless run appends to `%APPDATA%\WishlistResearcher\scheduled-runs.log`. From a terminal the same mode is available directly:
+
+```powershell
+WishlistResearcher.exe --headless --input wishlist.md --provider local --joplin --notify
+python wishlist_app.py --headless --input wishlist.md --check   # print the resolved config only
+```
+
+Cloud providers read their key from `OPENAI_API_KEY` / `NVIDIA_API_KEY`, or from the Windows Credential Manager entries `openai-api-key` / `nvidia-api-key` when the environment variable is not set. Local models need no key.
+
 ## Run from source
 
 Python 3.10 or newer with Tkinter is required.
@@ -120,7 +148,7 @@ python -m unittest discover -s tests -v
 
 ```bash
 python -m pip install -r requirements-build.txt
-pyinstaller --noconfirm --clean --onefile --windowed --name WishlistResearcher --add-data "VERSION;." --add-data "research_pipeline.md;." --add-data "online_marketplace_library.md;." --collect-submodules selenium wishlist_app.py
+pyinstaller --noconfirm --clean --onefile --windowed --name WishlistResearcher --add-data "VERSION;." --add-data "research_pipeline.md;." --add-data "online_marketplace_library.md;." --collect-submodules selenium --hidden-import headless wishlist_app.py
 ```
 
 On Linux, use `--add-data "VERSION:."` and omit `--windowed`. Build separately on each target operating system; PyInstaller does not cross-compile Windows and Linux binaries.

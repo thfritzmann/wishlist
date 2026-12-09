@@ -21,8 +21,11 @@ from datetime import datetime
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 import tkinter as tk
+import chart
 import marketplace_library
 import notifications
+import price_history
+import scheduler
 import wishlist_browser
 from web_research import (
     bing_shopping_search,
@@ -39,7 +42,7 @@ from web_research import (
 
 
 APP_NAME = "Wishlist Researcher"
-APP_VERSION = "2.0.2"
+APP_VERSION = "2.1.0"
 MODE_WEB = "Public web search (no API key)"
 MODE_LOCAL = "Local / OpenAI-compatible"
 MODE_OPENAI = "Automated research (OpenAI API)"
@@ -241,6 +244,104 @@ def option_coverage(markdown: str) -> dict[str, int]:
         "same": sum(1 for body in nested if _option_label(body) == "same"),
         "alternative": sum(1 for body in nested if _option_label(body) == "alternative"),
     }
+
+
+def _first_link(line: str) -> tuple[str, str]:
+    match = LABELED_LINK_RE.search(line)
+    if not match:
+        return "", ""
+    return match.group(1).strip(), match.group(2).strip()
+
+
+def _item_price(line: str) -> float | None:
+    match = DOLLAR_AMOUNT_RE.search(line)
+    if not match:
+        return None
+    try:
+        return float(match.group(1).replace(",", ""))
+    except ValueError:
+        return None
+
+
+def _vendor_of(url: str) -> str:
+    host = (urllib.parse.urlsplit(url).hostname or "").lower()
+    return host[4:] if host.startswith("www.") else host
+
+
+def history_points(markdown: str, original: str = "") -> list[dict]:
+    """Turn finished Markdown into price-history observations.
+
+    One row per product (``kind="original"``) plus one row per verified option,
+    all keyed by retailer product identity so a product keeps its history even
+    when the URL changes.
+    """
+    lines = markdown.splitlines()
+    rows = [(index, LIST_ITEM_RE.match(line)) for index, line in enumerate(lines)]
+    indents = [len(match.group(1)) for _, match in rows if match]
+    if not indents:
+        return []
+    top_indent = min(indents)
+    section = ""
+    current_key = ""
+    points: list[dict] = []
+    for index, line in enumerate(lines):
+        heading = HEADING_RE.match(line)
+        if heading:
+            section = _heading_text(heading.group(2))
+            continue
+        item = rows[index][1]
+        if not item:
+            continue
+        indent = len(item.group(1))
+        label, url = _first_link(line)
+        if not url:
+            continue
+        total = _line_delivered_total(line)
+        price = _item_price(line)
+        if total is None:
+            continue
+        if indent == top_indent:
+            current_key = product_identity(url) or normalize_product_url(url)
+            points.append(
+                {
+                    "product_key": current_key,
+                    "url": url,
+                    "title": label or url,
+                    "section": section,
+                    "kind": price_history.KIND_ORIGINAL,
+                    "vendor": _vendor_of(url),
+                    "item_price": price,
+                    "delivered_total": total,
+                }
+            )
+        elif indent > top_indent and current_key:
+            kind = _option_label(line)
+            if kind not in {"same", "alternative"}:
+                continue
+            points.append(
+                {
+                    "product_key": current_key,
+                    "url": url,
+                    "title": label or url,
+                    "section": section,
+                    "kind": price_history.KIND_SAME
+                    if kind == "same"
+                    else price_history.KIND_ALTERNATIVE,
+                    "vendor": _vendor_of(url),
+                    "item_price": price,
+                    "delivered_total": total,
+                }
+            )
+    return points
+
+
+def record_history(output: str, original: str, provider: str, source_name: str = "") -> dict:
+    try:
+        return price_history.record_run(
+            history_points(output, original), provider=provider, source_name=source_name
+        )
+    except Exception as exc:  # history must never break a finished run
+        return {"run_id": "", "points": 0, "products": 0, "error": str(exc)}
 
 
 def validate_markdown(original: str, result: str) -> list[str]:
@@ -2461,6 +2562,7 @@ class WishlistApp:
         self.joplin_notes_cache: dict[str, dict] = {}
         self.joplin_preview_note_id = ""
         self.last_warnings: list[str] = []
+        self.last_input_markdown = "" 
         self._configure_style()
         self._build_ui()
         self.notebook.bind("<<NotebookTabChanged>>", self._on_notebook_tab_changed)
@@ -2497,12 +2599,18 @@ class WishlistApp:
         self.research_tab = ttk.Frame(self.notebook, padding=12)
         self.pipeline_tab = ttk.Frame(self.notebook, padding=12)
         self.joplin_tab = ttk.Frame(self.notebook, padding=12)
+        self.history_tab = ttk.Frame(self.notebook, padding=12)
+        self.schedule_tab = ttk.Frame(self.notebook, padding=12)
         self.notebook.add(self.research_tab, text="Research")
         self.notebook.add(self.pipeline_tab, text="Pipeline")
         self.notebook.add(self.joplin_tab, text="Joplin")
+        self.notebook.add(self.history_tab, text="History")
+        self.notebook.add(self.schedule_tab, text="Schedule")
         self._build_research_tab()
         self._build_pipeline_tab()
         self._build_joplin_tab()
+        self._build_history_tab()
+        self._build_schedule_tab()
         footer = ttk.Frame(outer)
         footer.pack(fill="x", pady=(12, 0))
         self.status_var = tk.StringVar(value=f"Ready · v{load_version()}")
@@ -2764,6 +2872,352 @@ class WishlistApp:
             wraplength=900,
         ).pack(anchor="w", pady=(10, 0))
 
+    def _build_history_tab(self) -> None:
+        top = ttk.Frame(self.history_tab)
+        top.pack(fill="x", pady=(0, 8))
+        ttk.Label(top, text="Delivered-total history for every tracked product.").pack(side="left")
+        self.history_stats_var = tk.StringVar(value="")
+        ttk.Label(top, textvariable=self.history_stats_var, style="Sub.TLabel").pack(side="left", padx=(10, 0))
+        ttk.Button(top, text="Clear history", command=self.clear_history).pack(side="right")
+        ttk.Button(top, text="Refresh", command=self.refresh_history).pack(side="right", padx=(0, 8))
+
+        panes = ttk.Panedwindow(self.history_tab, orient="horizontal")
+        panes.pack(fill="both", expand=True)
+        left = ttk.Frame(panes)
+        right = ttk.Frame(panes)
+        panes.add(left, weight=2)
+        panes.add(right, weight=3)
+
+        columns = ("latest", "change", "runs")
+        self.history_tree = ttk.Treeview(left, columns=columns, show="tree headings", selectmode="browse")
+        self.history_tree.heading("#0", text="Product")
+        self.history_tree.heading("latest", text="Latest")
+        self.history_tree.heading("change", text="Change")
+        self.history_tree.heading("runs", text="Runs")
+        self.history_tree.column("#0", width=250, stretch=True)
+        self.history_tree.column("latest", width=80, anchor="e")
+        self.history_tree.column("change", width=80, anchor="e")
+        self.history_tree.column("runs", width=50, anchor="center")
+        history_scroll = ttk.Scrollbar(left, orient="vertical", command=self.history_tree.yview)
+        self.history_tree.configure(yscrollcommand=history_scroll.set)
+        self.history_tree.pack(side="left", fill="both", expand=True)
+        history_scroll.pack(side="right", fill="y")
+        self.history_tree.bind("<<TreeviewSelect>>", self._on_history_select)
+
+        self.history_chart = chart.PriceChart(right, height=320)
+        self.history_chart.pack(fill="both", expand=True)
+        self.history_caption_var = tk.StringVar(
+            value="Each research run adds one point per product."
+        )
+        ttk.Label(right, textvariable=self.history_caption_var, style="Sub.TLabel").pack(anchor="w", pady=(6, 0))
+
+        self.history_rows: dict[str, dict] = {}
+        self.refresh_history()
+
+    def refresh_history(self) -> None:
+        if not hasattr(self, "history_tree"):
+            return
+        for item in self.history_tree.get_children():
+            self.history_tree.delete(item)
+        self.history_rows.clear()
+        try:
+            rows = price_history.products()
+            stats = price_history.stats()
+        except Exception as exc:
+            self.history_stats_var.set(f"History unavailable: {exc}")
+            rows, stats = [], {"runs": 0, "points": 0}
+        for index, row in enumerate(rows):
+            change = row.get("change")
+            change_text = "-" if change is None else f"{change:+,.2f}"
+            iid = f"row{index}"
+            self.history_rows[iid] = row
+            label = row["title"][:70] or row["key"]
+            self.history_tree.insert(
+                "",
+                "end",
+                iid=iid,
+                text=label,
+                values=(f"${row['latest_total']:,.2f}", change_text, row["observations"]),
+                tags=("up" if (change or 0) > 0 else "down" if (change or 0) < 0 else "",),
+            )
+        self.history_tree.tag_configure("up", foreground="#b3261e")
+        self.history_tree.tag_configure("down", foreground="#12735a")
+        self.history_stats_var.set(
+            f"{stats['products']} product(s) · {stats['runs']} run(s) · {stats['points']} observation(s)"
+        )
+        children = self.history_tree.get_children()
+        if children:
+            self.history_tree.selection_set(children[0])
+        else:
+            self.history_chart.show_empty(
+                "No history yet. Each research run records the delivered total of every product."
+            )
+
+    def _on_history_select(self, _event=None) -> None:
+        selection = self.history_tree.selection()
+        if not selection:
+            return
+        row = self.history_rows.get(selection[0])
+        if not row:
+            return
+        points = price_history.series(row["key"])
+        self.history_chart.show(points, title=row["title"][:70])
+        best = min((point["total"] for point in points), default=None)
+        self.history_caption_var.set(
+            f"{row['key']} · lowest seen ${best:,.2f}" if best is not None else row["key"]
+        )
+
+    def clear_history(self) -> None:
+        if not messagebox.askyesno("Clear price history", "Delete every stored price observation?"):
+            return
+        price_history.clear()
+        self.refresh_history()
+        self.status_var.set("Price history cleared.")
+
+    def _build_schedule_tab(self) -> None:
+        ttk.Label(
+            self.schedule_tab,
+            text="Run the research pipeline without opening a window, on a schedule.",
+        ).pack(anchor="w", pady=(0, 8))
+        card = ttk.LabelFrame(self.schedule_tab, text="Scheduled run", padding=10)
+        card.pack(fill="x")
+
+        self.schedule_name_var = tk.StringVar(value=self.settings.get("schedule_name", "wishlist"))
+        self.schedule_input_var = tk.StringVar(value=self.settings.get("schedule_input", ""))
+        self.schedule_output_var = tk.StringVar(value=self.settings.get("schedule_output", ""))
+        self.schedule_kind_var = tk.StringVar(value=self.settings.get("schedule_kind", "Daily"))
+        self.schedule_time_var = tk.StringVar(value=self.settings.get("schedule_time", "07:00"))
+        self.schedule_days_var = tk.StringVar(value=self.settings.get("schedule_days", "MON,THU"))
+        self.schedule_every_var = tk.StringVar(value=self.settings.get("schedule_every", "6"))
+        self.schedule_joplin_var = tk.BooleanVar(value=bool(self.settings.get("schedule_joplin", True)))
+        self.schedule_notify_var = tk.BooleanVar(value=bool(self.settings.get("schedule_notify", True)))
+
+        def row(label: str, widget_builder):
+            frame = ttk.Frame(card)
+            frame.pack(fill="x", pady=(0, 6))
+            ttk.Label(frame, text=label, style="Card.TLabel", width=22).pack(side="left")
+            widget_builder(frame)
+
+        row("Task name", lambda frame: ttk.Entry(frame, textvariable=self.schedule_name_var, width=32).pack(side="left"))
+        def input_row(frame):
+            ttk.Entry(frame, textvariable=self.schedule_input_var).pack(side="left", fill="x", expand=True)
+            ttk.Button(frame, text="Browse", command=self._pick_schedule_input).pack(side="left", padx=(8, 0))
+        row("Input link list", input_row)
+        row("Output file (blank = auto)", lambda frame: ttk.Entry(frame, textvariable=self.schedule_output_var).pack(side="left", fill="x", expand=True))
+
+        def timing(frame):
+            ttk.Combobox(frame, textvariable=self.schedule_kind_var, width=10, state="readonly",
+                         values=("Daily", "Weekly", "Every N hours", "Once")).pack(side="left")
+            ttk.Label(frame, text="at", style="Card.TLabel").pack(side="left", padx=(10, 4))
+            ttk.Entry(frame, textvariable=self.schedule_time_var, width=8).pack(side="left")
+            ttk.Label(frame, text="days", style="Card.TLabel").pack(side="left", padx=(10, 4))
+            ttk.Entry(frame, textvariable=self.schedule_days_var, width=14).pack(side="left")
+            ttk.Label(frame, text="every", style="Card.TLabel").pack(side="left", padx=(10, 4))
+            ttk.Entry(frame, textvariable=self.schedule_every_var, width=4).pack(side="left")
+            ttk.Label(frame, text="hours", style="Card.TLabel").pack(side="left", padx=(4, 0))
+        row("Timing", timing)
+
+        def options(frame):
+            ttk.Checkbutton(frame, text="Publish to Joplin", variable=self.schedule_joplin_var).pack(side="left")
+            ttk.Checkbutton(frame, text="Send Telegram summary", variable=self.schedule_notify_var).pack(side="left", padx=(12, 0))
+        row("After the run", options)
+
+        controls = ttk.Frame(card)
+        controls.pack(fill="x", pady=(4, 0))
+        ttk.Button(controls, text="Create or update task", command=self.create_schedule).pack(side="left")
+        ttk.Button(controls, text="Run now", command=self.run_schedule_now).pack(side="left", padx=8)
+        ttk.Button(controls, text="Delete task", command=self.delete_schedule).pack(side="left")
+        ttk.Button(controls, text="Show command", command=self.show_schedule_command).pack(side="right")
+
+        tasks = ttk.LabelFrame(self.schedule_tab, text="Scheduled tasks on this computer", padding=8)
+        tasks.pack(fill="both", expand=True, pady=(10, 0))
+        self.schedule_tree = ttk.Treeview(tasks, columns=("next", "status"), show="tree headings", height=6)
+        self.schedule_tree.heading("#0", text="Task")
+        self.schedule_tree.heading("next", text="Next run")
+        self.schedule_tree.heading("status", text="Status")
+        self.schedule_tree.column("#0", width=320)
+        self.schedule_tree.column("next", width=190)
+        self.schedule_tree.column("status", width=90)
+        self.schedule_tree.pack(side="left", fill="both", expand=True)
+        self.schedule_tree.bind("<<TreeviewSelect>>", self._on_schedule_select)
+        ttk.Button(tasks, text="Refresh", command=self.refresh_tasks).pack(side="right", anchor="n", padx=(8, 0))
+
+        self.schedule_status_var = tk.StringVar(value="")
+        ttk.Label(self.schedule_tab, textvariable=self.schedule_status_var, style="Sub.TLabel").pack(anchor="w", pady=(10, 0))
+        self.refresh_tasks()
+
+    def _pick_schedule_input(self) -> None:
+        selected = filedialog.askopenfilename(
+            title="Choose the link list to research on a schedule",
+            filetypes=[("Markdown", "*.md"), ("Text", "*.txt"), ("CSV", "*.csv"), ("All files", "*.*")],
+        )
+        if selected:
+            self.schedule_input_var.set(selected)
+            if not self.schedule_output_var.get().strip():
+                self.schedule_output_var.set(str(Path(selected).with_name(Path(selected).stem + "-researched.md")))
+
+    def _schedule_provider_key(self) -> str:
+        return {
+            MODE_WEB: "web",
+            MODE_LOCAL: "local",
+            MODE_OPENAI: "openai",
+            MODE_NVIDIA: "nvidia",
+        }.get(self.research_method_var.get(), "web")
+
+    def _schedule_executable(self) -> tuple[str, list[str]]:
+        if getattr(sys, "frozen", False):
+            return sys.executable, []
+        return sys.executable, [str(Path(__file__).resolve())]
+
+    def schedule_arguments(self) -> list[str]:
+        arguments = ["--headless", "--input", self.schedule_input_var.get().strip()]
+        output = self.schedule_output_var.get().strip()
+        if output:
+            arguments += ["--out", output]
+        arguments += [
+            "--provider", self._schedule_provider_key(),
+            "--zip", self.zip_var.get().strip(),
+            "--tax", self.tax_var.get().strip(),
+            "--location", self.location_var.get().strip(),
+            "--quiet",
+        ]
+        if self.schedule_joplin_var.get():
+            arguments.append("--joplin")
+        if self.schedule_notify_var.get():
+            arguments.append("--notify")
+        return arguments
+
+    def _schedule_spec(self) -> dict:
+        kind = {
+            "Daily": "DAILY",
+            "Weekly": "WEEKLY",
+            "Every N hours": "HOURLY",
+            "Once": "ONCE",
+        }.get(self.schedule_kind_var.get(), "DAILY")
+        return {
+            "kind": kind,
+            "time": self.schedule_time_var.get().strip() or "07:00",
+            "days": self.schedule_days_var.get().strip() or "MON",
+            "every": self.schedule_every_var.get().strip() or "6",
+        }
+
+    def _validated_schedule(self) -> tuple[str, Path, dict] | None:
+        source = Path(self.schedule_input_var.get().strip()).expanduser()
+        if not source.is_file():
+            messagebox.showwarning("Input file missing", "Choose the Markdown or link list to research.")
+            return None
+        spec = self._schedule_spec()
+        if not re.fullmatch(r"([01]?\d|2[0-3]):[0-5]\d", spec["time"]):
+            messagebox.showwarning("Check the time", "Use a 24-hour time such as 07:00 or 18:30.")
+            return None
+        if spec["kind"] == "WEEKLY" and not re.fullmatch(
+            r"(?i)(MON|TUE|WED|THU|FRI|SAT|SUN)(,(MON|TUE|WED|THU|FRI|SAT|SUN))*", spec["days"]
+        ):
+            messagebox.showwarning("Check the days", "Use weekday codes such as MON,THU.")
+            return None
+        return scheduler.task_name(self.schedule_name_var.get()), source, spec
+
+    def create_schedule(self) -> None:
+        validated = self._validated_schedule()
+        if not validated:
+            return
+        name, source, spec = validated
+        self._save_preferences()
+        exe, prefix = self._schedule_executable()
+        arguments = prefix + self.schedule_arguments()
+        try:
+            launcher = scheduler.write_launcher(
+                name, exe, arguments, log_path=scheduler.settings_dir() / "scheduled-runs.log"
+            )
+            info = scheduler.create_task(name, launcher, spec)
+        except Exception as exc:
+            messagebox.showerror("Could not create the task", str(exc))
+            return
+        if not hasattr(self, "schedule_tree"):
+            return
+        self.refresh_tasks()
+        detail = info.get("next_run") or "scheduled"
+        self.schedule_status_var.set(f"{name} created · next run {detail}")
+        messagebox.showinfo(
+            "Schedule saved",
+            f"Task: {name}\nNext run: {detail}\n\nLauncher:\n{launcher}\n\n"
+            "The app can stay closed; Windows Task Scheduler starts it.",
+        )
+
+    def run_schedule_now(self) -> None:
+        name = self._selected_schedule_name()
+        if not name:
+            messagebox.showinfo("No task selected", "Create a task first, or select one in the list.")
+            return
+        try:
+            scheduler.run_task(name)
+        except Exception as exc:
+            messagebox.showerror("Could not start the task", str(exc))
+            return
+        self.schedule_status_var.set(f"{name} started. Output is logged to scheduled-runs.log.")
+
+    def delete_schedule(self) -> None:
+        name = self._selected_schedule_name()
+        if not name:
+            messagebox.showinfo("No task selected", "Select a scheduled task first.")
+            return
+        if not messagebox.askyesno("Delete task", f"Remove the scheduled task {name}?"):
+            return
+        scheduler.delete_task(name)
+        try:
+            scheduler.launcher_path(name).unlink(missing_ok=True)
+        except OSError:
+            pass
+        self.refresh_tasks()
+        self.schedule_status_var.set(f"{name} removed.")
+
+    def show_schedule_command(self) -> None:
+        exe, prefix = self._schedule_executable()
+        arguments = prefix + self.schedule_arguments()
+        command = scheduler.build_command(exe, arguments)
+        cron = scheduler.cron_line(exe, arguments, self._schedule_spec())
+        launcher = scheduler.launcher_path(scheduler.task_name(self.schedule_name_var.get()))
+        messagebox.showinfo(
+            "Scheduled command",
+            f"Windows launcher:\n{launcher}\n\nCommand:\n{command}\n\ncron equivalent:\n{cron}",
+        )
+
+    def _selected_schedule_name(self) -> str:
+        if hasattr(self, "schedule_tree"):
+            selection = self.schedule_tree.selection()
+            if selection:
+                return selection[0]
+        value = self.schedule_name_var.get().strip()
+        return scheduler.task_name(value) if value else ""
+
+    def _on_schedule_select(self, _event=None) -> None:
+        selection = self.schedule_tree.selection()
+        if not selection:
+            return
+        self.schedule_name_var.set(selection[0].removeprefix(scheduler.TASK_PREFIX))
+
+    def refresh_tasks(self) -> None:
+        if not hasattr(self, "schedule_tree"):
+            return
+        for item in self.schedule_tree.get_children():
+            self.schedule_tree.delete(item)
+        try:
+            tasks = scheduler.list_tasks()
+        except Exception as exc:
+            self.schedule_status_var.set(f"Could not list tasks: {exc}")
+            return
+        for task in tasks:
+            self.schedule_tree.insert(
+                "", "end", iid=task["name"], text=task["name"],
+                values=(task.get("next_run", ""), task.get("status", "")),
+            )
+        if not scheduler.is_windows():
+            self.schedule_status_var.set(
+                "Task Scheduler is Windows-only. Use Show command to copy the cron line."
+            )
+        elif not tasks:
+            self.schedule_status_var.set("No scheduled tasks yet.")
+
     def _update_provider_fields(self) -> None:
         provider = self.research_method_var.get()
         if provider == MODE_LOCAL:
@@ -2901,6 +3355,8 @@ class WishlistApp:
             selected = self.notebook.select()
         except tk.TclError:
             return
+        if selected == str(self.history_tab):
+            self.refresh_history()
         if (
             selected == str(self.joplin_tab)
             and not self.joplin_tree_loaded
@@ -3327,6 +3783,20 @@ class WishlistApp:
             except Exception:
                 self.settings["telegram_token"] = token
         wishlist_browser.set_enabled(bool(self.browser_enabled_var.get()))
+        for attribute, key in (
+            ("schedule_name_var", "schedule_name"),
+            ("schedule_input_var", "schedule_input"),
+            ("schedule_output_var", "schedule_output"),
+            ("schedule_kind_var", "schedule_kind"),
+            ("schedule_time_var", "schedule_time"),
+            ("schedule_days_var", "schedule_days"),
+            ("schedule_every_var", "schedule_every"),
+            ("schedule_joplin_var", "schedule_joplin"),
+            ("schedule_notify_var", "schedule_notify"),
+        ):
+            variable = getattr(self, attribute, None)
+            if variable is not None:
+                self.settings[key] = variable.get()
         try:
             save_settings(self.settings)
         except OSError as exc:
@@ -3355,6 +3825,7 @@ class WishlistApp:
         if self.research_running:
             return
         markdown = self.input_text.get("1.0", "end-1c")
+        self.last_input_markdown = markdown
         api_key = self.api_key_var.get().strip()
         method = self.research_method_var.get()
         use_openai = method == MODE_OPENAI
@@ -3603,6 +4074,17 @@ class WishlistApp:
                         else "Local model" if method == MODE_LOCAL
                         else "Public web search"
                     )
+                    saved = record_history(
+                        output,
+                        getattr(self, "last_input_markdown", ""),
+                        provider_label,
+                        self.document_path.name if self.document_path else "",
+                    )
+                    if saved.get("points"):
+                        self.status_var.set(
+                            f"Recorded {saved['points']} price point(s) for {saved['products']} product(s)."
+                        )
+                    self.refresh_history()
                     self._notify_research_complete(output, warnings, provider_label)
                     options_summary = (
                         f"{coverage['same']}/{coverage['products']} same-product and "
@@ -3810,6 +4292,10 @@ def create_app_mutex() -> None:
 
 
 def main() -> None:
+    if "--headless" in sys.argv[1:]:
+        import headless
+
+        raise SystemExit(headless.main(sys.argv[1:]))
     create_app_mutex()
     root = tk.Tk()
     WishlistApp(root)

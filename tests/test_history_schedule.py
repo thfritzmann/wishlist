@@ -1,0 +1,102 @@
+"""Tests for price history, the chart helpers, and the scheduler glue."""
+
+from __future__ import annotations
+
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+import chart
+import price_history as ph
+import scheduler
+import wishlist_app as wa
+
+MARKDOWN = """## Bathroom
+- [Bamboo floss](https://www.target.com/p/-/A-10000001) — $9.99 -> $17.03 delivered
+  - Same product from another source: [Floss 2pk](https://www.walmart.com/ip/100000002) — $8.49 -> $15.60 delivered
+  - Cheaper alternative: [Silk floss](https://www.amazon.com/dp/B000000002) — $7.99 -> $14.90 delivered
+"""
+
+
+class HistoryPointTests(unittest.TestCase):
+    def test_extracts_original_and_option_points(self):
+        points = wa.history_points(MARKDOWN)
+        self.assertEqual([point["kind"] for point in points], ["original", "same", "alternative"])
+        self.assertEqual(points[0]["product_key"], "target.com:10000001")
+        self.assertEqual(points[0]["delivered_total"], 17.03)
+        self.assertEqual(points[1]["vendor"], "walmart.com")
+
+    def test_ignores_plain_leads_without_totals(self):
+        self.assertEqual(wa.history_points("- [x](https://example.com/p/1)\n"), [])
+
+
+class PriceHistoryStoreTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp()) / "history.db"
+
+    def test_records_runs_and_builds_series(self):
+        points = wa.history_points(MARKDOWN)
+        ph.record_run(points, provider="local", path=self.tmp)
+        ph.record_run(points, provider="local", path=self.tmp)
+        rows = ph.products(path=self.tmp)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["observations"], 2)
+        series = ph.series(rows[0]["key"], path=self.tmp)
+        self.assertEqual(len(series), 2)
+        self.assertEqual(series[-1]["same"], 15.60)
+        self.assertEqual(ph.stats(path=self.tmp)["points"], 6)
+
+    def test_duplicate_points_in_one_run_are_ignored(self):
+        points = wa.history_points(MARKDOWN)
+        first = ph.record_run(points, path=self.tmp)
+        second = ph.record_run(points, path=self.tmp, run_id=first["run_id"])
+        self.assertEqual(second["points"], 0)
+
+    def test_clear_removes_everything(self):
+        ph.record_run(wa.history_points(MARKDOWN), path=self.tmp)
+        ph.clear(path=self.tmp)
+        self.assertEqual(ph.stats(path=self.tmp)["points"], 0)
+
+
+class ChartHelperTests(unittest.TestCase):
+    def test_money_formatting(self):
+        self.assertEqual(chart.format_money(1234.5), "$1,234.50")
+        self.assertEqual(chart.format_money(None), "n/a")
+
+    def test_axis_step_is_positive_and_rounded(self):
+        self.assertAlmostEqual(chart._nice_step(100), 25.0)
+        self.assertGreater(chart._nice_step(0), 0)
+
+
+class SchedulerTests(unittest.TestCase):
+    def test_task_name_is_sanitised(self):
+        self.assertEqual(scheduler.task_name("my wishlist!"), "WishlistResearcher-my-wishlist")
+
+    def test_daily_schedule_arguments(self):
+        args = scheduler.schedule_arguments({"kind": "DAILY", "time": "07:30"})
+        self.assertEqual(args, ["/SC", "DAILY", "/ST", "07:30"])
+
+    def test_weekly_schedule_arguments(self):
+        args = scheduler.schedule_arguments({"kind": "WEEKLY", "days": "mon,thu", "time": "06:00"})
+        self.assertEqual(args, ["/SC", "WEEKLY", "/D", "MON,THU", "/ST", "06:00"])
+
+    def test_cron_line_shape(self):
+        line = scheduler.cron_line("/usr/bin/python3", ["x.py", "--headless"], {"time": "07:15"})
+        self.assertTrue(line.startswith("15 7 * * * "))
+        self.assertIn("--headless", line)
+
+    def test_launcher_contains_the_command(self):
+        with patch.object(scheduler, "launcher_path", return_value=Path(tempfile.mkdtemp()) / "run.cmd"):
+            path = scheduler.write_launcher("WishlistResearcher-x", "C:/app/app.exe", ["--headless", "--input", "a b.md"])
+            text = path.read_text(encoding="utf-8")
+        self.assertIn("--headless", text)
+        self.assertIn('"a b.md"', text)
+
+
+if __name__ == "__main__":
+    unittest.main()

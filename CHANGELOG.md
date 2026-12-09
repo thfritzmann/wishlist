@@ -4,12 +4,51 @@ This is the active version-history document for Wishlist Researcher. It records
 each released version, the user-visible changes, and the research pipeline used
 by that version.
 
-- Current version: **2.0.2**
+- Current version: **2.1.0**
 - Current pipeline: [research_pipeline.md](research_pipeline.md)
 - Pipeline snapshots: [docs/pipelines](docs/pipelines)
 - Improvement recommendations: [RECOMMENDATIONS.md](RECOMMENDATIONS.md)
 
 ## Version history
+
+### v2.1.0 — 2026-12-08
+
+**New: price history and charts**
+
+- Every run now stores one observation per product and per verified option in a
+  local SQLite file (`%APPDATA%\WishlistResearcher\history.db`), keyed by
+  retailer product identity so a tracked item keeps its history across URL
+  changes.
+- New **History** tab: a table of tracked products with the latest delivered
+  total, the change since the previous run, and the number of observations, plus
+  a delivered-total line chart (original, same-product and alternative series)
+  drawn on a plain Tk canvas — no matplotlib or numpy dependency.
+- Observations older than 730 days are pruned automatically; **Clear history**
+  removes everything.
+
+**New: scheduled headless runs**
+
+- New `--headless` mode (`WishlistResearcher.exe --headless --input ...`) runs
+  the full pipeline without a window, writes `<input>-researched.md`, records
+  price history, and can publish to Joplin (`--joplin`) and send the Telegram
+  summary (`--notify`).
+- New **Schedule** tab creates a per-user Windows Task Scheduler entry (daily,
+  weekly, every N hours, or once) that runs the app headless. The task executes a
+  generated `.cmd` launcher, so the command is short, inspectable, and not
+  truncated by the Task Scheduler `/TR` limit.
+- Buttons: create or update, run now, delete, show command (also shows the cron
+  equivalent for Linux/macOS).
+- Every headless run logs to `%APPDATA%\WishlistResearcher\scheduled-runs.log`.
+- `--check` prints the resolved provider, model, ZIP, tax and history path
+  without running research, which makes schedule debugging quick.
+
+**Other**
+
+- 12 new regression tests (history parsing, SQLite store, chart helpers,
+  scheduler arguments and launcher generation); 51 tests in total.
+- Build metadata adds the new modules and `--hidden-import headless`.
+
+**Pipeline snapshot:** [docs/pipelines/v2.1.0.md](docs/pipelines/v2.1.0.md)
 
 ### v2.0.2 — 2026-12-08
 
