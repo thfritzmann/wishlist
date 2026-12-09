@@ -4,12 +4,24 @@ This is the active version-history document for Wishlist Researcher. It records
 each released version, the user-visible changes, and the research pipeline used
 by that version.
 
-- Current version: **2.0.1**
+- Current version: **2.0.2**
 - Current pipeline: [research_pipeline.md](research_pipeline.md)
 - Pipeline snapshots: [docs/pipelines](docs/pipelines)
 - Improvement recommendations: [RECOMMENDATIONS.md](RECOMMENDATIONS.md)
 
 ## Version history
+
+### v2.0.2 — 2026-12-08
+
+**Fixes**
+
+- Bot-challenge detection no longer treats every short page as blocked. A
+  rendered page is only rejected when it is under 400 bytes, has no body, or its
+  title is the bare domain, so small but valid product pages are parsed.
+- Verified with an end-to-end browser test: a JSON-LD product page renders and
+  returns price, availability, condition, GTIN, MPN and SKU.
+
+**Pipeline snapshot:** [docs/pipelines/v2.0.2.md](docs/pipelines/v2.0.2.md)
 
 ### v2.0.1 — 2026-12-08
 

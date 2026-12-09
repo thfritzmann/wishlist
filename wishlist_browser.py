@@ -488,9 +488,7 @@ def _looks_blocked(title: str, document: str, url: str = "") -> bool:
     lowered = (title or "").strip().lower()
     if lowered and any(marker in lowered for marker in _CHALLENGE_MARKERS):
         return True
-    if len(document) < 2000:
-        return True
-    if "<body" not in document.lower():
+    if len(document) < 400 or "<body" not in document.lower():
         return True
     host = (urllib.parse.urlsplit(url).hostname or "").lower()
     bare_hosts = {host, host.removeprefix("www."), "www." + host.removeprefix("www.")}
