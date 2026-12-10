@@ -13,9 +13,7 @@ import http.cookiejar
 import ipaddress
 import json
 import os
-
 import option_research
-
 import re
 import socket
 import threading
@@ -108,6 +106,7 @@ PAGE_CACHE_SECONDS = 10 * 60
 
 import product_url_policy as _url_policy
 
+
 def _jsonld_scalar(value: object) -> str:
     """Retain a single explicit structured value without guessing missing data."""
     if isinstance(value, bool) or value is None:
@@ -133,6 +132,7 @@ def _jsonld_scalar(value: object) -> str:
             unit = _jsonld_scalar(value.get('unitText') or value.get('unitCode'))
             return amount + unit if amount else ''
     return ''
+
 
 def _primary_product_fields(product: dict | None) -> dict:
     """Carry identity/category fields from the selected primary Product only."""
@@ -175,8 +175,10 @@ def _require_public_product_url(url: str) -> None:
     if not _is_public_http_url(url, resolve_host=True):
         raise ValueError('Only public HTTP and HTTPS product URLs without embedded credentials can be fetched.')
 
+
 def _host_matches(host: str, domain: str) -> bool:
     return _url_policy.host_matches(host, domain)
+
 
 def _same_listing_url(left: str, right: str) -> bool:
     """Compare full listing URLs without generic path-prefix equivalence."""
@@ -203,54 +205,168 @@ def _same_listing_url(left: str, right: str) -> bool:
     except (ValueError, TypeError):
         return False
 
-def _select_primary_product(page: _ProductPageParser, page_title: str, page_url: str = '') -> dict | None:
-    """Choose only a product tied to this page; ambiguous variants stay unknown."""
-    def types(value):
-        return {str(name).lower().rsplit('/', 1)[-1] for name in _as_list(value)}
+
+def _schema_types(value: object) -> set[str]:
+    return {str(name).lower().rsplit('/', 1)[-1] for name in _as_list(value)}
+
+
+def _jsonld_reference(page: _ProductPageParser, value: object, page_url: str = '') -> dict | None:
+    """Resolve explicit graph references without treating unrelated Offers as primary."""
+    if isinstance(value, dict) and any(key not in {'@id', '@type'} for key in value):
+        return value
+    reference = value.get('@id') if isinstance(value, dict) else value
+    if not isinstance(reference, str) or not reference:
+        return value if isinstance(value, dict) else None
+    wanted = urllib.parse.urljoin(page_url, reference)
+    found = [node for root in page.jsonld for node in _walk_dicts(root)
+             if node.get('@id') and urllib.parse.urljoin(page_url, str(node['@id'])) == wanted
+             and any(key not in {'@id', '@type'} for key in node)]
+    distinct = {json.dumps(node, sort_keys=True, default=str): node for node in found}
+    return next(iter(distinct.values())) if len(distinct) == 1 else None
+
+
+def _price_context_urls(page: _ProductPageParser, page_url: str) -> list[str]:
+    urls = [page_url] if page_url else []
+    host = (urllib.parse.urlsplit(page_url).hostname or '').lower().removeprefix('www.')
+    for raw in getattr(page, 'canonical_urls', []) + [page.meta.get('og:url', '')]:
+        url = urllib.parse.urljoin(page_url, raw)
+        parsed = urllib.parse.urlsplit(url)
+        if parsed.scheme in {'http', 'https'} and (parsed.hostname or '').lower().removeprefix('www.') == host:
+            urls.append(url)
+    return list(dict.fromkeys(urls))
+
+
+def _listing_variants(url: str) -> dict[str, str]:
+    aliases = {'sku': 'sku', 'sku_id': 'sku', 'skuid': 'sku', 'sku-id': 'sku',
+               'variant': 'variant', 'variant_id': 'variant', 'variantid': 'variant',
+               'variation': 'variant', 'variation_id': 'variant', 'variationid': 'variant',
+               'size': 'size', 'color': 'color', 'colour': 'color', 'capacity': 'capacity', 'storage': 'storage'}
+    return {aliases[key.lower()]: value.strip().lower() for key, value in urllib.parse.parse_qsl(urllib.parse.urlsplit(url).query)
+            if key.lower() in aliases and value.strip()}
+
+
+def _variant_selection(item: dict, requested_url: str) -> bool | None:
+    requested = _listing_variants(requested_url)
+    if not requested:
+        return True
+    fields = _primary_product_fields(item)['variants']
+    explicit_url = _listing_variants(str(item.get('url') or ''))
+    unknown = False
+    for key, wanted in requested.items():
+        known = []
+        if key in explicit_url:
+            known.append(explicit_url[key])
+        names = ('sku', 'sku_id', 'skuId', 'skuID') if key == 'sku' else ('variantID', 'variantId', 'variant_id') if key == 'variant' else ()
+        known.extend(_jsonld_scalar(item[name]).lower() for name in names if _jsonld_scalar(item.get(name)))
+        if key in fields:
+            known.append(fields[key].lower())
+        if key == 'variant' and not known:
+            # An identical SKU/productID is positive evidence; an unrelated SKU
+            # does not establish what a store's internal variant number means.
+            if wanted in {_jsonld_scalar(item.get(name)).lower() for name in ('sku', 'productID')}:
+                known.append(wanted)
+        if any(value != wanted for value in known):
+            return False
+        if not known:
+            unknown = True
+    return None if unknown else True
+
+
+def _product_mismatch_reason(expected: dict, actual: dict) -> str:
+    """Reject explicit identity/size/accessory contradictions, not arbitrary cheap prices."""
+    for key in ('sku', 'mpn', 'model', 'gtin', 'gtin8', 'gtin12', 'gtin13', 'gtin14', 'upc', 'ean', 'isbn'):
+        left, right = _jsonld_scalar(expected.get(key)).lower(), _jsonld_scalar(actual.get(key)).lower()
+        if left and right and left != right:
+            return f'Conflicting {key} identifies a different product or variant.'
+    left_fields, right_fields = _primary_product_fields(expected)['variants'], _primary_product_fields(actual)['variants']
+    for key in left_fields.keys() & right_fields.keys():
+        normalize = lambda value: re.sub(r'[^a-z0-9]', '', value.lower())
+        if normalize(left_fields[key]) != normalize(right_fields[key]):
+            return f'Conflicting {key} identifies a different variant.'
+    left_text = ' '.join([_jsonld_scalar(expected.get('name')), *left_fields.values()]).lower()
+    right_text = ' '.join([_jsonld_scalar(actual.get('name')), _jsonld_scalar(actual.get('sku')), _jsonld_scalar(actual.get('model')), *right_fields.values()]).lower()
+    def capacities(text):
+        return {Decimal(number) * (1000 if unit == 'tb' else 1)
+                for number, unit in re.findall(r'\b(\d+(?:\.\d+)?)\s*(tb|gb)\b', text)}
+    left_capacity, right_capacity = capacities(left_text), capacities(right_text)
+    if left_capacity and right_capacity and (not left_capacity & right_capacity or len(left_capacity) == 1 and not right_capacity <= left_capacity):
+        return 'Storage capacity conflicts with the requested product.'
+    def models(text):
+        text = re.sub(r'\b\d+(?:\.\d+)?\s*(?:tb|gb|mb|mm|cm|oz|ml|mah|inch|inches)\b', ' ', text)
+        return {token for token in re.findall(r'[a-z0-9]+', text)
+                if (re.search(r'[a-z]', token) and re.search(r'\d', token)) or token.isdigit() and 4 <= len(token) <= 7}
+    left_models, right_models = models(left_text), models(right_text)
+    if left_models and right_models and not left_models & right_models:
+        return 'Model number conflicts with the requested product.'
+    accessories = {'enclosure', 'adapter', 'cable', 'battery', 'charger', 'case', 'cage', 'mount', 'strap', 'cover'}
+    left_words, right_words = set(re.findall(r'[a-z0-9]+', left_text)), set(re.findall(r'[a-z0-9]+', right_text))
+    if (right_words & accessories) - (left_words & accessories):
+        return 'The priced item is an accessory rather than the requested product.'
+    return ''
+
+
+def _select_primary_product(page: _ProductPageParser, page_title: str, page_url: str = '', *, requested_url: str | None = None) -> dict | None:
+    """Choose a page-bound Product while retaining any requested variant selector."""
+    requested_url = requested_url or page_url
+    contexts = _price_context_urls(page, page_url)
+    def same_base(left, right):
+        clean = lambda url: urllib.parse.urlunsplit((*urllib.parse.urlsplit(url)[:3], '', ''))
+        return _same_listing_url(clean(left), clean(right))
     def name_key(value):
         return re.sub(r'[^a-z0-9]+', ' ', _clean_title(str(value)).lower()).strip()
     nodes = [item for root in page.jsonld for item in _walk_dicts(root)]
-    products = [item for item in nodes if 'product' in types(item.get('@type'))]
-    references = set()
-    main_objects = set()
+    products = [item for item in nodes if 'product' in _schema_types(item.get('@type'))]
+    main_ids = set()
     for node in nodes:
-        if not ({'webpage', 'itempage'} & types(node.get('@type'))):
+        if not {'webpage', 'itempage'} & _schema_types(node.get('@type')):
             continue
         node_url = node.get('url') or node.get('@id')
-        if page_url and node_url and not _same_listing_url(urllib.parse.urljoin(page_url, str(node_url)), page_url):
+        if node_url and contexts and not any(same_base(urllib.parse.urljoin(page_url, str(node_url)), url) for url in contexts):
             continue
-        for entity in _as_list(node.get('mainEntity')):
-            if isinstance(entity, dict):
-                main_objects.add(id(entity))
-                if entity.get('@id'):
-                    references.add(str(entity['@id']))
-            elif isinstance(entity, str):
-                references.add(entity)
+        for value in _as_list(node.get('mainEntity')):
+            entity = _jsonld_reference(page, value, page_url)
+            if entity is not None:
+                main_ids.add(id(entity))
     wanted = name_key(page_title)
-    scored = []
+    expected = {'name': page_title + ' ' + urllib.parse.unquote(urllib.parse.urlsplit(requested_url).path).replace('-', ' ')}
+    scored, rejected = [], []
     for item in products:
+        mismatch = _product_mismatch_reason(expected, item)
+        variant = _variant_selection(item, requested_url)
+        if mismatch or variant is False:
+            rejected.append(mismatch or 'Product does not match the requested variant selector.')
+            continue
         score = 0
-        product_urls = [item.get('url'), item.get('@id')]
-        explicit_urls = [str(value) for value in product_urls if isinstance(value, str) and value and not value.startswith('#')]
-        if page_url and explicit_urls:
-            if any(_same_listing_url(urllib.parse.urljoin(page_url, value), page_url) for value in explicit_urls):
-                score = 100
-            else:
-                # A known different listing cannot win on a matching title.
+        raw_url = item.get('url')
+        if raw_url and page_url:
+            item_url = urllib.parse.urljoin(page_url, str(raw_url))
+            if not any(same_base(item_url, url) for url in contexts):
+                rejected.append('Structured Product points to a different listing URL.')
                 continue
-        if id(item) in main_objects or str(item.get('@id') or '') in references:
+            score = 100
+        if id(item) in main_ids:
             score = max(score, 90)
         if wanted and name_key(item.get('name') or '') == wanted:
             score = max(score, 60)
+        if score and variant is True and _listing_variants(requested_url):
+            score += 200
         if score:
             scored.append((score, item))
-    if not scored:
-        return None
-    best_score = max(score for score, _ in scored)
-    best = [item for score, item in scored if score == best_score]
-    # Repeated graph visits to one object do not constitute separate variants.
-    unique = {id(item): item for item in best}
-    return next(iter(unique.values())) if len(unique) == 1 else None
+    if scored:
+        best_score = max(score for score, _ in scored)
+        best = {json.dumps(item, sort_keys=True, default=str): item for score, item in scored if score == best_score}
+        if len(best) == 1:
+            page.price_selection = {'status': 'unverified', 'reason': '', 'requested_url': requested_url}
+            return next(iter(best.values()))
+        status, reason = 'ambiguous', 'Multiple primary Products or variants match this page; no single price is established.'
+    elif rejected:
+        status, reason = 'rejected', rejected[0]
+    elif any('productgroup' in _schema_types(node.get('@type')) for node in nodes):
+        status, reason = 'ambiguous', 'Product-group data does not identify a selected purchasable variant.'
+    else:
+        status, reason = 'unverified', 'No matching primary Product was found in structured page data.'
+    page.price_selection = {'status': status, 'reason': reason, 'requested_url': requested_url}
+    return None
 
 class SearchBlocked(RuntimeError):
     """Raised when a search provider returns its bot-challenge page."""
@@ -824,6 +940,10 @@ def _clean_result_url(url: str) -> str:
     if not url:
         return ""
     parsed = urllib.parse.urlsplit(url)
+    host = (parsed.hostname or "").lower()
+    if _host_matches(host, "duckduckgo.com") or _host_matches(host, "bing.com"):
+        # An unresolved nested search/ad redirect is not a merchant result.
+        return ""
     if not _is_public_http_url(url):
         return ""
     if SEARCH_URL_RE.search(parsed.path + "?" + parsed.query):
@@ -904,7 +1024,11 @@ def _search_duckduckgo(query: str, limit: int) -> list[dict[str, str]]:
     )
     if not body:
         return []
-    document = _decode(body, charset)
+    return _duckduckgo_results(_decode(body, charset), query, limit)
+
+
+def _duckduckgo_results(document: str, query: str, limit: int) -> list[dict[str, str]]:
+    """Use the same result parsing for HTTP and optional rendered search HTML."""
     if "anomaly" in document.lower() and "result__a" not in document:
         raise SearchBlocked("DuckDuckGo returned a bot challenge.")
     parser = _SearchResultParser()
@@ -930,6 +1054,19 @@ def _search_duckduckgo(query: str, limit: int) -> list[dict[str, str]]:
         )
         if len(results) >= limit:
             break
+    return results
+
+
+def _search_duckduckgo_browser(query: str, limit: int) -> list[dict[str, str]]:
+    """One optional browser attempt within the enclosing option deadline."""
+    if _browser is None or not _browser.enabled():
+        return []
+    option_research.check_deadline()
+    url = "https://duckduckgo.com/html/?" + urllib.parse.urlencode({"q": query, "kl": "us-en"})
+    page = _browser.fetch_html(url, timeout=option_research.remaining_timeout(20), scroll=False)
+    results = _duckduckgo_results(str(page.get("html") or ""), query, limit)
+    for result in results:
+        result["engine"] = "DuckDuckGo (browser)"
     return results
 
 
@@ -970,14 +1107,15 @@ def _search_bing_rss(query: str, limit: int) -> list[dict[str, str]]:
 def duckduckgo_search(query: str, limit: int = 4) -> list[dict[str, str]]:
     """Search the public web, falling back across providers when one is blocked.
 
-    DuckDuckGo is preferred because it returns direct result URLs.  Its HTML
-    endpoint rate-limits aggressive automated use, so a temporary block switches
-    to Bing (HTML, then RSS) instead of silently returning no results.
+    Bounded option searches can use the enabled app browser for DuckDuckGo
+    before Bing RSS. General callers retain the HTTP-only provider fallback.
     """
     query = " ".join(query.split())
     if not query:
         return []
-    limit = max(1, min(5, int(limit)))
+    # Parse more of the same SERP for option discovery; ordinary callers retain
+    # their existing default limits and no extra request is needed for more rows.
+    limit = max(1, min(15, int(limit)))
     key = (query.lower(), limit)
     now = time.monotonic()
     with _SEARCH_LOCK:
@@ -986,7 +1124,6 @@ def duckduckgo_search(query: str, limit: int = 4) -> list[dict[str, str]]:
             return [dict(item) for item in cached[1]]
 
     global _DDG_BLOCKED_UNTIL
-    preferred_was_blocked = now < _DDG_BLOCKED_UNTIL
     results: list[dict[str, str]] = []
     errors: list[str] = []
 
@@ -1001,15 +1138,25 @@ def duckduckgo_search(query: str, limit: int = 4) -> list[dict[str, str]]:
     else:
         errors.append("DuckDuckGo temporarily rate-limited")
 
+    if not results and option_research.network_limited():
+        try:
+            option_research.check_deadline()
+            results = _search_duckduckgo_browser(query, limit)
+        except Exception as exc:
+            # The optional driver may be missing, unavailable, or challenged.
+            # A failed browser search still leaves the bounded RSS fallback.
+            errors.append(f"DuckDuckGo browser: {str(exc)[:120]}")
+
     if not results:
-        providers = () if option_research.network_limited() else (_search_bing, _search_bing_rss)
-        if option_research.network_limited() and preferred_was_blocked:
-            providers = (_search_bing,)
+        # A bounded logical query gets one RSS fallback, including the first
+        # fresh DDG failure/empty response. Keep all work in the same deadline.
+        providers = (_search_bing_rss,) if option_research.network_limited() else (_search_bing, _search_bing_rss)
         for provider in providers:
             try:
+                option_research.check_deadline()
                 results = provider(query, limit)
             except (OSError, urllib.error.URLError, TimeoutError, ValueError) as exc:
-                errors.append(f"{provider.__name__}: {str(exc)[:120]}")
+                errors.append(f"{getattr(provider, '__name__', type(provider).__name__)}: {str(exc)[:120]}")
             if results:
                 break
 
@@ -1017,8 +1164,10 @@ def duckduckgo_search(query: str, limit: int = 4) -> list[dict[str, str]]:
         # Returning the explanation is more useful than an empty list, but keep
         # the public function's list contract and let callers report no results.
         pass
-    with _SEARCH_LOCK:
-        _SEARCH_CACHE[key] = (time.monotonic(), [dict(item) for item in results])
+    # An outage or bot challenge is not a fifteen-minute negative search result.
+    if results or not errors:
+        with _SEARCH_LOCK:
+            _SEARCH_CACHE[key] = (time.monotonic(), [dict(item) for item in results])
     return results
 
 
@@ -1036,6 +1185,7 @@ class _ProductPageParser(HTMLParser):
         self.script_type = ""
         self.script_parts: list[str] = []
         self.jsonld: list[object] = []
+        self.canonical_urls: list[str] = []
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         values = {key.lower(): value or "" for key, value in attrs}
@@ -1043,6 +1193,8 @@ class _ProductPageParser(HTMLParser):
             key = (values.get("property") or values.get("name") or values.get("itemprop") or "").lower()
             if key and values.get("content"):
                 self.meta[key] = values["content"].strip()
+        elif tag == 'link' and 'canonical' in values.get('rel', '').lower().split() and values.get('href'):
+            self.canonical_urls.append(values['href'].strip())
         elif tag == "title":
             self.in_title = True
         elif tag == "script" and "ld+json" in values.get("type", "").lower():
@@ -1143,40 +1295,93 @@ def _product_id(title: str, url: str) -> str:
     return url
 
 
-def _extract_jsonld(page: _ProductPageParser, page_title: str, page_url: str = '', *, primary_product: dict | None = None) -> dict:
-    product = primary_product if primary_product is not None else _select_primary_product(page, page_title, page_url)
+def _extract_jsonld(page: _ProductPageParser, page_title: str, page_url: str = '', *, primary_product: dict | None = None,
+                    requested_url: str | None = None) -> dict:
+    requested_url = requested_url or page_url
+    product = primary_product if primary_product is not None else _select_primary_product(page, page_title, page_url, requested_url=requested_url)
     if product is None:
-        return {}
+        selection = getattr(page, 'price_selection', {})
+        variant_unknown = bool(_listing_variants(requested_url))
+        return {'price_status': selection.get('status', 'unverified'),
+                'price_reason': selection.get('reason') or 'No primary product price was established.',
+                '_meta_fallback_allowed': not variant_unknown and selection.get('status') == 'unverified'}
     base = {'title': str(product.get('name') or ''), 'identifiers': _extract_identifiers('', product),
-            **_primary_product_fields(product)}
-    offers = []
-    for offer in _as_list(product.get('offers')):
-        if not isinstance(offer, dict):
+            **_primary_product_fields(product), 'price_status': 'unverified',
+            'price_reason': 'The matching Product does not expose a concrete fixed price.',
+            '_meta_fallback_allowed': not bool(_listing_variants(requested_url))}
+    contexts = _price_context_urls(page, page_url)
+    def same_base(left, right):
+        clean = lambda url: urllib.parse.urlunsplit((*urllib.parse.urlsplit(url)[:3], '', ''))
+        return _same_listing_url(clean(left), clean(right))
+    raw_offers = list(_as_list(product.get('offers')))
+    # Some schema graphs point from Offer.itemOffered to the Product instead of
+    # nesting the Offer in Product.offers. Only that explicit relationship counts.
+    for node in (item for root in page.jsonld for item in _walk_dicts(root)):
+        if 'offer' in _schema_types(node.get('@type')) and node.get('itemOffered'):
+            offered = _jsonld_reference(page, node['itemOffered'], page_url)
+            if offered is product:
+                raw_offers.append(node)
+    offers, rejected, unresolved = [], [], []
+    selected_variant = _variant_selection(product, requested_url)
+    for raw_offer in raw_offers:
+        offer = _jsonld_reference(page, raw_offer, page_url)
+        if offer is None:
+            unresolved.append('The Product Offer reference could not be resolved uniquely.')
             continue
-        kinds = {str(name).lower().rsplit('/', 1)[-1] for name in _as_list(offer.get('@type'))}
-        if 'aggregateoffer' in kinds:
-            # lowPrice is a range/discovery value, not an actual purchasable quote.
-            continue
-        if page_url and offer.get('url') and not _same_listing_url(urllib.parse.urljoin(page_url, str(offer['url'])), page_url):
+        if 'aggregateoffer' in _schema_types(offer.get('@type')):
+            rejected.append('An aggregate/minimum variant price is not a selected purchasable Offer.')
             continue
         if any(offer.get(field) for field in ('billingDuration', 'billingIncrement', 'referenceQuantity')):
+            rejected.append('A billing/unit quote is not an established full item purchase price.')
             continue
-        currency = str(offer.get('priceCurrency') or '').upper()
+        mismatch = _product_mismatch_reason(product, offer)
+        if mismatch:
+            rejected.append(mismatch)
+            continue
+        if offer.get('url') and contexts and not any(same_base(urllib.parse.urljoin(page_url, str(offer['url'])), context) for context in contexts):
+            rejected.append('The Offer URL points to a different product listing.')
+            continue
+        offered = None
+        if offer.get('itemOffered') is not None:
+            offered = _jsonld_reference(page, offer['itemOffered'], page_url)
+            if offered is None:
+                unresolved.append('Offer.itemOffered did not resolve to an identified product.')
+                continue
+            mismatch = _product_mismatch_reason(product, offered)
+            if mismatch:
+                rejected.append(mismatch)
+                continue
+            if offered.get('url') and contexts and not any(same_base(urllib.parse.urljoin(page_url, str(offered['url'])), context) for context in contexts):
+                rejected.append('Offer.itemOffered identifies another listing URL.')
+                continue
+        offer_variant = _variant_selection(offer, requested_url)
+        offered_variant = _variant_selection(offered, requested_url) if offered is not None else None
+        if offer_variant is False or offered_variant is False:
+            rejected.append('The Offer identifies a different requested variant.')
+            continue
+        if _listing_variants(requested_url) and not any(value is True for value in (selected_variant, offer_variant, offered_variant)):
+            unresolved.append('The requested variant selector is not established by this Product/Offer.')
+            continue
+        currency = str(offer.get('priceCurrency') or '').strip().upper()
         raw = offer.get('price')
-        # Do not infer USD or scrape minPrice/monthly specifications.
-        if not currency or raw is None:
-            continue
-        formatted = _format_price(raw, currency)
-        number = _price_number(raw)
+        formatted, number = _format_price(raw, currency) if currency else None, _price_number(raw)
         if not formatted or number is None:
             continue
         offers.append({'price': formatted, 'price_value': f'{number:.2f}', 'currency': currency,
                        'availability': _availability(offer.get('availability')) or '',
                        'condition': _condition(offer.get('itemCondition')) or ''})
     distinct = {tuple(sorted(offer.items())): offer for offer in offers}
-    if len(distinct) != 1:
-        return base
-    return {**base, **next(iter(distinct.values()))}
+    if len(distinct) == 1:
+        return {**base, **next(iter(distinct.values())), 'price_status': 'verified',
+                'price_reason': 'Matched the requested primary Product and one compatible fixed-price Offer.',
+                '_meta_fallback_allowed': False}
+    if len(distinct) > 1:
+        return {**base, 'price_status': 'ambiguous', 'price_reason': 'Multiple compatible Offers have different prices or stock states; no single selected price is established.', '_meta_fallback_allowed': False}
+    if rejected:
+        return {**base, 'price_status': 'rejected', 'price_reason': rejected[0], '_meta_fallback_allowed': False}
+    if unresolved:
+        return {**base, 'price_reason': unresolved[0], '_meta_fallback_allowed': False}
+    return base
 
 
 def _extract_meta(page: _ProductPageParser) -> dict[str, str]:
@@ -1224,13 +1429,27 @@ def _page_result(*, url: str, title: str = '', price: str = '', price_value: str
                  availability: str = '', condition: str = '', source: str = '', error: str = '',
                  identifiers: str = '', verification_state: str = 'unknown', evidence_url: str = '',
                  observed_at: str = '', brand: str = '', variants: dict | None = None,
-                 category: str = '', product_type: str = '') -> dict:
+                 category: str = '', product_type: str = '', price_status: str | None = None,
+                 price_reason: str = '') -> dict:
     if verification_state not in {'merchant', 'lead', 'unknown'}:
         verification_state = 'unknown'
+    if price_status not in {'verified', 'rejected', 'ambiguous', 'unverified'}:
+        price_status = 'verified' if verification_state == 'merchant' and price and _format_price(price_value, currency or '') else 'unverified'
+    if price_status in {'rejected', 'ambiguous'}:
+        price, price_value, verification_state = '', '', 'unknown'
+    if not price_reason:
+        price_reason = 'Matched merchant price.' if price_status == 'verified' else 'No merchant-verified price is established.'
+    if price_status == 'verified':
+        stock = availability.lower()
+        if any(marker in stock for marker in ('out of stock', 'sold out', 'unavailable')):
+            price_reason += ' The item is unavailable; this price is retained only as a reference.'
+        elif not stock or 'unclear' in stock or 'unknown' in stock:
+            price_reason += ' Stock is not confirmed.'
     return {'url': url, 'title': _clean_title(title), 'price': price, 'price_value': price_value,
             'currency': currency, 'availability': availability, 'condition': condition,
             'source': source, 'error': error, 'identifiers': identifiers,
             'brand': brand, 'variants': dict(variants or {}), 'category': category, 'product_type': product_type,
+            'price_status': price_status, 'price_reason': price_reason,
             'verification_state': verification_state, 'evidence_url': evidence_url or url,
             'observed_at': observed_at or time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}
 
@@ -1272,12 +1491,14 @@ def _fetch_generic_page(url: str) -> dict[str, str]:
     parser.close()
     meta = _extract_meta(parser)
     title = meta.get('title') or parser.meta.get('twitter:title') or ' '.join(' '.join(parser.title_parts).split())
-    primary = _select_primary_product(parser, title, final_url)
-    data = _extract_jsonld(parser, title, final_url, primary_product=primary) if primary is not None else {}
+    primary = _select_primary_product(parser, title, final_url, requested_url=url)
+    data = _extract_jsonld(parser, title, final_url, primary_product=primary, requested_url=url)
     source = 'Retailer primary-product JSON-LD'
-    if title and not data.get('price') and meta.get('price'):
+    if title and not data.get('price') and meta.get('price') and data.get('_meta_fallback_allowed'):
         # Explicit page metadata is preferable to arbitrary embedded JSON prices.
         data = {**data, **{key: meta[key] for key in ('price', 'price_value', 'currency') if key in meta}}
+        data['price_status'] = 'verified'
+        data['price_reason'] = 'Matched primary-page price metadata; no conflicting structured product or selected variant was found.'
         source = 'Retailer primary-page price metadata'
     availability = data.get('availability') or meta.get('availability', '')
     return _page_result(url=final_url, title=title or data.get('title', ''),
@@ -1286,6 +1507,7 @@ def _fetch_generic_page(url: str) -> dict[str, str]:
                         condition=data.get('condition', ''), identifiers=_extract_identifiers('', primary),
                         **_primary_product_fields(primary),
                         source=source if data.get('price') else 'Retailer page',
+                        price_status=data.get('price_status', 'unverified'), price_reason=data.get('price_reason', ''),
                         verification_state='merchant' if data.get('price') else 'unknown')
 
 
@@ -1666,13 +1888,16 @@ def _fetch_product_page_uncached(url: str, host: str, zipcode: str) -> dict[str,
             continue
         if not candidate:
             continue
+        if candidate.get('price_status') in {'rejected', 'ambiguous'}:
+            result = candidate
+            break
         if candidate.get("price"):
             result = candidate
             break
         if result is None and (candidate.get("title") or candidate.get("availability")):
             result = candidate
 
-    if result is None or not result.get("price"):
+    if (result is None or not result.get("price")) and (result or {}).get('price_status') not in {'rejected', 'ambiguous'}:
         fallback = _fetch_from_search_result(url)
         if fallback.get("price") or (result is None and fallback.get("title")):
             result = fallback

@@ -197,6 +197,11 @@ class OptionBudgetTests(unittest.TestCase):
 
 
 class NetworkBudgetTests(unittest.TestCase):
+    def setUp(self):
+        guard = patch.object(web._browser, 'enabled', return_value=False)
+        guard.start()
+        self.addCleanup(guard.stop)
+
     def test_http_timeout_is_capped_and_503_is_not_retried_in_budget(self):
         opener = MagicMock()
         opener.open.side_effect = urllib.error.HTTPError('https://merchant.example/products/p', 503, 'busy', {}, None)
@@ -216,24 +221,24 @@ class NetworkBudgetTests(unittest.TestCase):
                 web._open_public_url('https://merchant.example/products/p', timeout=28)
         opener.assert_not_called()
 
-    def test_single_query_does_not_fan_out_to_provider_fallbacks_when_blocked(self):
+    def test_fresh_blocked_query_uses_only_one_rss_fallback(self):
         with patch.object(web, '_SEARCH_CACHE', {}), patch.object(web, '_DDG_BLOCKED_UNTIL', 0), \
              patch.object(web, '_search_duckduckgo', side_effect=web.SearchBlocked('offline challenge')) as ddg, \
-             patch.object(web, '_search_bing') as bing, patch.object(web, '_search_bing_rss') as rss, \
+             patch.object(web, '_search_bing') as bing, patch.object(web, '_search_bing_rss', return_value=[]) as rss, \
              budget.network_budget(time.monotonic() + 30, 4):
             self.assertEqual(web.duckduckgo_search('Offline Acme Camera'), [])
         ddg.assert_called_once()
         bing.assert_not_called()
-        rss.assert_not_called()
+        rss.assert_called_once()
 
     def test_already_blocked_provider_uses_only_one_fallback(self):
         with patch.object(web, '_SEARCH_CACHE', {}), patch.object(web, '_DDG_BLOCKED_UNTIL', time.monotonic()+100), \
              patch.object(web, '_search_duckduckgo') as ddg, patch.object(web, '_search_bing', return_value=[]) as bing, \
-             patch.object(web, '_search_bing_rss') as rss, budget.network_budget(time.monotonic() + 30, 4):
+             patch.object(web, '_search_bing_rss', return_value=[]) as rss, budget.network_budget(time.monotonic() + 30, 4):
             self.assertEqual(web.duckduckgo_search('Offline Acme Camera'), [])
         ddg.assert_not_called()
-        bing.assert_called_once()
-        rss.assert_not_called()
+        bing.assert_not_called()
+        rss.assert_called_once()
 
     def test_retailer_error_does_not_retry_and_release_lock_after_deadline(self):
         with patch.object(web, '_require_public_product_url'), patch.object(web, '_PAGE_CACHE', {}), \

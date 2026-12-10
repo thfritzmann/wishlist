@@ -166,7 +166,7 @@ For a separate Windows portable executable, use `--onefile --name WishlistResear
 
 ## GitHub releases and updates
 
-Push a version tag such as `v2.1.3`, or run the `Build and publish desktop releases` workflow manually with a version input. The release workflow builds the Windows x64 portable executable, the per-user Windows installer, and the Linux x64 binary, creates a SHA-256 manifest, and publishes a GitHub release. In the app's Research tab, enter the repository as `owner/name`, choose **Check for updates**, then **Install update**. The install button appears only when a newer release for the current operating system is available. Keep the app in a folder writable by your account to install updates.
+Push a version tag such as `v2.1.4`, or run the `Build and publish desktop releases` workflow manually with a version input. The release workflow builds the Windows x64 portable executable, the per-user Windows installer, and the Linux x64 binary, creates a SHA-256 manifest, and publishes a GitHub release. In the app's Research tab, enter the repository as `owner/name`, choose **Check for updates**, then **Install update**. The install button appears only when a newer release for the current operating system is available. Keep the app in a folder writable by your account to install updates.
 
 The update checker reads public GitHub Releases. A GitHub repository must be created and the source pushed before release checking can work. On Windows, updates now download and run the per-user installer, which replaces the installed on-dir app and relaunches it. The portable one-file executable remains available as a separate asset for manual use. Updates are logged to `%APPDATA%\WishlistResearcher\update.log`.
 
@@ -184,3 +184,7 @@ Web search and model results can be incomplete or stale. Automated modes pre-fet
 
 MIT. See [LICENSE](LICENSE).
 
+
+### Option results and uncertainty
+
+Each researched product retains an indented result for another seller of the same product and for a suitable alternative. Verified cheaper offers are preferred; verified non-cheaper offers are retained and labeled. When a category cannot be verified, its bullet explains why. A completed comparison can say no cheaper version was found in the checked sources; missing original prices, blocked pages and budget limits remain explicitly incomplete. This is a bounded search, not a guarantee that every available seller has been checked. Personal-care alternatives still require official EWG verification. Shipping and delivered amounts remain labeled estimates.

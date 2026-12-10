@@ -4,12 +4,25 @@ This is the active version-history document for Wishlist Researcher. It records
 each released version, the user-visible changes, and the research pipeline used
 by that version.
 
-- Current version: **2.1.3**
+- Current version: **2.1.4**
 - Current pipeline: [research_pipeline.md](research_pipeline.md)
 - Pipeline snapshots: [docs/pipelines](docs/pipelines)
 - Improvement recommendations: [RECOMMENDATIONS.md](RECOMMENDATIONS.md)
 
 ## Version history
+
+### v2.1.4 — 2026-12-09
+
+- Retain two indented results for every researched product: another seller of the same product and a suitable alternative, or a specific verification explanation.
+- Keep verified offers even when they are not cheaper. Distinguish checked-source no-cheaper results from incomplete comparisons, blocked pages, missing prices, and certification limits.
+- Research candidates even when the original price is unknown; keep bounded per-product search budgets and run-local caching.
+- Preserve product names and observed barcode spelling in precise purchase queries, include a plain product-name query, prioritize closer title matches and varied merchant hosts, use the enabled headless browser when HTTP option searches fail, reject unresolved search/ad redirects, and recognize Sweetwater product listing URLs.
+- Bind structured prices to the requested product and variant; reject accessory/recommendation prices and ambiguous minimum-price fallbacks. Preserve valid USD amounts and explain unverifiable prices.
+- Preserve original links, notes, quantities and excluded sections through batching and final assembly. Remove generated formatting commentary while retaining user notes.
+- Add regression fixtures for offer coverage on 1, 3, 4, 8 and 100 products, exact price selection, non-cheaper offers, and honest failure explanations.
+
+**Pipeline snapshot:** [docs/pipelines/v2.1.4.md](docs/pipelines/v2.1.4.md)
+
 
 ### v2.1.3 — 2026-12-09
 

@@ -40,10 +40,10 @@ class EvidenceOptionTests(unittest.TestCase):
             self.assertNotIn('$', text)
             self.assertNotIn('delivered_estimate', app._tool_page_payload(raw, 10))
 
-    def test_live_price_wins_over_stale_shopping_and_one_fetch_per_url(self):
+    def test_live_price_wins_over_stale_search_lead_and_one_fetch_per_url(self):
         original = page()
         offer = {'url': SAME, 'title': 'Acme Camera Red', 'price_value': 1}
-        with patch.object(app, 'marketplace_queries', return_value=[]), patch.object(app, 'duckduckgo_search', return_value=[]), patch.object(app, 'bing_shopping_search', return_value=[offer, offer]), patch.object(app, 'fetch_product_page', return_value=page(SAME, 90)) as fetch:
+        with patch.object(app, 'marketplace_queries', return_value=[]), patch.object(app, 'duckduckgo_search', return_value=[offer, offer]), patch.object(app, 'bing_shopping_search', side_effect=AssertionError('Unused Shopping discovery slot')), patch.object(app, 'fetch_product_page', return_value=page(SAME, 90)) as fetch:
             result = app._find_cheaper_options(ORIGINAL, 'Acme Camera Red', 100, False, 3, '', 0, original_evidence=original)
         self.assertEqual(result['same_product_options'][0]['price_value'], 90)
         self.assertEqual(fetch.call_count, 1)

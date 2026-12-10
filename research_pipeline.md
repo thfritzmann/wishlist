@@ -21,12 +21,12 @@
 
 - Use the selected provider's live web-research capability. In NVIDIA mode, call the app's web-search and product-page inspection tools to gather evidence; never rely on model memory for current price or stock.
 - Check the original product and find its current price and availability. When the app supplies verified original-page data, use that price and stock evidence instead of a supplied price or "unverified" note.
-- For every product, add two cheaper options when available: (1) an exact same product from another source, used or refurbished allowed, with a lower delivered total; and (2) a different alternative product with a lower delivered total. Both must be real, currently available product listings and cheaper after tax and shipping.
+- For every product, research two categories: (1) the exact same product from another seller, used or refurbished allowed; (2) a different suitable alternative. Prefer verified lower delivered prices, but retain verified non-cheaper offers with a clear comparison label. If verification fails, retain a category-specific explanation bullet.
 - Route option searches through the marketplace library: large general
   marketplaces and resale services first, then category-matched comparison and
   specialist sources. Search each selected source with a `site:` query rather than
   relying on one general search engine result page.
-- Label options clearly as "Same product from another source" or "Cheaper alternative". Add only options you verified; do not add empty, unavailable, or "not found" bullets.
+- Label categories clearly as "Same product elsewhere" and "Alternative product" (a verified cheaper alternative may retain that label). Retain both category results. Link only verified offers; explain why any missing category could not be verified.
 - Link each option directly to an individual product detail or listing page. Never use a search, category, or seller storefront page.
 - For toiletry or personal-care alternatives, use only the exact product listed as EWG Verified on EWG's official site. Include both the retailer's direct product listing and a link to the exact EWG product record.
 - Prefer in-stock offers. State when stock cannot be confirmed. Do not present ended listings as available.
@@ -42,12 +42,12 @@
 - Sort products within each section from lowest to highest by the cheapest verified delivered total for that product. Keep section headings in their original order.
 - Add the sum of each section's cheapest verified delivered totals to its heading, formatted `## Section — $X.XX total`. If some products are unverified, append `(N unverified)`.
 - Keep descriptions short and factual. Do not claim stock, tax, shipping, or certification without evidence.
-- Never write placeholder bullets such as "Same product from another source: not verified" or "Cheaper alternative: not verified". Omit an option that could not be verified.
+- Retain factual explanation bullets for unverified categories. Say "No cheaper version found in the checked sources" only after completed valid comparisons; otherwise explain incomplete verification. Never invent offers to fill categories.
 
 ## Output
 
 - Return the complete updated Markdown only, without a code fence or a preface.
-- Create one top-level product entry per in-scope input URL; put the two verified cheaper options as indented bullets beneath it when available.
+- Create one top-level product entry per in-scope input URL. Under it, always retain two indented category results: a verified offer or a precise verification explanation. Add a scoped no-cheaper-found or comparison-incomplete explanation when appropriate.
 - Keep every in-scope input URL exactly as supplied on its product entry.
 
 ## App guarantees after the model responds
