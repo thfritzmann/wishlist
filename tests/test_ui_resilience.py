@@ -7,6 +7,7 @@ from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import wishlist_app as app
+import price_tracking
 
 
 class Value:
@@ -59,6 +60,9 @@ def fake_app():
     ui.model_var = Value('test-model')
     ui.document_path = None
     ui.last_input_markdown = ''
+    ui.zip_var = Value('60646')
+    ui.tax_var = Value('10.5')
+    ui.tracking_status_var = Value()
     ui._save_preferences = MagicMock()
     ui.current_release = {'tag_name': 'v2.2.0'}
     ui.check_button = MagicMock()
@@ -68,7 +72,7 @@ def fake_app():
 class HistoryRecoveryTests(unittest.TestCase):
     def test_startup_history_product_failure_preserves_error_and_valid_empty_chart(self):
         ui = fake_app()
-        with patch.object(app.price_history, 'products', side_effect=OSError('database unavailable')), patch.object(app.price_history, 'stats') as stats:
+        with patch.object(price_tracking, 'list_tracked', side_effect=OSError('database unavailable')), patch.object(app.price_history, 'stats') as stats:
             ui.refresh_history()
         self.assertEqual(ui.history_rows, {})
         self.assertIn('database unavailable', ui.history_stats_var.value)
@@ -76,13 +80,11 @@ class HistoryRecoveryTests(unittest.TestCase):
         ui.history_chart.show_empty.assert_called_once()
         stats.assert_not_called()
 
-    def test_startup_stats_failure_does_not_replace_error_with_zero_summary(self):
+    def test_tracking_status_failure_remains_visible(self):
         ui = fake_app()
-        with patch.object(app.price_history, 'products', return_value=[]), patch.object(app.price_history, 'stats', side_effect=OSError('corrupt stats')):
-            ui.refresh_history()
-        self.assertIn('corrupt stats', ui.history_stats_var.value)
-        self.assertNotIn('0 product(s)', ui.history_stats_var.value)
-        ui.history_chart.show_empty.assert_called_once()
+        with patch.object(price_tracking, 'status', side_effect=OSError('corrupt tracking state')):
+            ui._refresh_tracking_status()
+        self.assertIn('corrupt tracking state', ui.tracking_status_var.value)
 
     def test_history_selection_database_or_chart_failure_is_optional(self):
         for failure in ('database', 'chart'):
@@ -92,7 +94,7 @@ class HistoryRecoveryTests(unittest.TestCase):
                 ui.history_rows = {'row0': {'key': 'product', 'title': 'Product'}}
                 if failure == 'chart':
                     ui.history_chart.show.side_effect = ValueError('chart error')
-                with patch.object(app.price_history, 'series', side_effect=OSError('database error') if failure == 'database' else None, return_value=[]):
+                with patch.object(app.price_history, 'series', side_effect=OSError('database error') if failure == 'database' else None, return_value=[{'total': 10}]):
                     ui._on_history_select()
                 self.assertIn('History unavailable', ui.history_stats_var.value)
                 ui.history_chart.show_empty.assert_called_once()
@@ -110,7 +112,7 @@ class QueueRecoveryTests(unittest.TestCase):
         ui = fake_app()
         ui.bus.put(('research_done', '- [P](https://example.com/p/1) — $10.00 -> $11.00 delivered', [], 'final', app.MODE_LOCAL))
         ui.bus.put(('api_test_done', app.MODE_LOCAL, 'test-model', 'ok'))
-        with patch.object(app.price_history, 'record_run', side_effect=OSError('locked')), patch.object(app.price_history, 'products', side_effect=OSError('locked')), patch.object(app.messagebox, 'showinfo'):
+        with patch.object(app.price_history, 'record_run', side_effect=OSError('locked')), patch.object(price_tracking, 'list_tracked', side_effect=OSError('locked')), patch.object(app.messagebox, 'showinfo'):
             ui._poll_queue()
         self.assertFalse(ui.research_running)
         self.assertFalse(ui.test_running)

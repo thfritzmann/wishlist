@@ -57,13 +57,14 @@ class EvidenceMergeTests(unittest.TestCase):
 
         with patch.object(local_runtime, "open_request", side_effect=endpoint), \
              patch.object(app, "preflight_product_pages", side_effect=pages) as preflight, \
-             patch.object(app, "_find_cheaper_options", return_value={}), \
+             patch.object(app, "find_similar_products", return_value={'offers': [], 'research': {'stop_reason': 'mocked bounded search', 'shortfall': 10}}) as similar, \
              patch.object(app, "fetch_product_page", side_effect=lambda url, zipcode: option_pages[url] if option_pages and url in option_pages else self.fail("unexpected refetch")):
             if body_filter:
                 with patch.object(app, "_l01_reference_batch_body", side_effect=body_filter):
                     output = app.run_local_research("", "fixture", "http://localhost:1235/v1", "60646", "10.5", "Chicago", "pipeline", source)
             else:
                 output = app.run_local_research("", "fixture", "http://localhost:1235/v1", "60646", "10.5", "Chicago", "pipeline", source)
+        preflight.similar_calls = list(similar.call_args_list)
         return output, preflight
 
     @staticmethod
@@ -89,7 +90,7 @@ class EvidenceMergeTests(unittest.TestCase):
         payload = {"name": "find_cheaper_options", "arguments": {"product_url": ORIGINAL,
                    "product_title": "Adafruit NeoRGB Stemma - NeoPixel to RGB PWM LEDs and Strips", "original_total": 11.46}}
         raw = "## Electronics\n" + json.dumps(payload) + "\n</tool_call>\n  - NOTE-NEO: exact requested board.\n" + self.rows(entries[1:])
-        with patch.object(app, "_find_cheaper_options", return_value={}), \
+        with patch.object(app, "find_similar_products", return_value={'offers': [], 'research': {'stop_reason': 'mocked bounded search', 'shortfall': 10}}), \
              patch.object(app, "fetch_product_page", side_effect=AssertionError("unexpected refetch")):
             output = app.finalize_research_output(raw, self.source(), evidence, 10.5, "60646")
         self.assert_original_and_lead(output)
@@ -124,19 +125,18 @@ class EvidenceMergeTests(unittest.TestCase):
         output, _ = self.run_local(self.source(), self.rows, body_filter=drop_one)
         self.assert_original_and_lead(output)
 
-    def test_angle_original_reaches_option_pass_with_verified_total_and_quantity(self):
+    def test_angle_original_reaches_similar_finder_with_verified_total_and_quantity(self):
         def render(entries):
             return "".join(f"- [{entry['name']}](<{entry['url']}>) — delivered estimate unavailable\n" for entry in entries)
 
-        with patch.object(app, "auto_fill_cheaper_options", wraps=app.auto_fill_cheaper_options) as options:
-            output, _ = self.run_local(self.source(), render)
-        first = options.call_args_list[0]
-        neo = next(line for line in first.args[0].splitlines() if f"]({ORIGINAL})" in line)
-        self.assertIn("$4.95 -> $11.46 delivered", neo)
-        evidence = next(row for row in first.args[1] if row["url"] == ORIGINAL)
-        self.assertEqual(evidence["quantity"], 1)
-        self.assertEqual(evidence["verification_state"], "merchant")
-        self.assertEqual(evidence["delivered_estimate"]["delivered_total"], 11.46)
+        output, preflight = self.run_local(self.source(), render)
+        calls = [call for call in preflight.similar_calls if call.args[0] == ORIGINAL]
+        self.assertTrue(calls)
+        for call in calls:
+            evidence = call.kwargs["original_evidence"]
+            self.assertEqual(evidence["quantity"], 1)
+            self.assertEqual(evidence["verification_state"], "merchant")
+            self.assertEqual(evidence["delivered_estimate"]["delivered_total"], 11.46)
         self.assert_original_and_lead(output)
 
     def test_repeated_url_quantities_keep_evidence_notes_and_excluded_block(self):
@@ -155,7 +155,7 @@ class EvidenceMergeTests(unittest.TestCase):
         self.assertIn("NOTE-TWO", two["text"])
         self.assertNotIn("NOTE-ONE", two["text"])
 
-    def test_ambiguous_quantities_suppress_options_across_sections_but_excluded_duplicates_do_not(self):
+    def test_model_options_do_not_bypass_similar_verification_or_change_owned_quantities(self):
         offer = "https://other.example/products/same-board"
         option_pages = {offer: {"url": offer, "title": "Adafruit NeoRGB Stemma - NeoPixel to RGB PWM LEDs and Strips",
                                "price_value": 1, "currency": "USD", "availability": "In stock",
@@ -177,8 +177,9 @@ class EvidenceMergeTests(unittest.TestCase):
                     self.assertNotIn(offer, output)
                 else:
                     self.assertIn(second.replace("## B", "## need research"), output)
-                    self.assertIn(offer, output)
-                    self.assertIn("$1.00 -> $7.10 delivered", output)
+                    self.assertNotIn(offer, output)
+                    self.assertNotIn("$1.00 -> $7.10 delivered", output)
+                self.assertIn("Shortfall:", output)
 
 
 if __name__ == "__main__":

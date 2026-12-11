@@ -31,8 +31,12 @@ class HistoryPointTests(unittest.TestCase):
         self.assertEqual(points[0]["delivered_total"], 17.03)
         self.assertEqual(points[1]["vendor"], "walmart.com")
 
-    def test_ignores_plain_leads_without_totals(self):
-        self.assertEqual(wa.history_points("- [x](https://example.com/p/1)\n"), [])
+    def test_unpriced_original_is_retained_for_independent_tracking(self):
+        points = wa.history_points("- [x](https://example.com/p/1)\n")
+        self.assertEqual(len(points), 1)
+        self.assertIsNone(points[0]['item_price'])
+        self.assertIsNone(points[0]['delivered_total'])
+        self.assertEqual(points[0]['verification_state'], 'unknown')
 
 
 class PriceHistoryStoreTests(unittest.TestCase):

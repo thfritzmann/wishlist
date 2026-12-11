@@ -29,7 +29,10 @@ class EvidenceOptionTests(unittest.TestCase):
         for output in (text, missing):
             self.assertIn('EUR 100.00', output)
             self.assertNotIn('$', output)
-            self.assertEqual(app.history_points(output), [])
+            points = app.history_points(output)
+            self.assertEqual(len(points), 1, 'An unpriced original remains independently trackable')
+            self.assertIsNone(points[0]['item_price'])
+            self.assertIsNone(points[0]['delivered_total'])
             self.assertNotIn('$', app.add_section_totals('## Test\n' + output))
 
     def test_missing_currency_and_search_leads_cannot_make_estimates(self):
@@ -120,7 +123,9 @@ class EvidenceOptionTests(unittest.TestCase):
         evidence = app.build_page_evidence([{'url': ORIGINAL, 'name': 'Acme Camera Red'}], [page()], 0)
         pages = {SAME: page(SAME, 70), ALT: page(ALT, 60, title='Other Camera', identifiers={'gtin13': '9999999999999'}, variants={})}
         text = f'- [W]({ORIGINAL}) — $100.00 -> $100.00 delivered\n  - Same product from another source: [S]({SAME}) — $1.00 -> $1.00 delivered\n  - Cheaper alternative: [A]({ALT}) — $1.00 -> $1.00 delivered\n'
-        with patch.object(app, 'fetch_product_page', side_effect=lambda url, zipcode: pages[url]) as fetch, patch.object(app, '_find_cheaper_options', side_effect=AssertionError('unnecessary search')):
+        with patch.object(app, 'fetch_product_page', side_effect=lambda url, zipcode: pages[url]) as fetch, \
+             patch.object(app, 'duckduckgo_search', return_value=[{'url': SAME, 'title': 'Acme Camera Red'}, {'url': ALT, 'title': 'Other Camera'}]), \
+             patch.object(app, '_find_cheaper_options', side_effect=AssertionError('Legacy two-category discovery is unused')):
             result = app.finalize_research_output(text, f'- [W]({ORIGINAL})', evidence, 0, '')
         self.assertEqual(fetch.call_count, 2)
         self.assertIn('$70.00 -> $70.00 delivered', result)

@@ -73,22 +73,23 @@ class OptionBudgetTests(unittest.TestCase):
         sources = ScriptedSources()
         a, b, c = self.patches(sources)
         row = original(quantity=2)
+        row['name'] = 'Camera x2'
 
         @budget.within_run
         def run():
             budget.remember_originals([row], '12345')
-            tool = json.loads(app.nvidia_tool_result('find_cheaper_options', json.dumps({
-                'product_url': ORIGINAL, 'product_title': 'Acme Camera Red', 'original_total': 200}),
+            tool = json.loads(app.nvidia_tool_result('find_similar_products', json.dumps({
+                'source_url': ORIGINAL}),
                 zipcode='12345', tax_rate=0))
             text = f'- [Camera x2]({ORIGINAL})\n'
             final = app.finalize_research_output(text, text, [row], 0, '12345')
-            return tool, final, self.find(row)
+            return tool, final, app.find_similar_products(ORIGINAL, 'Camera x2', zipcode='12345', tax_rate=0, original_evidence=row)
 
         with a, b, c:
             tool, output, replay = run()
-        self.assertEqual(len(sources.searches), 3)
-        self.assertEqual(len(sources.pages), 6)
-        self.assertEqual(tool['checked_listings'], 6)
+        self.assertEqual(len(sources.searches), 4)
+        self.assertEqual(len(sources.pages), 29, 'One of the thirty candidate checks reuses the supplied original')
+        self.assertEqual(tool['research']['pages_used'], 30)
         self.assertTrue(replay['research']['cache_reused'])
         self.assertNotIn('Cheaper alternative', output)
         self.assertIn('2 units', output)

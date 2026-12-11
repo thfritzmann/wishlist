@@ -1,4 +1,4 @@
-"""Offline behavioral checks for retained offers and explicit category results.
+"""Offline checks for similar-offer finalization and retained legacy offer gates.
 
 This file exercises this checkout's real finalizer and local batch planner;
 only transport, merchant retrieval and discovery sources are replaced.
@@ -94,9 +94,39 @@ class OptionResultCoverageTests(unittest.TestCase):
         entries = app.extract_product_links(text)
         return app.build_page_evidence(entries, originals or [page(entry['url']) for entry in entries], 0)
 
+    def similar_result(self, source_url, title='', *, candidate_pages=None, **kwargs):
+        reference = {**kwargs['original_evidence'], 'quantity': kwargs.get('quantity', 1)}
+        rules = app._similar_constraints(title, kwargs.get('constraints'))
+        offers, rejected = [], {}
+        for url, candidate in (candidate_pages or {}).items():
+            offer, reason = app._similar_offer_from_evidence(url, candidate, reference, kwargs.get('tax_rate', 0), rules)
+            if offer:
+                offers.append(offer)
+            else:
+                rejected[reason] = rejected.get(reason, 0) + 1
+        offers.sort(key=lambda offer: offer['delivered_estimate']['delivered_total'])
+        return {'source_url': source_url, 'offers': offers[:10],
+                'research': {'stop_reason': 'mocked bounded search completed', 'shortfall': max(0, 10-len(offers)), 'rejections': rejected}}
+
+    def assert_similar_results(self, text, count=1, expected_offers=None):
+        blocks = products(text)
+        self.assertEqual(len(blocks), count)
+        for block in blocks:
+            rows = [line for line in block['text'].splitlines() if re.match(r'^ {4}- Similar product \d+:', line)]
+            status = [line for line in block['text'].splitlines() if line.startswith('    - Similar-products search:')]
+            self.assertEqual(len(status), 1, block['text'])
+            self.assertIn(f'{len(rows)}/10 verified purchasable products', status[0])
+            self.assertLessEqual(len(rows), 10)
+            if len(rows) < 10:
+                self.assertIn('Shortfall:', status[0])
+            if expected_offers is not None:
+                self.assertEqual(len(rows), expected_offers, block['text'])
+            self.assertEqual(categories(block), [])
+        return blocks
+
     def finalize(self, text, raw=None, originals=None, candidate_pages=None):
         with patch.object(app, '_find_cheaper_options', return_value={}), \
-             patch.object(app, 'fetch_product_page', side_effect=lambda url, zipcode: candidate_pages[url]):
+             patch.object(app, 'find_similar_products', side_effect=lambda *a, **k: self.similar_result(*a, candidate_pages=candidate_pages, **k)):
             return app.finalize_research_output(raw or text, text, self.evidence(text, originals), 0, ZIP)
 
     def run_local(self, text, *, actual_discovery=False):
@@ -111,7 +141,7 @@ class OptionResultCoverageTests(unittest.TestCase):
             return Response(''.join(f"- [{entry['name']}]({entry['url']})\n" for entry in reversed(entries)))
         def preflight(entries, *args, **kwargs):
             return [page(entry['url']) for entry in entries]
-        discovery = patch.object(app, '_find_cheaper_options', return_value={}) if not actual_discovery else patch.object(app, 'duckduckgo_search', return_value=[])
+        discovery = patch.object(app, 'find_similar_products', side_effect=self.similar_result) if not actual_discovery else patch.object(app, 'duckduckgo_search', return_value=[])
         with patch.object(local_runtime, 'open_request', side_effect=endpoint), \
              patch.object(app, 'preflight_product_pages', side_effect=preflight), discovery as discovery_calls, \
              patch.object(app, 'bing_shopping_search', return_value=[]) as shopping:
@@ -121,22 +151,21 @@ class OptionResultCoverageTests(unittest.TestCase):
         self.assertEqual(shopping.call_count, 0, 'The active option plan uses the general-search provider')
         return output, batches, discovery_calls.call_count if actual_discovery else 0
 
-    def test_finalizer_preserves_verified_cheaper_equal_and_higher_links(self):
+    def test_finalizer_retains_verified_similar_offers_at_lower_equal_and_higher_prices(self):
         for amount in (60, 100, 140):
             with self.subTest(price=amount):
                 text = source()
                 raw = text + f'  - Same product from another source: [Same]({SAME}) — $1.00 -> $1.00 delivered\n' \
                              f'  - Cheaper alternative: [Other]({ALT}) — $1.00 -> $1.00 delivered\n'
                 output = self.finalize(text, raw, candidate_pages={SAME: page(SAME, amount), ALT: other(amount)})
-                self.assert_two_categories(output)
+                self.assert_similar_results(output, expected_offers=2)
                 for url in (SAME, ALT):
                     self.assertEqual(output.count(f']({url})'), 1)
                     row = next(line for line in output.splitlines() if f']({url})' in line)
                     self.assertIn(f'${amount:.2f} -> ${amount:.2f}', row)
-                    self.assertIn('not cheaper' if amount >= 100 else '; cheaper', row)
-                if amount >= 100:
-                    self.assertIn('Alternative product:', output)
-                    self.assertNotIn('Cheaper alternative:', output)
+                    self.assertIn('Similar product', row)
+                self.assertNotIn('Same product from another source:', output)
+                self.assertNotIn('Cheaper alternative:', output)
                 self.assertNotIn('$1.00 -> $1.00', output)
 
     def test_usd_display_price_is_normalized_but_rejected_selection_stays_unpriced(self):
@@ -160,7 +189,8 @@ class OptionResultCoverageTests(unittest.TestCase):
         self.assertIn('Note: keep the camera in its original box.', output)
         self.assertNotIn('The output is compact', output)
         self.assertNotIn('The output only includes', output)
-        self.assertEqual(app.validate_markdown(text, output), [])
+        self.assert_similar_results(output, expected_offers=0)
+        self.assertFalse(any('placeholder' in warning.lower() for warning in app.validate_markdown(text, output)))
 
     def test_alternative_type_and_storage_capacity_remain_meaningful(self):
         self.assertTrue(app._alternative_relevant({'title': 'Raspberry Pi Pico RP2040'}, {'title': 'Other Microcontroller Development Board'}))
@@ -184,16 +214,16 @@ class OptionResultCoverageTests(unittest.TestCase):
         self.assertTrue(all(offer['cheaper'] is None for key in ('same_product_options', 'alternative_options') for offer in result[key]))
         raw = source() + f'  - Same product from another source: [Same]({SAME})\n  - Alternative product: [Other]({ALT})\n'
         output = self.finalize(source(), raw, originals=[original], candidate_pages={SAME: page(SAME, 60), ALT: other(70)})
-        self.assert_two_categories(output)
+        self.assert_similar_results(output, expected_offers=2)
         self.assertIn(f']({SAME})', output)
         self.assertIn(f']({ALT})', output)
-        self.assertIn('comparison unavailable', output)
+        self.assertIn('2/10 verified purchasable products', output)
         self.assertNotIn('No cheaper version found', output)
 
-    def test_missing_results_have_both_categories_and_truthful_incomplete_explanation(self):
+    def test_missing_results_report_zero_verified_similar_offers_and_truthful_shortfall(self):
         output = self.finalize(source())
-        rows = categories(self.assert_two_categories(output)[0])
-        self.assertTrue(all('incomplete' in row.lower() for row in rows))
+        self.assert_similar_results(output, expected_offers=0)
+        self.assertIn('Shortfall:', output)
         self.assertNotIn('No cheaper version found', output)
         self.assertEqual(app.source_product_urls(output), [ORIGINAL])
 
@@ -209,7 +239,7 @@ class OptionResultCoverageTests(unittest.TestCase):
                         'same_product_options': [offers[0]], 'alternative_options': [offers[1]],
                         'research': {'completed': completed, 'stop_reason': 'completed bounded search' if completed else 'time budget reached'}}
                     raw = source() + '\n'.join(app._render_offer(offer, label, 0) for offer, label in zip(offers, ('same', 'alternative')))
-                    return self.finalize(source(), raw, candidate_pages={SAME: page(SAME, 120), ALT: other(110)})
+                    return app.ensure_option_result_coverage(raw, [page()], ZIP, 0)
                 output = run()
                 self.assert_two_categories(output)
                 if completed:
@@ -293,18 +323,18 @@ class OptionResultCoverageTests(unittest.TestCase):
         self.assertNotIn(f']({ALT})', output)
         self.assertNotIn('No cheaper version found', output)
 
-    def test_duplicate_source_labels_keep_own_notes_and_reuse_same_quantity_attempt(self):
+    def test_duplicate_source_labels_keep_own_notes_and_bounded_similar_attempts(self):
         text = source(name='First camera x1', note='FIRST-OWNED') + source(name='Second camera x1', note='SECOND-OWNED').replace('## Cameras', '## Second section')
         output, batches, discovery_calls = self.run_local(text, actual_discovery=True)
-        blocks = self.assert_two_categories(output, 2)
+        blocks = self.assert_similar_results(output, 2)
         self.assertEqual(len(batches), 2)
-        self.assertEqual(discovery_calls, 3, 'Same full original and quantity should share one three-query attempt')
+        self.assertEqual(discovery_calls, 8, 'Distinct source-owned names/constraints receive their own bounded four-query attempts')
         self.assertIn('FIRST-OWNED', blocks[0]['text'])
         self.assertNotIn('SECOND-OWNED', blocks[0]['text'])
         self.assertIn('SECOND-OWNED', blocks[1]['text'])
         self.assertNotIn('FIRST-OWNED', blocks[1]['text'])
 
-    def test_distinct_quantities_are_guarded_but_excluded_duplicate_is_not_researched(self):
+    def test_distinct_quantities_retain_owned_context_and_excluded_duplicate_is_not_researched(self):
         excluded = f'## need research\n- [Excluded camera x2]({ORIGINAL})\n  - EXCLUDED NOTE\n'
         for ambiguous in (False, True):
             with self.subTest(ambiguous=ambiguous):
@@ -313,18 +343,17 @@ class OptionResultCoverageTests(unittest.TestCase):
                     text += source(name='Second camera x2', note='SECOND-OWNED').replace('## Cameras', '## Second section')
                 text += excluded
                 output, _, discovery_calls = self.run_local(text, actual_discovery=True)
-                blocks = self.assert_two_categories(output, 2 if ambiguous else 1)
+                blocks = self.assert_similar_results(output, 2 if ambiguous else 1)
                 self.assertIn(excluded, output)
                 self.assertEqual(output.count('EXCLUDED NOTE'), 1)
                 if ambiguous:
-                    self.assertEqual(discovery_calls, 0)
-                    self.assertTrue(all('same source URL requests different quantities' in block['text'] for block in blocks))
+                    self.assertEqual(discovery_calls, 8)
                     self.assertIn('$100.00 each -> $200.00', output)
                 else:
-                    self.assertEqual(discovery_calls, 3, 'Excluded duplicate must not add a second three-query attempt')
+                    self.assertEqual(discovery_calls, 4, 'Excluded duplicate must not add a second four-query attempt')
                     self.assertNotIn('same source URL requests different quantities', output)
 
-    def test_mocked_local_batches_cover_1_3_4_8_and_100_products_with_two_results_each(self):
+    def test_mocked_local_batches_cover_1_3_4_8_and_100_products_with_explicit_similar_shortfalls(self):
         for count in (1, 3, 4, 8, 100):
             with self.subTest(products=count):
                 text = '## Cameras\nContext applies to every camera.\n' + ''.join(
@@ -333,7 +362,7 @@ class OptionResultCoverageTests(unittest.TestCase):
                 output, batches, _ = self.run_local(text)
                 self.assertEqual(len(batches), math.ceil(count / 3))
                 self.assertEqual(sum(map(len, batches)), count)
-                blocks = self.assert_two_categories(output, count)
+                blocks = self.assert_similar_results(output, count, expected_offers=0)
                 expected = Counter(entry['url'] for entry in app.extract_product_links(text))
                 actual = Counter(block['entries'][0]['url'] for block in blocks)
                 self.assertEqual(actual, expected)
@@ -343,11 +372,11 @@ class OptionResultCoverageTests(unittest.TestCase):
                     self.assertEqual(output.count(f'OWN-NOTE-{n}:'), 1)
                 self.assertEqual(output.count('Context applies to every camera.'), 1)
 
-    def test_final_coverage_is_idempotent_and_preserves_legitimate_category_named_notes(self):
+    def test_similar_finalization_is_idempotent_and_preserves_legitimate_source_notes(self):
         text = source() + '  - Same product elsewhere: only the red variant fits.\n  - Alternative product: constraints only.\n  - Reference price was $5.00 last year; this is a note.\n'
         output = self.finalize(text)
-        self.assert_two_categories(output)
-        again = app.ensure_option_result_coverage(output, self.evidence(text), ZIP, 0)
+        self.assert_similar_results(output, expected_offers=0)
+        again = self.finalize(text, raw=output)
         self.assertEqual(again, output)
         for note in ('Same product elsewhere: only the red variant fits.', 'Alternative product: constraints only.', 'Reference price was $5.00 last year; this is a note.'):
             self.assertEqual(output.count(note), 1)

@@ -1,36 +1,36 @@
 # Wishlist Researcher
 
-Wishlist Researcher is a small desktop app for Windows and Linux. Paste or open a product-link list, apply an editable research pipeline, review the generated Markdown, and export it as a new file.
+Wishlist Researcher is a small desktop app for Windows and Linux. Paste or open a product-link list, find similar products, review their prices and delivered totals, and export the generated Markdown.
 
 ## What it does
 
 - Accepts pasted URLs and Markdown, plain-text, or CSV lists of links. It uses nearby labels for names and infers a name from the product page when a link has no label. A separate entry is created for every in-scope URL.
 - Reads product pages with a real headless Chromium browser (Selenium), so JavaScript-rendered prices and stock are visible; plain HTTP requests are only a fallback.
 - Offers public web searches without an API key, with retailer-specific price and stock extraction for Target, Walmart, and Amazon plus structured page data for other retailers.
-- Routes cheaper-option searches through the bundled [online marketplace library](online_marketplace_library.md) (540 curated marketplaces, resale services and comparison sites) and matches products by GTIN/UPC/MPN when the page exposes it.
+- Searches for similar products across retailers and brands, verifies purchasable product pages and prices, and ranks up to ten offers by estimated delivered cost. Search pages, unavailable items and unverified prices cannot become purchasable recommendations.
 - Sends optional Telegram notifications, with a **Send test notification** button. The bot can only message the allow-listed chat and never reads incoming messages.
-- Records every run in a local price history and charts each product's delivered total over time.
-- Runs the whole pipeline headless on a Windows Task Scheduler entry (daily, weekly, hourly or once), with Joplin publishing and a Telegram summary.
-- Adds a delivered-total sum to each section heading and, for each product, up to two verified cheaper options: an exact same product (used or refurbished allowed) and a different alternative product, both with tax and shipping calculated.
+- Adds researched products and verified similar offers to local price history, with independent daily tracking for each product URL.
+- Checks tracked prices daily without an AI model, using a per-user Windows task so checks can run while the app window is closed. History contains the tracking controls.
+- Keeps the existing item-price, tax, shipping, delivered-total and section-total format. Each source product can have up to ten similar offers; pack prices are compared as quoted, without inventing per-unit prices.
 - Sorts products within each section from the cheapest verified delivered total to the most expensive.
-- Automatically fills missing cheaper options even when the model does not call the research tool.
+- Collects and validates similar offers in the app even when a local model does not call research tools. If fewer than ten offers can be verified, the output explains the shortfall.
 - Publishes the current Markdown to Joplin Desktop with versioned note titles and no tags.
 - Supports local OpenAI-compatible models, including LM Studio, with model discovery and local tool calling.
-- Optionally uses OpenAI web search or NVIDIA Nemotron with app-provided web-search, Bing Shopping, product-page, and cheaper-option tools for automated research and complete Markdown drafting.
-- Starts with the wishlist pipeline in the app and lets you edit and save it locally.
+- Optionally uses OpenAI web search or NVIDIA Nemotron with app-provided web-search, Bing Shopping, product-page, and similar-product discovery and page tools for automated research and complete Markdown drafting.
+- Uses fixed research instructions, with Research, Joplin and History tabs.
 - Pre-fetches each original product page before automated drafting, so verified prices and stock are written even when the model's draft is incomplete.
 - Keeps input Markdown separate from the generated result.
-- Checks that every supplied product URL remains on a top-level product entry and flags search-result links or empty “no alternative” bullets.
+- Preserves source URLs, notes, quantities and excluded sections. An unavailable source can still describe the category to search, but cannot be offered as a verified purchase.
 - Exports updated Markdown after review.
 - Checks the configured GitHub repository for a newer release, verifies the release asset's SHA-256 digest, and installs the Windows or Linux binary.
 
 ## Requirements
 
-No API key is required for **Public web search** mode. It searches DuckDuckGo's non-JavaScript results, falls back to Bing when DuckDuckGo rate-limits a run, compares merchant offers from Bing Shopping, and reads structured product data from the original product pages. Target, Walmart, and Amazon have dedicated price/stock readers; other retailers are read through JSON-LD and Open Graph data from the rendered page, with a read-only Jina Reader fallback for pages that still block automated browsing. Results are research leads, not verified offers: confirm the product match, current price, stock, shipping, tax, and any EWG Verified record at the source before using them. Public search can be throttled, and some retailers (notably Etsy and eBay) block automated page requests.
+No API key is required for **Public web search** mode. It searches DuckDuckGo's non-JavaScript results, falls back to Bing when DuckDuckGo rate-limits a run, compares merchant offers from Bing Shopping, and reads structured product data from the original product pages. Target, Walmart, and Amazon have dedicated price/stock readers; other retailers are read through JSON-LD and Open Graph data from the rendered page, with a read-only Jina Reader fallback for pages that still block automated browsing. The app verifies product pages before presenting purchasable similar offers. Search leads without verified prices and stock are excluded. Delivery totals include estimated tax and shipping; confirm retailer checkout and any explicitly requested certification before buying. Public search can be throttled, and some retailers (notably Etsy and eBay) block automated page requests.
 
 For automated research and complete Markdown drafting, select **Automated research (OpenAI API)** and enter an OpenAI API key or set `OPENAI_API_KEY` before launching. The key is kept only in memory for that run and is not written to settings. API requests and model usage are billed to the API account separately from ChatGPT subscriptions. The app itself is free and open source.
 
-To use NVIDIA, first select **Automated research (NVIDIA Nemotron)**, then enter an NVIDIA API key or set `NVIDIA_API_KEY` before launching. The default model is `nvidia/nemotron-3.5-super-vl-120b-a12b`. Use **Test NVIDIA key** to check that the selected model accepts the key and responds. Nemotron can call the app's DuckDuckGo/Bing web-search, Bing Shopping, public product-page inspection, and cheaper-option tools while it researches, then draft the Markdown. NVIDIA endpoint availability, quotas, and trial terms depend on your NVIDIA account; NVIDIA states trial prompts and responses may be recorded. API keys are used only in memory for a run and are never saved in app settings. The model field can be changed to another NVIDIA-hosted model that supports tool calling.
+To use NVIDIA, first select **Automated research (NVIDIA Nemotron)**, then enter an NVIDIA API key or set `NVIDIA_API_KEY` before launching. The default model is `nvidia/nemotron-3.5-super-vl-120b-a12b`. Use **Test NVIDIA key** to check that the selected model accepts the key and responds. Nemotron can call the app's DuckDuckGo/Bing web-search, Bing Shopping, public product-page inspection, and similar-product discovery and page tools while it researches, then draft the Markdown. NVIDIA endpoint availability, quotas, and trial terms depend on your NVIDIA account; NVIDIA states trial prompts and responses may be recorded. API keys are used only in memory for a run and are never saved in app settings. The model field can be changed to another NVIDIA-hosted model that supports tool calling.
 
 **Public web search (no API key)** does not call an AI model. Its method description and completion status say this explicitly. Select OpenAI or NVIDIA Nemotron to use an AI model; the **Test connection** button checks the currently selected provider.
 
@@ -56,7 +56,7 @@ The **Local / OpenAI-compatible** research method uses a local server's `/v1/mod
 
 If the app reports a refused connection, start the local server and check that its address and port match the app. Product-page retrieval needs an installed Chrome or Edge browser for the rendered-page path; the installer includes the Python browser dependencies, but does not install a browser. Plain HTTP fallback cannot read every JavaScript-rendered or blocked retailer page.
 
-Local research uses batches of up to three products, retaining completed batches when another batch fails. The app fetches original-page evidence before drafting and attempts cheaper-option research and validation afterward. Models with tool support can also use the app's research tools. With model tools disabled, the model drafts from supplied evidence while the app still performs its research and validation stages. Unresolved products remain explicitly marked for review.
+Local research uses batches of up to three products, retaining completed batches when another batch fails. The app fetches original-page evidence before drafting and collects and validates similar-product offers afterward. Models with tool support can also use the app's research tools. With model tools disabled, the model drafts from supplied evidence while the app still performs its research and validation stages. Unresolved products remain explicitly marked for review.
 
 ### Tested Mellum profile
 
@@ -92,36 +92,31 @@ This path publishes to Joplin Desktop, which then syncs to your configured Jopli
 
 1. Create a bot with **@BotFather** and copy its token.
 2. Send your new bot any message once so it is allowed to reply to you.
-3. In Wishlist Researcher, paste the token and your numeric chat ID into the Telegram rows in Research settings.
+3. In Wishlist Researcher, paste the token and your numeric chat ID into the Telegram controls in History.
 4. Press **Send test notification**. The message should arrive within a few seconds.
 
 Only allow-listed chat IDs are permitted (`9250414461` by default; extend with the `WISHLIST_TELEGRAM_CHAT_ALLOWLIST` environment variable). The app never polls for incoming messages, so the bot cannot be used to talk to anyone else. The token is stored in Windows Credential Manager through `keyring`.
 
-## Price history and charts
+## History and daily tracking
 
-The **History** tab keeps a local SQLite file (`%APPDATA%\WishlistResearcher\history.db`) with one observation per product and per verified option for every run. The table shows the latest delivered total, the change since the previous run, and how many runs have been recorded. Selecting a product draws its delivered-total line chart with the original, same-product and alternative series.
+The **History** tab stores observations in `%APPDATA%/WishlistResearcher/history.db` and shows each tracked product independently, including products whose first price could not be verified. Search by product name, section or URL, select a product to view its delivered-price history, or remove selected products from tracking.
 
-- Products are keyed by retailer product identity (ASIN, TCIN, Walmart item id, …), so a tracked item keeps its history when its URL gains tracking parameters or a slug.
-- Observations older than 730 days are pruned automatically; **Clear history** deletes everything.
-- Set `WISHLIST_HISTORY_DB` to point at a different database file (useful for testing).
+Daily checking defaults to **07:00 local time**. Use the controls in History to change the time, enable or pause checking, or check now. On Windows the app registers one per-user daily tracking task using the installed executable; Windows must be running and the user account available. The app also checks for a missed daily run when it opens. Other platforms can check while the app is open and use the displayed scheduling guidance for unattended checks.
 
-## Scheduled runs
+Checks revisit the stored product pages directly; they do not start Mellum or another AI research run. Only a current, available, merchant-verified USD price can update the comparison baseline. An unavailable, blocked or ambiguous page gets a status explanation and retains its last verified price. Tax and shipping remain estimates; changes to those estimates can change the delivered total.
 
-The **Schedule** tab creates a per-user Windows Task Scheduler entry that starts the app with `--headless`, so the research run happens without a window.
+When Telegram price-change notifications are enabled and the bot is configured, price-change alerts report verified increases and decreases. Unchanged products do not generate price-change alerts. Configure the token and allowed chat in History; saved notification preferences still apply.
 
-1. Choose the input link list and an optional output path.
-2. Pick a cadence: daily, weekly (for example `MON,THU`), every N hours, or once.
-3. Choose whether the run should publish to Joplin and send the Telegram summary.
-4. **Create or update task**. The app writes a small `.cmd` launcher next to its settings and registers it; **Run now** tests it immediately, **Show command** displays the exact command and the cron equivalent.
+- Newly researched source products and verified similar offers are tracked by their own retailer identity and URL.
+- Removed products stay removed until a new research run explicitly adds them again.
+- Observations older than 730 days are pruned automatically. `WISHLIST_HISTORY_DB` can select an isolated database for testing.
+- Pipeline and Schedule tabs have been removed. Existing custom Windows research tasks are retained; manage those older tasks in Windows Task Scheduler if needed.
 
-Every headless run appends to `%APPDATA%\WishlistResearcher\scheduled-runs.log`. From a terminal the same mode is available directly:
+Headless research remains available for existing scripts:
 
 ```powershell
 WishlistResearcher.exe --headless --input wishlist.md --provider local --joplin --notify
-python wishlist_app.py --headless --input wishlist.md --check   # print the resolved config only
 ```
-
-Cloud providers read their key from `OPENAI_API_KEY` / `NVIDIA_API_KEY`, or from the Windows Credential Manager entries `openai-api-key` / `nvidia-api-key` when the environment variable is not set. Local models need no key.
 
 ## Run from source
 
@@ -155,7 +150,7 @@ Build on the target operating system; PyInstaller does not cross-compile Windows
 
 ```powershell
 python -m pip install -r requirements-build.txt
-pyinstaller --noconfirm --clean --onedir --windowed --name WishlistResearcher --add-data "VERSION;." --add-data "research_pipeline.md;." --add-data "online_marketplace_library.md;." --collect-all selenium --hidden-import headless --hidden-import build_verification --hidden-import readiness_diagnostics wishlist_app.py
+pyinstaller --noconfirm --clean --onedir --windowed --name WishlistResearcher --add-data "VERSION;." --add-data "research_pipeline.md;." --add-data "online_marketplace_library.md;." --collect-all selenium --hidden-import headless --hidden-import price_tracking --hidden-import build_verification --hidden-import readiness_diagnostics wishlist_app.py
 $env:APP_VERSION = (Get-Content VERSION -Raw).Trim()
 iscc installer\wishlist_researcher.iss
 ```
@@ -166,7 +161,7 @@ For a separate Windows portable executable, use `--onefile --name WishlistResear
 
 ## GitHub releases and updates
 
-Push a version tag such as `v2.1.4`, or run the `Build and publish desktop releases` workflow manually with a version input. The release workflow builds the Windows x64 portable executable, the per-user Windows installer, and the Linux x64 binary, creates a SHA-256 manifest, and publishes a GitHub release. In the app's Research tab, enter the repository as `owner/name`, choose **Check for updates**, then **Install update**. The install button appears only when a newer release for the current operating system is available. Keep the app in a folder writable by your account to install updates.
+Push a version tag such as `v2.2.0`, or run the `Build and publish desktop releases` workflow manually with a version input. The release workflow builds the Windows x64 portable executable, the per-user Windows installer, and the Linux x64 binary, creates a SHA-256 manifest, and publishes a GitHub release. In the app's Research tab, enter the repository as `owner/name`, choose **Check for updates**, then **Install update**. The install button appears only when a newer release for the current operating system is available. Keep the app in a folder writable by your account to install updates.
 
 The update checker reads public GitHub Releases. A GitHub repository must be created and the source pushed before release checking can work. On Windows, updates now download and run the per-user installer, which replaces the installed on-dir app and relaunches it. The portable one-file executable remains available as a separate asset for manual use. Updates are logged to `%APPDATA%\WishlistResearcher\update.log`.
 

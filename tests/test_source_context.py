@@ -51,7 +51,7 @@ class SourceContextTests(unittest.TestCase):
 
         with patch.object(local_runtime, "open_request", side_effect=endpoint) as requests, \
              patch.object(wa, "preflight_product_pages", side_effect=lambda entries, *a, **k: [page(row["url"], row["name"]) for row in entries]), \
-             patch.object(wa, "_find_cheaper_options", return_value={}):
+             patch.object(wa, "find_similar_products", return_value={'offers': [], 'research': {'stop_reason': 'mocked bounded search', 'shortfall': 10}}):
             output = wa.run_local_research("", "model", "http://localhost:1235/v1", "60646", "10.5", "Chicago", "pipeline", source)
         return output, requests.call_count
 
@@ -160,7 +160,10 @@ class SourceContextTests(unittest.TestCase):
         answer = f"- [Acme Camera]({original}) — $1.00 -> $1.00 delivered\n  - Same product from another source: [Fresh]({fresh}) — $1.00 -> $1.00 delivered\n"
         evidence = wa.build_page_evidence(wa.extract_product_links(source), [page(original)], 0)
         with patch.object(wa, "fetch_product_page", side_effect=lambda url, zipcode: page(url, price=70) if url == fresh else self.fail("stale source option was fetched")), \
-             patch.object(wa, "_find_cheaper_options", return_value={}):
+             patch.object(wa, "find_similar_products", return_value={
+                 'offers': [{**page(fresh, name="Acme Camera red", price=70), 'quantity': 1,
+                             'delivered_estimate': wa.delivered_estimate(fresh, 70, 0)}],
+                 'research': {'stop_reason': 'mocked bounded search', 'shortfall': 9}}):
             output = wa.finalize_research_output(answer, source, evidence, 0, "")
         self.assertIn("$100.00 ->", output)
         self.assertIn("$70.00 ->", output)

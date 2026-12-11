@@ -38,6 +38,9 @@ class LocalBatchingReferenceTests(unittest.TestCase):
         self.no_network = patch.object(local_runtime, "open_request", side_effect=AssertionError("live request forbidden"))
         self.no_network.start()
         self.addCleanup(self.no_network.stop)
+        self.similar_guard = patch.object(wa, "find_similar_products", return_value={"offers": [], "research": {"stop_reason": "mocked bounded search", "shortfall": 10}})
+        self.similar_guard.start()
+        self.addCleanup(self.similar_guard.stop)
 
     def render_batch(self, *args, **kwargs):
         bound = RUN_SIGNATURE.bind(*args, **kwargs)
@@ -207,7 +210,7 @@ class LocalBatchingReferenceTests(unittest.TestCase):
 
         with patch.object(local_runtime, "open_request", side_effect=fake_endpoint) as endpoint, \
              patch.object(wa, "preflight_product_pages", side_effect=fake_pages) as preflight, \
-             patch.object(wa, "_find_cheaper_options", return_value={}) as cheaper, \
+             patch.object(wa, "find_similar_products", return_value={'offers': [], 'research': {'stop_reason': 'mocked bounded search', 'shortfall': 10}}) as similar, \
              patch.object(wa, "finalize_research_output", wraps=wa.finalize_research_output) as finalize, \
              patch.object(wa, "repair_options", wraps=wa.repair_options) as repair, \
              patch.object(wa, "sort_section_products", wraps=wa.sort_section_products) as sort, \
@@ -216,15 +219,12 @@ class LocalBatchingReferenceTests(unittest.TestCase):
         self.assertEqual(endpoint.call_count, 2)
         self.assertEqual(preflight.call_count, 2)
         self.assertEqual(finalize.call_count, 2)
-        # Validation may run before and after option discovery. Every pass must
-        # stay within its own batch; merge must not create a four-product pass.
-        repair_batches = {frozenset(call.kwargs["evidence_cache"])
-                          for call in repair.call_args_list}
-        self.assertEqual(repair_batches, {
-            frozenset(f"https://example.com/p/{i}" for i in (1, 2, 3)),
-            frozenset({"https://example.com/p/4"}),
-        })
-        self.assertEqual(cheaper.call_count, 4)
+        repair.assert_not_called()  # The active workflow is similar-product verification.
+        covered = {call.args[0] for call in similar.call_args_list}
+        self.assertEqual(covered, {f"https://example.com/p/{i}" for i in range(1, 5)})
+        for call in similar.call_args_list:
+            self.assertEqual(call.kwargs["original_evidence"]["url"], call.args[0])
+            self.assertEqual(call.kwargs["quantity"], 1)
         sort.assert_called_once()
         total.assert_called_once()
         self.assertEqual(len(wa.extract_product_links(output)), 4)

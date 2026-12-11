@@ -4,12 +4,22 @@ This is the active version-history document for Wishlist Researcher. It records
 each released version, the user-visible changes, and the research pipeline used
 by that version.
 
-- Current version: **2.1.4**
+- Current version: **2.2.0**
 - Current pipeline: [research_pipeline.md](research_pipeline.md)
 - Pipeline snapshots: [docs/pipelines](docs/pipelines)
 - Improvement recommendations: [RECOMMENDATIONS.md](RECOMMENDATIONS.md)
 
 ## Version history
+
+### v2.2.0 — 2026-12-10
+
+- Replace exact-match and single-alternative research with up to ten verified similar offers ranked by estimated delivered cost, while preserving price, quantity and section-total formatting.
+- Reject non-product pages, unavailable stock and unverified prices; explain when fewer than ten similar offers can be verified.
+- Track researched products and similar offers independently, with daily direct-page price checks, Telegram increase/decrease alerts, and searchable History with removal controls.
+- Move daily tracking controls into History and remove the Pipeline and Schedule tabs. Keep existing headless research commands compatible.
+
+**Pipeline snapshot:** [docs/pipelines/v2.2.0.md](docs/pipelines/v2.2.0.md)
+
 
 ### v2.1.4 — 2026-12-09
 

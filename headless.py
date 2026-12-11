@@ -10,6 +10,7 @@ publish to Joplin and ping Telegram.  Everything is logged to
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import sys
 from datetime import datetime
@@ -54,6 +55,8 @@ def build_parser() -> argparse.ArgumentParser:
         prog="WishlistResearcher",
         description="Run wishlist research without opening a window.",
     )
+    parser.add_argument("--track-history", action="store_true", help="check the saved History watchlist without AI")
+    parser.add_argument("--force", action="store_true", help="check tracked prices again today")
     parser.add_argument("--headless", action="store_true", help="required to run without the UI")
     parser.add_argument("--input", required=False, help="Markdown or link list to research")
     parser.add_argument("--out", help="output Markdown path (default: <input>-researched.md)")
@@ -90,7 +93,7 @@ def resolve_settings(args) -> dict:
         "zipcode": args.zipcode or settings.get("zipcode", "60646"),
         "tax": args.tax or settings.get("tax_rate", "10.5"),
         "location": args.location or settings.get("location", "Chicago, Illinois"),
-        "pipeline": settings.get("pipeline", app.DEFAULT_PIPELINE),
+        "pipeline": app.DEFAULT_PIPELINE,
         "local_base_url": settings.get("local_base_url", app.LOCAL_BASE_URL_DEFAULT),
         "local_api_key": settings.get("local_api_key", ""),
         "browser_enabled": bool(settings.get("browser_enabled", True)),
@@ -116,6 +119,17 @@ def output_path(args, source: Path) -> Path:
 
 def run(args) -> int:
     quiet = bool(args.quiet)
+    if getattr(args, "track_history", False):
+        import price_tracking
+        if args.check:
+            try:
+                print(json.dumps(price_tracking.inspect_status(), sort_keys=True))
+            except (OSError, AttributeError, ValueError):
+                pass
+            return 0
+        result = price_tracking.run_daily(force=bool(args.force))
+        log(result["status"], quiet=quiet)
+        return 1 if result["errors"] else 0
     config = resolve_settings(args)
     provider = config["provider"]
     settings = config["settings"]

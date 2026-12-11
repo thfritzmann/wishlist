@@ -58,10 +58,10 @@ jobs:
               environment.write(f"APP_VERSION={version}\n")
       - name: Build Windows portable executable
         if: runner.os == 'Windows'
-        run: pyinstaller --noconfirm --clean --onefile --windowed --name WishlistResearcherPortable --add-data "VERSION;." --add-data "research_pipeline.md;." --add-data "online_marketplace_library.md;." --collect-all selenium --hidden-import headless --hidden-import build_verification --hidden-import readiness_diagnostics wishlist_app.py
+        run: pyinstaller --noconfirm --clean --onefile --windowed --name WishlistResearcherPortable --add-data "VERSION;." --add-data "research_pipeline.md;." --add-data "online_marketplace_library.md;." --collect-all selenium --hidden-import headless --hidden-import price_tracking --hidden-import build_verification --hidden-import readiness_diagnostics wishlist_app.py
       - name: Build Windows app for installer
         if: runner.os == 'Windows'
-        run: pyinstaller --noconfirm --clean --onedir --windowed --name WishlistResearcher --add-data "VERSION;." --add-data "research_pipeline.md;." --add-data "online_marketplace_library.md;." --collect-all selenium --hidden-import headless --hidden-import build_verification --hidden-import readiness_diagnostics wishlist_app.py
+        run: pyinstaller --noconfirm --clean --onedir --windowed --name WishlistResearcher --add-data "VERSION;." --add-data "research_pipeline.md;." --add-data "online_marketplace_library.md;." --collect-all selenium --hidden-import headless --hidden-import price_tracking --hidden-import build_verification --hidden-import readiness_diagnostics wishlist_app.py
       - name: Verify both frozen Windows builds and generated browser fixture
         if: runner.os == 'Windows'
         shell: pwsh
@@ -76,6 +76,11 @@ jobs:
             if (-not $result.ok -or -not $result.frozen -or $result.version -ne $env:APP_VERSION) {
               throw "Invalid build verification report: $($builds[$index])"
             }
+            $env:WISHLIST_HISTORY_DB = Join-Path $env:RUNNER_TEMP "wishlist-tracking-check-$index.db"
+            if (Test-Path $env:WISHLIST_HISTORY_DB) { throw "Tracking smoke-test path is not isolated." }
+            $tracking = Start-Process -FilePath (Resolve-Path $builds[$index]) -ArgumentList @("--headless", "--track-history", "--check") -Wait -PassThru
+            if ($tracking.ExitCode -ne 0) { throw "Frozen daily-tracking CLI failed: $($builds[$index])" }
+            if (Test-Path $env:WISHLIST_HISTORY_DB) { throw "Read-only tracking check unexpectedly created a database." }
           }
       - name: Build Windows installer
         if: runner.os == 'Windows'
@@ -86,7 +91,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "Inno Setup compilation failed" }
       - name: Build Linux executable
         if: runner.os == 'Linux'
-        run: pyinstaller --noconfirm --clean --onefile --name WishlistResearcher --add-data "VERSION:." --add-data "research_pipeline.md:." --add-data "online_marketplace_library.md:." --collect-all selenium --hidden-import headless --hidden-import build_verification --hidden-import readiness_diagnostics wishlist_app.py
+        run: pyinstaller --noconfirm --clean --onefile --name WishlistResearcher --add-data "VERSION:." --add-data "research_pipeline.md:." --add-data "online_marketplace_library.md:." --collect-all selenium --hidden-import headless --hidden-import price_tracking --hidden-import build_verification --hidden-import readiness_diagnostics wishlist_app.py
       - name: Verify frozen Linux resources and imports
         if: runner.os == 'Linux'
         shell: python
@@ -102,6 +107,11 @@ jobs:
               raise SystemExit(completed.returncode)
           result = json.loads(report.read_text(encoding="utf-8"))
           assert result["ok"] and result["frozen"] and result["version"] == os.environ["APP_VERSION"], result
+          tracking_db = Path(os.environ["RUNNER_TEMP"]) / "wishlist-tracking-check.db"
+          assert not tracking_db.exists(), "Tracking smoke-test path is not isolated."
+          tracking_env = {**os.environ, "WISHLIST_HISTORY_DB": str(tracking_db)}
+          subprocess.run([str(Path("dist/WishlistResearcher").resolve()), "--headless", "--track-history", "--check"], env=tracking_env, check=True)
+          assert not tracking_db.exists(), "Read-only tracking check unexpectedly created a database."
       - name: Rename release binary
         shell: python
         env:

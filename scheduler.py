@@ -20,6 +20,62 @@ from pathlib import Path
 
 TASK_PREFIX = "WishlistResearcher-"
 WEEKDAY_NUMBERS = {"MON": 1, "TUE": 2, "WED": 3, "THU": 4, "FRI": 5, "SAT": 6, "SUN": 0}
+TRACKING_TASK_NAME = "WishlistResearcher-PriceTracking"
+
+
+def configure_tracking_task(exe, prefix_args, at='07:00', enabled=True):
+    """Direct executable action; never interpret user paths through cmd.exe."""
+    import tempfile
+    import xml.etree.ElementTree as ET
+    if not is_windows():
+        raise RuntimeError('Closed-app daily tracking requires Windows Task Scheduler.')
+    if not enabled:
+        if describe_task(TRACKING_TASK_NAME) is not None and not delete_task(TRACKING_TASK_NAME):
+            raise RuntimeError('The daily price task could not be disabled.')
+        return
+    if not re.fullmatch(r'(?:[01]\d|2[0-3]):[0-5]\d', str(at)):
+        raise ValueError('Use a 24-hour time such as 07:00.')
+    namespace = 'http://schemas.microsoft.com/windows/2004/02/mit/task'
+    ET.register_namespace('', namespace)
+    def child(parent, tag, value=None, **attrs):
+        node = ET.SubElement(parent, '{' + namespace + '}' + tag, attrs)
+        if value is not None:
+            node.text = str(value)
+        return node
+    root = ET.Element('{' + namespace + '}Task', {'version': '1.2'})
+    triggers = child(root, 'Triggers')
+    trigger = child(triggers, 'CalendarTrigger')
+    child(trigger, 'StartBoundary', datetime.now().strftime('%Y-%m-%dT') + at + ':00')
+    child(trigger, 'Enabled', 'true')
+    child(child(trigger, 'ScheduleByDay'), 'DaysInterval', 1)
+    principals = child(root, 'Principals')
+    principal = child(principals, 'Principal', id='Author')
+    user = os.environ.get('USERNAME', '')
+    domain = os.environ.get('USERDOMAIN', '')
+    if not user:
+        raise RuntimeError('The signed-in Windows user could not be determined.')
+    child(principal, 'UserId', domain + '\\' + user if domain else user)
+    child(principal, 'LogonType', 'InteractiveToken')
+    child(principal, 'RunLevel', 'LeastPrivilege')
+    options = child(root, 'Settings')
+    child(options, 'MultipleInstancesPolicy', 'IgnoreNew')
+    child(options, 'StartWhenAvailable', 'true')
+    child(options, 'DisallowStartIfOnBatteries', 'false')
+    child(options, 'StopIfGoingOnBatteries', 'false')
+    child(options, 'ExecutionTimeLimit', 'PT4H')
+    action = child(child(root, 'Actions', Context='Author'), 'Exec')
+    child(action, 'Command', str(exe))
+    child(action, 'Arguments', subprocess.list2cmdline([*map(str, prefix_args), '--headless', '--track-history']))
+    child(action, 'WorkingDirectory', str(Path(exe).parent))
+    fd, filename = tempfile.mkstemp(prefix='wishlist-daily-', suffix='.xml')
+    try:
+        with os.fdopen(fd, 'wb') as handle:
+            handle.write(ET.tostring(root, encoding='utf-16', xml_declaration=True))
+        result = _schtasks(['/Create', '/TN', TRACKING_TASK_NAME, '/XML', filename, '/F'])
+        if result.returncode:
+            raise RuntimeError('Windows could not register the daily price task: ' + (result.stderr or result.stdout or '')[:300])
+    finally:
+        Path(filename).unlink(missing_ok=True)
 
 
 def is_windows() -> bool:

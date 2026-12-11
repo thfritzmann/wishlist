@@ -25,6 +25,7 @@ MAX_SERIES_ROWS = 50_000
 KIND_ORIGINAL = "original"
 KIND_SAME = "same"
 KIND_ALTERNATIVE = "alternative"
+KIND_SIMILAR = "similar"
 
 _lock = threading.Lock()
 
@@ -78,6 +79,8 @@ def connect(path: Path | None = None) -> sqlite3.Connection:
     connection = sqlite3.connect(str(target), timeout=15)
     connection.row_factory = sqlite3.Row
     connection.executescript(SCHEMA)
+    import price_tracking
+    price_tracking.ensure_schema(connection)
     return connection
 
 
@@ -108,6 +111,8 @@ def record_run(
         )
         inserted = 0
         for point in usable:
+            import price_tracking
+            price_tracking.enroll(connection, point)
             delivered = _number(point.get("delivered_total"))
             item_price = _number(point.get("item_price"))
             cursor = connection.execute(
@@ -272,4 +277,6 @@ def clear(path: Path | None = None) -> None:
     with _lock, closing(connect(path)) as connection:
         connection.execute("DELETE FROM points")
         connection.execute("DELETE FROM runs")
+        connection.execute("UPDATE watched_products SET removed=1,revision=revision+1")
+        connection.execute("DELETE FROM tracking_events")
         connection.commit()

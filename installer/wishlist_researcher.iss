@@ -1,6 +1,6 @@
 ; Inno Setup script for the Wishlist Researcher Windows installer.
 ; Build from the repository root with:
-;   set APP_VERSION=2.1.4
+;   set APP_VERSION=2.2.0
 ;   iscc installer\wishlist_researcher.iss
 
 #define AppName "Wishlist Researcher"
@@ -54,3 +54,4 @@ Filename: "{app}\{#AppExeName}"; Flags: nowait; Check: WizardSilent
 
 [UninstallRun]
 Filename: "{cmd}"; Parameters: "/C taskkill /IM {#AppExeName} /F"; Flags: runhidden; RunOnceId: "KillApp"
+Filename: "{sys}\schtasks.exe"; Parameters: "/Delete /TN WishlistResearcher-PriceTracking /F"; Flags: runhidden; RunOnceId: "RemovePriceTracking"
