@@ -87,8 +87,8 @@ class OptionBudgetTests(unittest.TestCase):
 
         with a, b, c:
             tool, output, replay = run()
-        self.assertEqual(len(sources.searches), 4)
-        self.assertEqual(len(sources.pages), 29, 'One of the thirty candidate checks reuses the supplied original')
+        self.assertEqual(len(sources.searches), 6, 'Four similar searches plus two dedicated exact-product searches')
+        self.assertEqual(len(sources.pages), 36, 'Thirty alternative pages plus at most six exact-product pages')
         self.assertEqual(tool['research']['pages_used'], 30)
         self.assertTrue(replay['research']['cache_reused'])
         self.assertNotIn('Cheaper alternative', output)

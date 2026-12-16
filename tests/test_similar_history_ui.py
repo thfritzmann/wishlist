@@ -6,6 +6,7 @@ from unittest.mock import Mock, patch
 
 import wishlist_app as app
 import price_tracking
+import headless
 
 
 class Value:
@@ -96,7 +97,7 @@ class SimilarHistoryUITests(unittest.TestCase):
     def setUp(self):
         self.stack = ExitStack()
         self.addCleanup(self.stack.close)
-        for name in ("Frame", "LabelFrame", "Label", "Button", "Entry", "Checkbutton", "Combobox", "Notebook", "Panedwindow", "Scrollbar", "Treeview", "Style"):
+        for name in ("Frame", "LabelFrame", "Label", "Button", "Entry", "Checkbutton", "Combobox", "Notebook", "Panedwindow", "Scrollbar", "Treeview", "Style", "Progressbar"):
             self.stack.enter_context(patch.object(app.ttk, name, Widget))
         for name in ("StringVar", "BooleanVar"):
             self.stack.enter_context(patch.object(app.tk, name, Value))
@@ -118,18 +119,157 @@ class SimilarHistoryUITests(unittest.TestCase):
         DeferredThread.jobs = []
         self.ui = app.WishlistApp(Root())
 
+    def test_foreground_research_waits_for_discovery_completion(self):
+        self.ui.research_method_var.set(app.MODE_WEB)
+        self.ui.input_text.text = '- [Widget](https://example.com/products/widget)\n'
+        self.ui.discovery.running = True
+        self.ui.discovery.token = 1
+        self.ui.start_research()
+        self.assertTrue(self.ui.discovery.cancel.is_set())
+        self.assertFalse(self.ui.research_running)
+        self.assertEqual(DeferredThread.jobs, [])
+        self.ui._handle_queue_event(('discovery_done', 1, {'status': 'cancelled'}))
+        self.assertFalse(self.ui.research_running)
+        self.ui.discovery._tick()
+        self.assertTrue(self.ui.research_running)
+        self.assertEqual(len(DeferredThread.jobs), 1)
+
+    def test_phone_research_stays_queued_until_discovery_returns(self):
+        self.ui.discovery.running = True
+        self.ui.discovery.token = 2
+        job = self.ui.companion.hub.create_job({'kind': 'research', 'markdown': '- [Widget](https://example.com/products/widget)\n'})
+        self.ui._handle_queue_event(self.ui.bus.get_nowait())
+        self.assertTrue(self.ui.discovery.cancel.is_set())
+        self.assertEqual(self.ui.companion.hub.get_job(job['id'])['state'], 'queued')
+        self.assertEqual(DeferredThread.jobs, [])
+        self.ui._handle_queue_event(('discovery_done', 2, {'status': 'cancelled'}))
+        self.ui.discovery._tick()
+        self.assertEqual(self.ui.companion.hub.get_job(job['id'])['state'], 'running')
+        self.assertTrue(self.ui.research_running)
+        self.assertEqual(len(DeferredThread.jobs), 1)
+
+    def test_completed_daily_and_hourly_slots_do_not_interrupt_discovery(self):
+        self.ui.discovery.running = True
+        self.ui._last_daily_day = app.datetime.now().date().isoformat()
+        self.ui._last_hourly_slot = app.datetime.now(app.timezone.utc).strftime('%Y-%m-%dT%H')
+        self.ui._daily_tracking_tick()
+        self.ui._hourly_tracking_tick()
+        self.assertFalse(self.ui.discovery.cancel.is_set())
+        self.assertEqual(DeferredThread.jobs, [])
+        self.ui.check_prices_now()
+        self.assertTrue(self.ui.discovery.cancel.is_set())
+        self.assertIn('tracking-manual', self.ui.discovery.pending)
+        self.assertEqual(DeferredThread.jobs, [])
+
+    def test_daily_poll_waits_for_configured_time_before_pausing_discovery(self):
+        from datetime import datetime
+        self.ui.discovery.running = True
+        self.ui._last_daily_day = '2026-12-13'
+        self.ui.tracking_time_var.set('07:00')
+        with patch.object(app, 'datetime') as clock:
+            clock.now.return_value = datetime(2026, 12, 14, 6, 59)
+            self.ui._daily_tracking_tick()
+            self.assertFalse(self.ui.discovery.cancel.is_set())
+            clock.now.return_value = datetime(2026, 12, 14, 7, 0)
+            self.ui._daily_tracking_tick()
+        self.assertTrue(self.ui.discovery.cancel.is_set())
+        self.assertIn('tracking-daily', self.ui.discovery.pending)
+        self.assertEqual(DeferredThread.jobs, [])
+
+    def test_close_cancels_discovery_before_saving_or_destroying_widgets(self):
+        self.ui.discovery.running = True
+        def save():
+            self.assertTrue(self.ui._queue_shutdown)
+            self.assertTrue(self.ui.discovery.closed)
+            self.assertTrue(self.ui.discovery.cancel.is_set())
+        with patch.object(self.ui, '_save_preferences', side_effect=save), patch.object(self.ui.companion, 'stop') as stop:
+            self.ui.on_close()
+        stop.assert_called_once()
+        count = len(self.ui.root.timers)
+        self.ui._handle_queue_event(('discovery_done', self.ui.discovery.token, {'status': 'completed', 'added': 3}))
+        self.assertEqual(len(self.ui.root.timers), count)
+
     def test_actual_construction_has_three_tabs_no_deleted_widgets_and_daily_timers(self):
-        self.assertEqual(self.ui.notebook.tabs, ["Research", "Joplin", "History"])
+        self.assertEqual(self.ui.notebook.tabs, ["Research", "Joplin", "History", "iPhone"])
         self.assertFalse(hasattr(self.ui, "pipeline_text"))
         self.assertFalse(hasattr(self.ui, "pipeline_tab"))
         self.assertFalse(hasattr(self.ui, "schedule_tab"))
         callbacks = {(delay, callback.__name__) for delay, callback in self.ui.root.timers}
         self.assertIn((1500, "_initialize_daily_tracking"), callbacks)
         self.assertIn((60000, "_daily_tracking_tick"), callbacks)
+        self.assertIn((30000, "_hourly_tracking_tick"), callbacks)
         self.assertTrue(self.ui.tracking_enabled_var.get())
+        self.assertTrue(self.ui.tracking_hourly_var.get())
+        self.assertTrue(self.ui.telegram_daily_summary_var.get())
         self.assertEqual(self.ui.tracking_time_var.get(), "07:00")
         self.ui._save_preferences()
         self.assertNotIn("pipeline", self.save.call_args.args[0])
+        self.assertTrue(self.save.call_args.args[0]['tracking_hourly'])
+        self.assertTrue(self.save.call_args.args[0]['telegram_daily_summary'])
+
+    def test_both_progress_bars_reset_and_preserve_error_completion(self):
+        event = app.ProgressUpdate('Checking 1/3', stage='history', completed=1, total=3)
+        self.ui._handle_queue_event(('tracking_progress', event))
+        self.assertAlmostEqual(self.ui.tracking_progress.bar.options['value'], 100 / 3)
+        self.ui._handle_queue_event(('tracking_done', {'state': 'error', 'attempted': 1, 'status': 'Ownership lost'}, {}, None))
+        self.assertEqual(self.ui.tracking_progress.bar.options['value'], 0)
+        self.assertFalse(self.ui.tracking_progress.spinning)
+        self.ui._handle_queue_event(('agent_progress', 'Waiting for local model'))
+        self.assertTrue(self.ui.research_progress.spinning)
+        self.ui._handle_queue_event(('error', 'Fixture failure'))
+        self.assertFalse(self.ui.research_progress.spinning)
+        self.assertEqual(self.ui.research_progress.bar.options['value'], 0)
+
+    def test_phone_connection_stays_off_until_explicit_pairing_action(self):
+        self.assertIsNone(self.ui.companion.service)
+        self.assertIsNone(self.ui.companion.pairing)
+        self.assertIn('Off', self.ui.companion.status.get())
+        self.assertEqual(self.ui.companion.hub.status()['active_job'], None)
+
+    def test_phone_research_uses_local_worker_and_preserves_desktop_drafts(self):
+        source = '- [Camera](https://example.com/products/camera)'
+        self.ui.input_text.text = 'Unsaved desktop input'
+        self.ui.output_text.text = 'Unsaved desktop output'
+        self.ui.research_method_var.set(app.MODE_LOCAL)
+        self.ui.model_var.set('mellum-fixture')
+        self.ui.local_base_url_var.set('http://localhost:1235/v1')
+        job = self.ui.companion.hub.create_job({'kind': 'research', 'markdown': source})
+        self.ui._handle_queue_event(self.ui.bus.get_nowait())
+        self.assertTrue(self.ui.research_running)
+        def research(*args, **kwargs):
+            self.assertEqual(args[2], 'http://localhost:1235/v1')
+            self.assertEqual(args[7], source)
+            kwargs['progress'](app.ProgressUpdate('Checking 1/2', completed=1, total=2))
+            return 'Verified phone result'
+        with patch.object(app, 'run_local_research', side_effect=research), \
+             patch.object(app, 'validate_markdown', return_value=[]), \
+             patch.object(app, 'record_history', return_value={'points': 1}) as record, \
+             patch.object(self.ui, 'refresh_history'):
+            DeferredThread.jobs.pop()()
+            self.ui._handle_queue_event(self.ui.bus.get_nowait())
+            self.assertEqual(self.ui.companion.hub.get_job(job['id'])['progress']['completed'], 1)
+            self.ui._handle_queue_event(self.ui.bus.get_nowait())
+        self.assertEqual(record.call_args.args[1], source)
+        self.assertEqual(self.ui.companion.hub.get_job(job['id'])['state'], 'complete')
+        self.assertFalse(self.ui.research_running)
+        self.assertEqual(self.ui.input_text.text, 'Unsaved desktop input')
+        self.assertEqual(self.ui.output_text.text, 'Unsaved desktop output')
+
+    def test_phone_job_error_clears_busy_state_without_disclosing_exception(self):
+        source = 'https://example.com/products/camera'
+        self.ui.research_method_var.set(app.MODE_LOCAL)
+        self.ui.model_var.set('mellum-fixture')
+        job = self.ui.companion.hub.create_job({'kind': 'research', 'markdown': source})
+        self.ui._handle_queue_event(self.ui.bus.get_nowait())
+        with patch.object(app, 'run_local_research', side_effect=ValueError('PRIVATE SECRET')):
+            DeferredThread.jobs.pop()()
+        self.ui._handle_queue_event(self.ui.bus.get_nowait())
+        result = self.ui.companion.hub.get_job(job['id'])
+        self.assertEqual(result['state'], 'failed')
+        self.assertNotIn('PRIVATE', str(result))
+        self.assertFalse(self.ui.research_running)
+        self.assertFalse(self.ui.research_progress.spinning)
+        self.assertIsNone(self.ui.companion.active)
 
     def test_unpriced_product_is_visible_and_search_is_forwarded(self):
         row = {"key": "p1", "title": "Unpriced widget", "url": "https://example.com/p/1", "section": "Office", "latest_total": None, "change": None, "status": "Awaiting verified price"}
@@ -162,10 +302,16 @@ class SimilarHistoryUITests(unittest.TestCase):
             check.assert_not_called()
             self.assertTrue(self.ui.tracking_running)
             self.ui.zip_var.set("99999")
+            self.ui.tracking_hourly_var.set(False)
+            self.ui.telegram_daily_summary_var.set(False)
             DeferredThread.jobs.pop()()
         self.assertEqual(configure.call_args.args, (True, "07:00"))
         self.assertEqual(len(configure.call_args.kwargs["args"]), 1)
         self.assertEqual(check.call_args.kwargs["settings"]["zipcode"], "60646")
+        self.assertTrue(check.call_args.kwargs["settings"]["tracking_hourly"])
+        self.assertTrue(check.call_args.kwargs["settings"]["telegram_daily_summary"])
+        self.assertEqual(check.call_args.kwargs['mode'], 'daily')
+        self.assertIs(check.call_args.kwargs['catalog_stats'], app.catalog_stats)
         result = self.ui.bus.get_nowait()
         self.assertEqual(result[0], "tracking_done")
         with patch.object(self.ui, "refresh_history") as refresh:
@@ -185,6 +331,66 @@ class SimilarHistoryUITests(unittest.TestCase):
         self.ui.tracking_running = True
         self.ui.start_research()
         self.assertEqual(DeferredThread.jobs, [])
+
+    def test_hourly_poll_yields_to_research_and_respects_both_preferences(self):
+        for research, enabled, hourly in ((True, True, True), (False, False, True), (False, True, False)):
+            with self.subTest(research=research, enabled=enabled, hourly=hourly):
+                self.ui.research_running = research
+                self.ui.tracking_enabled_var.set(enabled)
+                self.ui.tracking_hourly_var.set(hourly)
+                self.ui._hourly_tracking_tick()
+                self.assertEqual(DeferredThread.jobs, [])
+                self.assertEqual(self.ui.root.timers[-1], (60000, self.ui._hourly_tracking_tick))
+        self.ui._queue_shutdown = True
+        timers = len(self.ui.root.timers)
+        self.ui._hourly_tracking_tick()
+        self.assertEqual(len(self.ui.root.timers), timers)
+
+    def test_hourly_worker_uses_backend_slot_check_without_registering_task(self):
+        with patch.object(price_tracking, 'configure') as configure, \
+             patch.object(price_tracking, 'run_daily', return_value={'status': 'Checked', 'attempted': 1}) as check:
+            self.ui._hourly_tracking_tick()
+            check.assert_not_called()
+            self.assertTrue(self.ui.tracking_progress.spinning)
+            self.assertIn('hourly', self.ui.tracking_progress.text.get())
+            DeferredThread.jobs.pop()()
+        configure.assert_not_called()
+        self.assertEqual(check.call_args.kwargs['mode'], 'hourly')
+        self.assertFalse(check.call_args.kwargs['force'])
+        self.assertEqual(self.ui.root.timers[-1], (60000, self.ui._hourly_tracking_tick))
+
+    def test_manual_check_ignores_invalid_daily_time_and_preserves_daily_schedule(self):
+        self.ui.tracking_time_var.set('not a time')
+        with patch.object(price_tracking, 'configure') as configure, \
+             patch.object(price_tracking, 'run_daily', return_value={'status': 'Checked', 'attempted': 1}) as check:
+            self.ui.check_prices_now()
+            check.assert_not_called()
+            DeferredThread.jobs.pop()()
+        configure.assert_not_called()
+        self.assertEqual(check.call_args.kwargs['mode'], 'manual')
+
+    def test_preferences_save_disabled_hourly_and_daily_summary(self):
+        self.ui.tracking_hourly_var.set(False)
+        self.ui.telegram_daily_summary_var.set(False)
+        self.ui._save_preferences()
+        saved = self.save.call_args.args[0]
+        self.assertFalse(saved['tracking_hourly'])
+        self.assertFalse(saved['telegram_daily_summary'])
+
+    def test_optional_catalog_callback_tolerates_missing_module(self):
+        with patch.dict('sys.modules', {'site_catalog': None}):
+            self.assertEqual(app.catalog_stats(), {})
+
+    def test_headless_daily_production_defaults_summary_without_saving_settings(self):
+        args = headless.build_parser().parse_args(['--headless', '--track-history'])
+        for saved, expected in (({}, True), ({'telegram_daily_summary': False}, False)):
+            with self.subTest(saved=saved), patch.object(app, 'load_settings', return_value=saved), \
+                 patch.object(price_tracking, 'run_daily', return_value={'status': 'Checked', 'errors': 0}) as check, \
+                 patch.object(headless, 'log'):
+                self.assertEqual(headless.run(args), 0)
+            self.assertEqual(check.call_args.kwargs['settings']['telegram_daily_summary'], expected)
+            self.assertIs(check.call_args.kwargs['catalog_stats'], app.catalog_stats)
+        self.save.assert_not_called()
 
     def test_research_uses_internal_pipeline_and_records_captured_delivery_context(self):
         self.ui.research_method_var.set(app.MODE_LOCAL)

@@ -51,6 +51,10 @@ def fake_app():
     ui.history_tree.get_children.return_value = []
     ui.history_chart = MagicMock()
     ui.history_rows = {'old': {'key': 'old'}}
+    ui.companion = MagicMock()
+    ui.companion.handle_event.return_value = False
+    ui.research_progress = MagicMock()
+    ui.tracking_progress = MagicMock()
     ui.research_button = MagicMock()
     ui.research_method_combo = MagicMock()
     ui.output_text = MagicMock()

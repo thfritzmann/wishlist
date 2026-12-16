@@ -1,4 +1,4 @@
-name: Build and publish desktop releases
+name: Build and publish releases
 
 on:
   push:
@@ -10,16 +10,41 @@ on:
         description: "Version to release, for example 0.6.0"
         required: true
         type: string
+      publish_release:
+        description: "Publish after successful builds (disable for release-candidate checks)"
+        required: false
+        type: boolean
+        default: true
+      expected_commit_sha:
+        description: "Expected source commit for guarded automated releases"
+        required: false
+        type: string
+        default: ""
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   RELEASE_TAG: ${{ inputs.version && format('v{0}', inputs.version) || github.ref_name }}
   RELEASE_VERSION: ${{ inputs.version || github.ref_name }}
 
 jobs:
+  source_guard:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Verify requested source commit
+        shell: python
+        env:
+          EXPECTED_COMMIT_SHA: ${{ inputs.expected_commit_sha }}
+        run: |
+          import os
+          import re
+          expected = os.environ.get("EXPECTED_COMMIT_SHA", "")
+          if expected and (not re.fullmatch(r"[0-9a-f]{40}", expected) or expected != os.environ["GITHUB_SHA"]):
+              raise SystemExit("Requested source commit differs from this workflow run; refusing to build or publish.")
+
   build:
+    needs: source_guard
     strategy:
       fail-fast: false
       matrix:
@@ -134,16 +159,56 @@ jobs:
           path: dist/WishlistResearcher-setup.exe
           if-no-files-found: error
 
+  iphone:
+    needs: source_guard
+    uses: ./.github/workflows/iphone.yml
+    permissions:
+      contents: read
+
   release:
-    needs: build
+    needs: [build, iphone]
+    if: github.event_name != 'workflow_dispatch' || inputs.publish_release
     runs-on: ubuntu-24.04
+    permissions:
+      contents: write
     steps:
       - uses: actions/download-artifact@v4
         with:
           path: release-assets
           merge-multiple: true
       - name: Generate checksums
-        run: cd release-assets && sha256sum WishlistResearcher-* > SHA256SUMS.txt
+        run: cd release-assets && sha256sum WishlistResearcher-* Wishlist-iPhone.ipa > SHA256SUMS.txt
+      - name: Create or verify release tag source
+        shell: python
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          import json
+          import os
+          import re
+          import subprocess
+
+          repo, tag, commit = (os.environ[name] for name in ("GITHUB_REPOSITORY", "RELEASE_TAG", "GITHUB_SHA"))
+          if not re.fullmatch(r"[0-9a-f]{40}", commit) or not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", tag):
+              raise SystemExit("Invalid release source or version.")
+          # Create-only is atomic: no existing tag is overwritten or forced.
+          created = subprocess.run(["gh", "api", "--method", "POST", f"repos/{repo}/git/refs",
+                                    "-f", f"ref=refs/tags/{tag}", "-f", f"sha={commit}"],
+                                   capture_output=True, text=True, timeout=30)
+          current = subprocess.run(["gh", "api", f"repos/{repo}/git/ref/tags/{tag}"],
+                                   check=True, capture_output=True, text=True, timeout=30)
+          obj = json.loads(current.stdout).get("object", {})
+          # Existing annotated tags are allowed only when their peeled commit matches.
+          for _ in range(8):
+              if obj.get("type") == "commit":
+                  break
+              if obj.get("type") != "tag" or not re.fullmatch(r"[0-9a-f]{40}", obj.get("sha", "")):
+                  raise SystemExit("Cannot verify release tag source.")
+              current = subprocess.run(["gh", "api", f"repos/{repo}/git/tags/{obj['sha']}"],
+                                       check=True, capture_output=True, text=True, timeout=30)
+              obj = json.loads(current.stdout).get("object", {})
+          if obj.get("type") != "commit" or obj.get("sha") != commit:
+              raise SystemExit("Release tag points to another source; refusing publication.")
       - name: Publish GitHub release
         env:
           GH_TOKEN: ${{ github.token }}

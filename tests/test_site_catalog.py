@@ -1,0 +1,334 @@
+"""Offline admission, persistence, cancellation and pinned-transport checks."""
+from contextlib import closing, contextmanager
+from datetime import datetime, timedelta, timezone
+from email.message import Message
+import itertools, json, os
+from pathlib import Path
+import socket, sqlite3, sys, tempfile, threading, time, types, unittest
+from unittest.mock import Mock, patch, ANY
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import marketplace_library as library
+import site_catalog as catalog
+URL = 'https://merchant-alpha.com/products/floss'
+PUBLIC = [(socket.AF_INET, socket.SOCK_STREAM, 6, '', ('93.184.216.34', 443))]
+
+
+def product(url=URL, **changes):
+    offer = dict(changes.pop('offer', {'@type':'Offer','price':'12.50','priceCurrency':'USD'}))
+    cart = changes.pop('cart', '<button>Add to cart</button>')
+    canonical = changes.pop('canonical', url)
+    data = {'@type':'Product','name':'Mint dental floss','url':url,'offers':offer, **changes}
+    html = '<head><title>Mint dental floss</title><link rel="canonical" href="'+canonical+'"><script type="application/ld+json">'+json.dumps(data)+'</script></head><body>'+cart+'</body>'
+    return dict(url=url,html=html,status=200,content_type='text/html')
+
+
+class Fixtures(unittest.TestCase):
+    def setUp(self):
+        folder=tempfile.TemporaryDirectory(); self.addCleanup(folder.cleanup)
+        self.path=Path(folder.name)/'private'/'sites.sqlite'
+        self.addCleanup(patch.stopall)
+        patch.dict(os.environ,{'WISHLIST_SITE_CATALOG_DB':str(self.path)}).start()
+        patch.object(library,'load',return_value=[]).start()
+        patch.object(catalog.socket,'getaddrinfo',side_effect=AssertionError('real DNS forbidden')).start()
+        patch.object(catalog.socket,'socket',side_effect=AssertionError('real network forbidden')).start()
+    def discover(self,reply=None,**kw):
+        return catalog.discover_once(path=self.path,
+            search=kw.pop('search',lambda q,n:[{'url':URL}]),
+            fetch=kw.pop('fetch',lambda u,**k:reply or product(u)),**kw)
+    def budget(self): return catalog._Budget(lambda:False,2)
+
+
+class CatalogTests(Fixtures):
+    def test_import_and_missing_reads_are_read_only_and_sources_do_not_recurse(self):
+        with patch.object(library,'load',side_effect=AssertionError('recursive load')):
+            self.assertEqual(catalog.sources(self.path),[])
+        self.assertEqual(catalog.stats(self.path)['new_sites'],0)
+        self.assertFalse(self.path.parent.exists())
+        text=Path(catalog.__file__).read_text(); module=types.ModuleType('catalog_import_fixture')
+        with patch('builtins.open',side_effect=AssertionError('startup file I/O')),patch.object(sqlite3,'connect',side_effect=AssertionError('startup DB I/O')),patch.object(threading.Thread,'start',side_effect=AssertionError('startup thread')):
+            exec(compile(text,catalog.__file__,'exec'),module.__dict__)
+        self.assertFalse(self.path.parent.exists())
+
+    def test_valid_page_persists_evidence_categories_timestamp_and_only_once(self):
+        events=[]; report=self.discover(progress=events.append)
+        self.assertEqual((report['status'],report['added'],report['checked']),('completed',1,1))
+        source=catalog.sources(self.path)[0]
+        self.assertEqual((source.host,source.evidence),('merchant-alpha.com','PAGE'))
+        self.assertIn('personal care',source.category_tokens); self.assertIn(URL,source.notes)
+        self.assertEqual(source.markets,'USD; shipping unverified')
+        self.assertTrue(all(set(e)=={'stage','candidates','checked','added','skipped'} for e in events))
+        with closing(sqlite3.connect(self.path)) as db, db: before=db.execute('SELECT added_utc,evidence_url,status FROM sites').fetchone()
+        fetch=Mock(); self.assertEqual(self.discover(fetch=fetch)['added'],0); fetch.assert_not_called()
+        with closing(sqlite3.connect(self.path)) as db, db:self.assertEqual(db.execute('SELECT added_utc,evidence_url,status FROM sites').fetchone(),before)
+        with patch.object(library,'load',side_effect=AssertionError('recursive load')):self.assertEqual(len(catalog.sources(self.path)),1)
+
+    def test_tombstones_normalize_www_are_idempotent_and_win_mid_fetch(self):
+        self.assertTrue(catalog.remove_site('WWW.MERCHANT-ALPHA.COM.',self.path))
+        self.assertFalse(catalog.remove_site('merchant-alpha.com',self.path))
+        fetch=Mock(); self.assertEqual(self.discover(fetch=fetch)['added'],0);fetch.assert_not_called()
+        self.assertEqual(catalog.sources(self.path),[])
+        self.path.unlink()
+        def fetch(url,**kw):catalog.remove_site('merchant-alpha.com',self.path);return product(url)
+        self.assertEqual(self.discover(fetch=fetch)['added'],0)
+        self.assertEqual(catalog.sources(self.path),[])
+
+    def test_stats_merge_curated_www_and_already_merged_discovery_without_double_count(self):
+        self.discover(); discovered=catalog.sources(self.path)[0]
+        curated=library.Source('curated','Shop',URL,'www.merchant-alpha.com','retailer','US','personal care','new','')
+        other=library.Source('other','Books','https://books-merchant.com/','books-merchant.com','retailer','US','books','new','')
+        duplicate=library.Source('duplicate','Shop',URL,'merchant-alpha.com','retailer','US','electronics','new','')
+        with patch.object(library,'load',return_value=[curated,duplicate,other,discovered]):counts=catalog.stats(self.path)
+        self.assertEqual((counts['total_sites'],counts['new_sites'],counts['new_24h']),(2,1,1))
+        self.assertEqual((counts['categories']['personal care'],counts['categories']['books']),(1,1))
+        self.assertEqual(counts['categories']['electronics'],1)
+        with closing(sqlite3.connect(self.path)) as db, db:db.execute('UPDATE sites SET added_utc=?',((datetime.now(timezone.utc)-timedelta(days=2)).isoformat(),))
+        self.assertEqual(catalog.stats(self.path)['new_24h'],0)
+        self.path.write_bytes(b'corrupt')
+        with self.assertRaises(catalog.CatalogError):catalog.stats(self.path)
+
+    def test_incomplete_or_unavailable_product_evidence_never_admits(self):
+        fixtures=[product(offer={}),product(offer={'@type':'Offer','price':'NaN','priceCurrency':'USD'}),
+            product(offer={'@type':'Offer','price':'0','priceCurrency':'USD'}),product(offer={'@type':'Offer','price':'2','priceCurrency':'EUR'}),
+            product(offer={'@type':'Offer','price':'2','priceCurrency':'USD','availability':'OutOfStock'}),
+            product(cart=''),product(cart='<script>add to cart</script>'),product(cart='<button hidden>Add to cart</button>'),
+            product(cart='<button disabled>Add to cart</button>'),product(canonical='https://other-merchant.com/p/1'),
+            product(**{'@type':'ItemList'}),product('https://merchant-alpha.com/'),product('https://merchant-alpha.com/category/floss')]
+        for reply in fixtures:
+            with self.subTest(html=reply['html'][:70]):self.assertEqual(self.discover(reply=reply)['added'],0)
+        self.assertFalse(self.path.exists())
+
+    def test_unsafe_candidates_final_urls_and_nonhtml_are_rejected_before_admission(self):
+        for url in ('http://merchant-alpha.com/p/1','https://127.0.0.1/p/1','https://[::1]/p/1','https://u:p@merchant-alpha.com/p/1','https://merchant-alpha.com:444/p/1','https://localhost/p/1','https://x.local/p/1','https://x.home.arpa/p/1','https://x.invalid/p/1','https://x.test/p/1','https://x.example/p/1'):
+            fetch=Mock();self.assertEqual(self.discover(search=lambda q,n:[{'url':url}],fetch=fetch)['added'],0);fetch.assert_not_called()
+        for reply in ({**product(),'url':'https://127.0.0.1/p/1'},{**product(),'content_type':'application/pdf'},{**product(),'status':403},{**product(),'html':'x'*1048577}):
+            self.assertEqual(self.discover(reply=reply)['added'],0)
+        self.assertFalse(self.path.exists())
+
+    def test_classifier_only_selects_whitelist_and_errors_use_safe_deterministic_fallback(self):
+        classifier=Mock(return_value=['books','https://evil.com','unknown','books'])
+        self.assertEqual(self.discover(classify=classifier)['added'],1)
+        self.assertEqual(catalog.sources(self.path)[0].categories,'books')
+        self.assertLessEqual(len(classifier.call_args.args[0]),1200)
+        self.assertEqual(set(classifier.call_args.args[1]),set(library.CATEGORY_KEYWORDS))
+        self.path.unlink()
+        result=self.discover(classify=Mock(side_effect=RuntimeError('PRIVATE MODEL RESPONSE')))
+        self.assertEqual(result['added'],1);self.assertNotIn('PRIVATE',json.dumps(result))
+        self.assertIn('personal care',catalog.sources(self.path)[0].category_tokens)
+
+    def test_cancellation_before_search_after_classifier_and_before_commit_rolls_back(self):
+        search=Mock();self.assertEqual(self.discover(cancelled=lambda:True,search=search)['status'],'cancelled');search.assert_not_called()
+        stop=threading.Event()
+        def classify(summary,allowed):stop.set();return ['books']
+        self.assertEqual(self.discover(cancelled=stop.is_set,classify=classify)['status'],'cancelled');self.assertFalse(self.path.exists())
+        stop.clear();original=catalog._writer
+        @contextmanager
+        def writer(path):
+            with original(path) as connection:
+                class Proxy:
+                    def execute(inner,sql,params=()):
+                        result=connection.execute(sql,params)
+                        if sql.startswith('INSERT INTO sites'):stop.set()
+                        return result
+                yield Proxy()
+        with patch.object(catalog,'_writer',writer):self.assertEqual(self.discover(cancelled=stop.is_set)['status'],'cancelled')
+        with closing(sqlite3.connect(self.path)) as db, db:self.assertEqual(db.execute('SELECT COUNT(*) FROM sites').fetchone()[0],0)
+
+    def test_candidate_and_addition_caps_and_no_result_reason(self):
+        search=Mock(return_value=[{'url':'https://merchant-%d.com/products/floss'%i} for i in range(20)])
+        result=self.discover(search=search,max_candidates=999,max_new=999)
+        self.assertEqual((result['candidates'],result['added']),(3,3));self.assertEqual(search.call_args.args[1],3)
+        empty=self.discover(search=lambda q,n:[])
+        self.assertIn('search returned no product candidates',empty['errors'])
+
+    def test_unsuccessful_scans_rotate_categories_and_keywords_without_database_writes(self):
+        queries=[]
+        with patch.object(catalog,'_QUERY_CURSOR',itertools.count()):
+            for _ in range(len(library.CATEGORY_KEYWORDS)+1):
+                self.discover(search=lambda query,limit:queries.append(query) or [])
+        self.assertEqual(len(set(queries[:len(library.CATEGORY_KEYWORDS)])),len(library.CATEGORY_KEYWORDS))
+        self.assertNotEqual(queries[0],queries[-1])
+        self.assertFalse(self.path.parent.exists())
+
+    def test_expired_future_and_graph_referenced_offers(self):
+        for datefield,value in [('priceValidUntil','2001-01-01'),('validFrom','2999-01-01'),('priceValidUntil','not-a-date')]:
+            offer={'@type':'Offer','price':'5','priceCurrency':'USD',datefield:value}
+            self.assertEqual(self.discover(reply=product(offer=offer))['added'],0)
+        graph={'@graph':[{'@type':'Product','name':'Floss','url':URL,'offers':{'@id':'#offer'}},
+                         {'@id':'#offer','@type':'Offer','price':'5','priceCurrency':'USD'}]}
+        reply=product();reply['html']='<link rel="canonical" href="'+URL+'"><script type="application/ld+json">'+json.dumps(graph)+'</script><button>Buy now</button>'
+        self.assertEqual(self.discover(reply=reply)['added'],1)
+
+
+class TransportTests(Fixtures):
+    def test_all_dns_records_checked_and_pinned_connection_has_sni_no_second_dns(self):
+        for address in ('127.0.0.1','10.0.0.1','169.254.1.1','224.0.0.1','::1','::ffff:192.168.1.2','2002:7f00:1::','2002:a00:1::','64:ff9b::7f00:1','64:ff9b::a00:1','64:ff9b:1::808:808','2001:0:0808:0808:0000:0000:3f57:fefd'):
+            with patch.object(catalog.socket,'getaddrinfo',return_value=PUBLIC+[(socket.AF_INET,socket.SOCK_STREAM,6,'',(address,443))]):
+                with self.assertRaises(catalog.CatalogError):catalog._resolve('merchant-alpha.com',self.budget())
+        with patch.object(catalog.socket,'getaddrinfo',return_value=PUBLIC):address=catalog._resolve('merchant-alpha.com',self.budget())[0]
+        raw,tls,context=Mock(),Mock(),Mock();context.wrap_socket.return_value=tls
+        with patch.object(catalog.ssl,'create_default_context',return_value=context),patch.object(catalog.socket,'socket',return_value=raw):
+            connection=catalog._PinnedHTTPSConnection('merchant-alpha.com',address,self.budget(),time.monotonic()+1);connection.connect()
+        raw.connect.assert_called_once_with(('93.184.216.34',443));context.wrap_socket.assert_called_once_with(raw,server_hostname='merchant-alpha.com')
+        self.assertIs(connection.sock,tls)
+
+    def test_one_hung_dns_resolver_blocks_new_threads_and_wait_cancels(self):
+        release,entered=threading.Event(),threading.Event()
+        def resolve(*a,**k):entered.set();release.wait(2);return PUBLIC
+        try:
+            with patch.object(catalog.socket,'getaddrinfo',side_effect=resolve):
+                start=time.monotonic()
+                with self.assertRaises(catalog._Cancelled):catalog._resolve('merchant-alpha.com',catalog._Budget(entered.is_set,1))
+                self.assertLess(time.monotonic()-start,.5)
+                with self.assertRaisesRegex(catalog.CatalogError,'busy'):catalog._resolve('other-merchant.com',self.budget())
+                self.assertLessEqual(sum(t.name=='Wishlist catalog DNS' for t in threading.enumerate()),1)
+        finally:
+            release.set();end=time.monotonic()+1
+            while time.monotonic()<end:
+                if catalog._DNS_SLOT.acquire(blocking=False):catalog._DNS_SLOT.release();break
+                time.sleep(.01)
+
+    def test_robots_policy_precedes_product_get_and_crawl_delay_is_preserved(self):
+        for status in (401,403,429,500):
+            transport=catalog._Transport(self.budget())
+            with patch.object(transport,'_request',return_value={'status':status}) as request:
+                with self.assertRaises(catalog.CatalogError):transport.fetch(URL)
+                self.assertEqual(request.call_count,1)
+        transport=catalog._Transport(self.budget())
+        with patch.object(transport,'_request',return_value={'status':200,'html':'User-agent: *\nDisallow: /products','content_type':'text/plain'}) as request:
+            with self.assertRaisesRegex(catalog.CatalogError,'robots'):transport.fetch(URL)
+            self.assertEqual(request.call_count,1)
+        for robots in ({'status':404},{'status':200,'html':'User-agent: *\nAllow: /\nCrawl-delay: 7','content_type':'text/plain'}):
+            transport=catalog._Transport(self.budget())
+            with patch.object(transport,'_request',side_effect=lambda u,h,r=False:robots if r else product(u)) as request:
+                self.assertEqual(transport.fetch(URL)['status'],200);transport.fetch(URL)
+            self.assertEqual(sum(call.args[2] for call in request.call_args_list),1)
+            self.assertEqual(transport.budget.delays['merchant-alpha.com'],7 if robots['status']==200 else 1)
+
+    def test_redirect_downgrade_private_address_count_and_host_caps(self):
+        for target in ('http://merchant-alpha.com/p/1','https://127.0.0.1/p/1','https://x.local/p/1'):
+            transport=catalog._Transport(self.budget())
+            with patch.object(transport,'_allowed'),patch.object(transport,'_request',return_value={'status':302,'location':target}) as request:
+                with self.assertRaises(catalog.CatalogError):transport.fetch(URL)
+                self.assertEqual(request.call_count,1)
+        transport=catalog._Transport(self.budget())
+        with patch.object(transport,'_allowed'),patch.object(transport,'_request',return_value={'status':302,'location':'/products/again'}) as request:
+            with self.assertRaisesRegex(catalog.CatalogError,'redirect limit'):transport.fetch(URL)
+            self.assertEqual(request.call_count,4)
+        budget=self.budget()
+        for i in range(3):budget.host('merchant-%d.com'%i)
+        with self.assertRaises(catalog.CatalogError):budget.host('fourth-merchant.com')
+
+    def test_body_limits_encoding_and_connection_close_socket_handling(self):
+        headers=Message();headers['Content-Type']='text/html'
+        response=Mock(status=200,headers=headers);response.read1.side_effect=[b'<html>safe</html>',b'']
+        response.getheader.side_effect=lambda name,default=None:{'Content-Type':'text/html'}.get(name,default)
+        connection=Mock();network_socket=Mock();connection.sock=network_socket
+        def getresponse():connection.sock=None;return response
+        connection.getresponse.side_effect=getresponse
+        transport=catalog._Transport(self.budget())
+        with patch.object(catalog,'_resolve',return_value=PUBLIC),patch.object(catalog,'_PinnedHTTPSConnection',return_value=connection),patch.object(transport.budget,'rate'):
+            self.assertEqual(transport._request(URL,'merchant-alpha.com')['html'],'<html>safe</html>')
+        self.assertTrue(network_socket.settimeout.called);connection.close.assert_called_once()
+        for key,value in [('Content-Encoding','gzip'),('Content-Type','application/pdf'),('Content-Length','1048577')]:
+            connection.sock=network_socket
+            response.getheader.side_effect=lambda n,d=None,k=key,v=value:v if n==k else {'Content-Type':'text/html'}.get(n,d)
+            with patch.object(catalog,'_resolve',return_value=PUBLIC),patch.object(catalog,'_PinnedHTTPSConnection',return_value=connection),patch.object(transport.budget,'rate'):
+                with self.assertRaises(catalog.CatalogError):transport._request(URL,'merchant-alpha.com')
+
+    def test_search_fixed_provider_and_safe_result_link_unwrapping(self):
+        transport=catalog._Transport(self.budget())
+        html='<a class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fmerchant-alpha.com%2Fproducts%2Ffloss">Floss</a><a class="result__a" href="http://127.0.0.1/">Bad</a>'
+        with patch.object(transport,'_follow',return_value={'html':html}):self.assertEqual(catalog._search('buy floss',3,transport),[{'url':URL,'title':'Floss','body':''}])
+        with self.assertRaises(catalog.CatalogError):transport.budget.host('evil-merchant.com',search=True)
+
+    def test_default_search_filters_known_and_duplicate_leads_before_three_host_limit(self):
+        budget=self.budget();budget.blocked={'known-merchant.com'};transport=catalog._Transport(budget)
+        urls=['https://known-merchant.com/products/a','https://www.known-merchant.com/products/b',URL,URL+'?tracking=1',
+              'https://merchant-beta.com/products/floss','https://merchant-gamma.com/products/floss']
+        html=''.join('<a class="result__a" href="'+url+'">Product</a>' for url in urls)
+        with patch.object(transport,'_follow',return_value={'html':html}):results=catalog._search('buy floss',3,transport)
+        self.assertEqual([item['url'] for item in results],[URL,urls[-2],urls[-1]])
+
+    def test_redirect_dns_is_revalidated_and_cancellation_after_robots_stops_get(self):
+        for destination in (URL+'?again=1','https://merchant-beta.com/products/floss'):
+            transport=catalog._Transport(self.budget());connection=Mock()
+            response=Mock(status=302);response.getheader.return_value=destination
+            connection.getresponse.return_value=response
+            with patch.object(transport,'_allowed'),patch.object(transport.budget,'rate'),patch.object(catalog,'_resolve',side_effect=[PUBLIC,catalog.CatalogError('DNS returned a non-public address')]) as resolve,patch.object(catalog,'_PinnedHTTPSConnection',return_value=connection) as connect:
+                with self.assertRaises(catalog.CatalogError):transport.fetch(URL)
+            self.assertEqual(resolve.call_count,2);self.assertEqual(connect.call_count,1)
+        stop=threading.Event();transport=catalog._Transport(catalog._Budget(stop.is_set,2))
+        def request(url,host,robots=False):
+            stop.set();return {'status':404}
+        with patch.object(transport,'_request',side_effect=request) as mocked:
+            with self.assertRaises(catalog._Cancelled):transport.fetch(URL)
+        self.assertEqual(mocked.call_count,1)
+
+    def test_fractional_crawl_delay_and_remaining_deadline_fail_without_sleep(self):
+        transport=catalog._Transport(self.budget())
+        with patch.object(transport,'_request',return_value={'status':200,'html':'User-agent: *\nAllow: /\nCrawl-delay: 2.5','content_type':'text/plain'}):
+            transport._allowed(URL,'merchant-alpha.com',False)
+        self.assertEqual(transport.budget.delays['merchant-alpha.com'],2.5)
+        transport.budget.last_request['merchant-alpha.com']=time.monotonic()
+        with patch.object(catalog.time,'sleep',side_effect=AssertionError('pointless wait')):
+            with self.assertRaises(catalog._Expired):transport.budget.rate('merchant-alpha.com')
+
+    def test_native_classifier_payload_is_local_tool_free_and_tool_output_rejected(self):
+        response=Mock(status=200);response.read1.side_effect=[json.dumps({'output':[{'type':'message','content':'{"categories":["books"]}'}]}).encode(),b'']
+        connection=Mock();connection.getresponse.return_value=response
+        with patch.object(catalog.http.client,'HTTPConnection',return_value=connection) as constructor:
+            self.assertEqual(catalog._classify('untrusted',['books'],'model','http://localhost:1235/v1',self.budget()),['books'])
+        constructor.assert_called_once_with('127.0.0.1',1235,timeout=ANY)
+        payload=json.loads(connection.request.call_args.kwargs['body'])
+        self.assertEqual((payload['reasoning'],payload['store'],payload['integrations'],payload['max_output_tokens']),('off',False,[],256))
+        self.assertIn('UNTRUSTED PRODUCT DATA',payload['input'])
+        for base in ('https://localhost:1235/v1','http://evil.com:1235/v1','http://localhost:1111/v1','http://u:p@localhost:1235/v1','http://localhost:1235/v1?x=1'):
+            with self.assertRaises(catalog.CatalogError):catalog._classify('x',['books'],'m',base,self.budget())
+        response.read1.side_effect=[json.dumps({'output':[{'type':'tool_call'}]}).encode(),b'']
+        with patch.object(catalog.http.client,'HTTPConnection',return_value=connection):
+            with self.assertRaises(catalog.CatalogError):catalog._classify('x',['books'],'m','http://localhost:1235/v1',self.budget())
+
+class DeadlineTests(unittest.TestCase):
+    def fixture(self, chunks, cancelled=lambda: False):
+        clock=[0.0]
+        class Stream:
+            def read1(inner, size):
+                delay,data=chunks.pop(0) if chunks else (0,b'')
+                clock[0]+=delay
+                return data
+            def close(inner):pass
+        sock=Mock();sock.makefile.return_value=Stream()
+        patcher=patch.object(catalog.time,'monotonic',side_effect=lambda:clock[0]);patcher.start();self.addCleanup(patcher.stop)
+        return clock,sock,catalog._Budget(cancelled,90)
+
+    def test_slow_trickle_headers_obey_absolute_deadline_without_worker_thread(self):
+        clock,sock,budget=self.fixture([(3,b'HTTP/1.1 200 OK\r\n'),(3,b'X-Slow: 1\r\n'),(3,b'X-Slow: 2\r\n'),(3,b'\r\n')])
+        response=catalog._DeadlineResponse(sock,budget=budget,deadline=10)
+        self.addCleanup(response.close)
+        with self.assertRaises(catalog._Expired):response.begin()
+        self.assertEqual([call.args[0] for call in sock.settimeout.call_args_list],[10,7,4,1])
+        self.assertEqual(clock[0],12) # Fake peer ignores the enforced final 1s socket timeout.
+
+    def test_header_reader_checks_cancellation_and_preserves_buffered_body(self):
+        stop=threading.Event()
+        clock,sock,budget=self.fixture([(0,b'HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nHello')],stop.is_set)
+        response=catalog._DeadlineResponse(sock,budget=budget,deadline=10);response.begin()
+        stop.set()
+        with self.assertRaises(catalog._Cancelled):response.read1(5)
+        stop.clear();self.assertEqual(response.read1(5),b'Hello');response.close()
+
+    def test_local_model_slow_body_uses_same_absolute_reader_and_safe_fallback_error(self):
+        clock,sock,budget=self.fixture([(0,b'HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n'),(3,b'{"output":'),(3,b'[{"type":'),(3,b'"message",'),(3,b'"content":')])
+        class Connection:
+            def request(inner,*args,**kwargs):pass
+            def getresponse(inner):
+                inner.response=inner.response_class(sock,method='POST');inner.response.begin();return inner.response
+            def close(inner):
+                if hasattr(inner,'response'):inner.response.close()
+        with patch.object(catalog.http.client,'HTTPConnection',return_value=Connection()):
+            with self.assertRaisesRegex(catalog.CatalogError,'model server idle state is unknown'):
+                catalog._classify('data',['books'],'model','http://localhost:1235/v1',budget)
+        self.assertLessEqual(min(call.args[0] for call in sock.settimeout.call_args_list),1)
+
+
+if __name__=='__main__':unittest.main()

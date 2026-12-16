@@ -28,10 +28,9 @@ DEFAULT_LIMITS = Limits()
 class RunState:
     pages: dict = field(default_factory=dict)
     originals: dict = field(default_factory=dict)
+    original_inputs: dict = field(default_factory=dict)
     options: dict = field(default_factory=dict)
-
     ambiguous_original_quantities: set = field(default_factory=set)
-
     progress: object = None
 
 

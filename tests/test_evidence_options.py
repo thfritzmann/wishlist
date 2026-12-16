@@ -123,11 +123,19 @@ class EvidenceOptionTests(unittest.TestCase):
         evidence = app.build_page_evidence([{'url': ORIGINAL, 'name': 'Acme Camera Red'}], [page()], 0)
         pages = {SAME: page(SAME, 70), ALT: page(ALT, 60, title='Other Camera', identifiers={'gtin13': '9999999999999'}, variants={})}
         text = f'- [W]({ORIGINAL}) — $100.00 -> $100.00 delivered\n  - Same product from another source: [S]({SAME}) — $1.00 -> $1.00 delivered\n  - Cheaper alternative: [A]({ALT}) — $1.00 -> $1.00 delivered\n'
+        def exact_only(*args, **kwargs):
+            self.assertIs(kwargs.get('exact_only'), True, 'Legacy two-category discovery must remain unused')
+            return {'same_product_options': [], 'checked_listings': 0,
+                    'research': {'stop_reason': 'offline fixture: exact match not verified'}}
         with patch.object(app, 'fetch_product_page', side_effect=lambda url, zipcode: pages[url]) as fetch, \
              patch.object(app, 'duckduckgo_search', return_value=[{'url': SAME, 'title': 'Acme Camera Red'}, {'url': ALT, 'title': 'Other Camera'}]), \
-             patch.object(app, '_find_cheaper_options', side_effect=AssertionError('Legacy two-category discovery is unused')):
+             patch.object(app, '_find_cheaper_options', side_effect=exact_only) as exact:
             result = app.finalize_research_output(text, f'- [W]({ORIGINAL})', evidence, 0, '')
         self.assertEqual(fetch.call_count, 2)
+        exact.assert_called_once()
+        self.assertIn('Same product elsewhere: Not verified', result)
+        self.assertNotIn('Same product from another source:', result)
+        self.assertNotIn('Cheaper alternative:', result)
         self.assertIn('$70.00 -> $70.00 delivered', result)
         self.assertIn('$60.00 -> $60.00 delivered', result)
         self.assertNotIn('$1.00 ->', result)

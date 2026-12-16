@@ -17,16 +17,20 @@ import urllib.request
 import webbrowser
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 import tkinter as tk
 import chart
+import companion_desktop
+from idle_discovery import IdleDiscovery
 import marketplace_library
 import notifications
 import option_research
 import price_history
+from research_progress import ProgressUpdate, ProgressView, report as report_progress
 import scheduler
+from similar_identity import is_original_product
 import wishlist_browser
 from web_research import (
     bing_shopping_search,
@@ -70,6 +74,13 @@ DEFAULT_PIPELINE = r"""# Wishlist research pipeline
 - Preserve headings, user notes, requested quantities and sections marked "need research". Never research or rewrite excluded sections.
 - Use the descriptive source label when an old reference page cannot identify the product category. Explain when the category is unknown.
 
+## Exact product elsewhere
+
+- For every in-scope product, seek the exact same product at another merchant as a separate result from alternatives. Verify a reliable global identifier or brand/manufacturer model and all stated variants, pack contents and quantities.
+- Prefer the lowest verified delivered estimate found. Retain a verified exact offer even when it is not cheaper, with a clear comparison label. Never substitute an original URL alias as a new source.
+- Keep a `Same product elsewhere:` result for every product. If identity, stock or price cannot be verified, state the specific reason and the bounded searches/listings checked. Do not claim that no other seller exists.
+- Exact discovery has a separate bounded allowance: two precise queries, six listing checks and up to sixty seconds. Reuse already checked merchant evidence.
+
 ## Similar-product research
 
 - The app independently seeks up to ten similar purchasable products per source reference. Brands and models may differ; exact GTIN sameness is not required.
@@ -77,13 +88,13 @@ DEFAULT_PIPELINE = r"""# Wishlist research pipeline
 - Only individual merchant product listings with a verified positive current USD price and confirmed in-stock status are choices. Exclude search/category pages, expired listings, inaccessible pages and ambiguous or unverified prices.
 - Preserve explicit user requirements for function, variants, minimum capacity/power, ingredients and certification. Omit candidates when a mandatory requirement cannot be established and explain the shortfall.
 - Personal-care products such as floss do not automatically require EWG certification. Require the exact official EWG record only when explicitly requested. Never invent certification.
-- Compare similar functions: a power bank is not a wall charger. Similar mode may include multipacks or the original item itself when suitable and verified.
+- Compare similar functions: a power bank is not a wall charger. Similar mode may include genuinely different multipacks or variants when suitable and verified. Exclude original listings, canonical aliases, and the same original products at other sellers from these ten alternatives; the exact result belongs in its separate category.
 - Seek ten within four logical queries, thirty candidate-page checks and a cooperative 180-second budget per reference. Personal-care searches target individual retailer product pages. Prioritize a verified readable source retailer while also checking other retailers. Reuse evidence only within the current run. Return fewer than ten when the evidence or budget cannot support ten; never pad the list.
 - A model drafts source entries from supplied evidence. The app validates and renders recommendations deterministically, so models need not generate ten links.
 
 ## Delivered totals and output
 
-- Keep the original top-level source entry. List up to ten numbered `Similar product N:` children beneath it, sorted by full estimated delivered totals.
+- Keep the original top-level source entry. Add its separate `Same product elsewhere:` result, then list up to ten numbered `Similar product N:` children beneath it, sorted by full estimated delivered totals.
 - Show each full listed item/pack price and estimated delivered total, including the supplied tax rate and a labeled shipping estimate.
 - Multiply the full listed pack price by the requested quantity of packs. Do not divide a multipack price into an invented per-unit price.
 - Add one `Similar-products search:` result with the verified count and factual shortfall explanation. Place generated results before preserved notes.
@@ -746,6 +757,16 @@ def save_settings(settings: dict) -> None:
     path.write_text(json.dumps(settings, indent=2), encoding="utf-8")
 
 
+def catalog_stats() -> dict:
+    """Read optional discovery totals only when a worker requests its report."""
+    try:
+        import site_catalog
+        result = site_catalog.stats()
+        return result if isinstance(result, dict) else {}
+    except Exception:
+        return {}
+
+
 def clean_url(url: str) -> str:
     return url.rstrip(".,;:)]}\"'")
 
@@ -906,7 +927,7 @@ def history_points(markdown: str, original: str = "", *, zipcode: str = '', tax_
                 continue
             points.append(
                 {
-                    "product_key": _similar_url_key(url) if kind == 'similar' else current_key,
+                    "product_key": _similar_url_key(url) if kind in {'similar', 'same'} else current_key,
                     "url": url,
                     "title": label or url,
                     "section": section,
@@ -1047,13 +1068,16 @@ def clean_model_markdown(text: str) -> str:
 def shipping_estimate(url: str, price_value: float) -> tuple[float, str]:
     """Return a clearly-labelled estimate of standard shipping for a retailer."""
     host = (urllib.parse.urlsplit(url).hostname or "").lower()
-    if host.endswith("target.com"):
+    source = marketplace_library.record_for_host(host)
+    if source is not None and marketplace_library.is_shipping_unverified(source):
+        return 5.99, "provisional $5.99 shipping estimate; delivery eligibility unverified"
+    if host == "target.com" or host.endswith(".target.com"):
         return (0.0, "free standard shipping on $35+") if price_value >= 35 else (5.99, "estimated $5.99 standard shipping")
-    if host.endswith("walmart.com"):
+    if host == "walmart.com" or host.endswith(".walmart.com"):
         return (0.0, "free shipping on $35+") if price_value >= 35 else (6.99, "estimated $6.99 shipping")
-    if host.endswith("amazon.com"):
+    if host == "amazon.com" or host.endswith(".amazon.com"):
         return (0.0, "free standard shipping on $25+") if price_value >= 25 else (6.99, "estimated $6.99 shipping (free with Prime or a $25+ order)")
-    if host.endswith("bhphotovideo.com"):
+    if host == "bhphotovideo.com" or host.endswith(".bhphotovideo.com"):
         return (0.0, "free shipping estimate") if price_value >= 49 else (4.95, "estimated $4.95 shipping")
     return (0.0, "free shipping estimate") if price_value >= 50 else (5.99, "estimated $5.99 shipping")
 
@@ -1774,6 +1798,46 @@ def _similar_offer_from_evidence(url: str, page: dict, reference: dict, tax_rate
             'kind': 'similar', 'source_url': reference.get('url', '')}, ''
 
 
+def _remember_similar_inputs(markdown: str, evidence=()) -> None:
+    """Register every in-scope parent before batching; never treat offers as inputs."""
+    state = option_research.current_run()
+    if state is None:
+        return
+    known = {row.get('url'): row for row in evidence}
+    for section in _l01_reference_document_sections(markdown):
+        if section['protected']:
+            continue
+        for block in _l01_reference_section_blocks(section['text'])[1]:
+            for entry in block['entries']:
+                url = entry['url']
+                state.original_inputs[url] = {**state.original_inputs.get(url, {}), **entry, **known.get(url, {}), 'url': url}
+
+
+def _similar_originals(source_url, original):
+    state = option_research.current_run()
+    rows = dict(state.original_inputs) if state is not None else {}
+    if state is not None:
+        for row in state.originals.values():
+            if row.get('url') in rows:
+                rows[row['url']] = {**rows[row['url']], **row}
+    rows[source_url] = {**rows.get(source_url, {}), **original, 'url': source_url}
+    return list(rows.values())
+
+
+def _exclude_original_offers(result, originals):
+    # Retain the full checked pool privately so later batch evidence can exclude
+    # another source product without losing otherwise eligible backfill offers.
+    candidates = result.get('_verified_candidates', result.get('offers', []))
+    allowed = [offer for offer in candidates if not is_original_product(offer, originals)]
+    excluded = len(candidates) - len(allowed)
+    result['offers'] = sorted(allowed, key=lambda row: row['delivered_estimate']['delivered_total'])[:SIMILAR_TARGET]
+    research = result['research']
+    if excluded:
+        research['rejections']['original product excluded'] = excluded
+    research['shortfall'] = max(0, SIMILAR_TARGET - len(result['offers']))
+    return result
+
+
 @option_research.within_run
 def find_similar_products(source_url: str, source_title: str = '', *, zipcode: str = '', tax_rate: float = 0,
                           quantity: int | None = None, original_evidence: dict | None = None,
@@ -1797,10 +1861,11 @@ def find_similar_products(source_url: str, source_title: str = '', *, zipcode: s
                                         {'title': _similar_search_title(str(value))}, allow_repackaging=True)), '')
     rules = _similar_constraints(canonical_title, constraints)
     key = ('similar', source_url, wanted, zipcode, float(tax_rate), title, json.dumps(rules, sort_keys=True))
+    originals = _similar_originals(source_url, original)
     if state is not None and key in state.options:
         result = copy.deepcopy(state.options[key])
         result['research']['cache_reused'] = True
-        return result
+        return _exclude_original_offers(result, originals)
     reference = {**original, 'url': source_url, 'title': title, 'quantity': wanted}
     research = {'target': SIMILAR_TARGET, 'query_limit': limits.queries, 'candidate_page_limit': limits.candidate_pages,
                 'seconds_limit': limits.seconds, 'queries_used': 0, 'pages_used': 0, 'rejections': {},
@@ -1819,7 +1884,7 @@ def find_similar_products(source_url: str, source_title: str = '', *, zipcode: s
             if re.search(r'\b' + re.escape(words) + r'\b', title, re.I):
                 category = 'dental floss' if words == 'floss' else words
                 break
-        leads = {source_url: title} if _option_discovery_product_url(source_url) else {}
+        leads = {}
         queries = _similar_search_queries(title, category)
         with option_research.network_budget(deadline, limits.request_seconds):
             for query in queries[:limits.queries]:
@@ -1828,7 +1893,8 @@ def find_similar_products(source_url: str, source_title: str = '', *, zipcode: s
                     break
                 research['queries_used'] += 1
                 if progress:
-                    progress(f"Finding similar products · search {research['queries_used']}/{limits.queries} · {title[:60]}")
+                    report_progress(progress, f"Finding similar products · search {research['queries_used']}/{min(len(queries), limits.queries)} · {title[:60]}",
+                                    stage="search", completed=research['queries_used'] - 1, total=min(len(queries), limits.queries))
                 try:
                     found = duckduckgo_search(query, limit=15)
                 except Exception:
@@ -1839,6 +1905,11 @@ def find_similar_products(source_url: str, source_title: str = '', *, zipcode: s
                     if _option_discovery_product_url(url):
                         leads.setdefault(url, str(lead.get('title') or ''))
             ordered = _similar_candidate_order(leads, category, source_url, original)
+            alternatives = [url for url in ordered if not is_original_product({'url': url}, originals)]
+            excluded = len(ordered) - len(alternatives)
+            if excluded:
+                research['rejections']['original listing excluded'] = excluded
+            ordered = alternatives
             research['candidate_count'] = len(ordered)
             unique = {}
             for url in ordered[:limits.candidate_pages]:
@@ -1846,6 +1917,8 @@ def find_similar_products(source_url: str, source_title: str = '', *, zipcode: s
                     research['stop_reason'] = 'time budget reached'
                     break
                 research['pages_used'] += 1
+                report_progress(progress, f"Checking similar listings · {research['pages_used']}/{min(len(ordered), limits.candidate_pages)} · {title[:60]}",
+                                stage="listings", completed=research['pages_used'] - 1, total=min(len(ordered), limits.candidate_pages))
                 page = original if url == source_url else _cached_evidence(url, zipcode, cache)
                 offer, reason = _similar_offer_from_evidence(url, page, reference, float(tax_rate), rules)
                 if offer:
@@ -1855,14 +1928,29 @@ def find_similar_products(source_url: str, source_title: str = '', *, zipcode: s
                         unique[identity] = offer
                 else:
                     research['rejections'][reason] = research['rejections'].get(reason, 0) + 1
+            report_progress(progress, f"Checked {research['pages_used']} similar listings · {title[:60]}",
+                            stage="listings", completed=research['pages_used'], total=min(len(ordered), limits.candidate_pages))
             if research['stop_reason'] == 'completed bounded search' and len(ordered) > limits.candidate_pages:
                 research['stop_reason'] = 'candidate page budget reached'
-            result['offers'] = sorted(unique.values(), key=lambda offer: offer['delivered_estimate']['delivered_total'])[:SIMILAR_TARGET]
+            result['_verified_candidates'] = list(unique.values())
+            _exclude_original_offers(result, originals)
     research['shortfall'] = max(0, SIMILAR_TARGET - len(result['offers']))
     research['completed'] = research['stop_reason'] == 'completed bounded search' and not research['search_errors']
     research['scope'] = '10 lowest verified delivered offers found; bounded search, not a global cheapest-price guarantee.'
     if state is not None:
         state.options[key] = copy.deepcopy(result)
+    return result
+
+
+def find_exact_product_elsewhere(row: dict, title: str, zipcode: str, tax_rate: float, progress=None) -> dict:
+    """Search another merchant using exact identity, with a separate finite budget."""
+    identity = _identity_fields(row)
+    if not _merchant_evidence(row) or not (identity.get('gtin') or identity.get('isbn') or
+                                         (row.get('brand') and (identity.get('model') or identity.get('mpn')))):
+        return {'same_product_options': [], 'checked_listings': 0, 'research': {
+            'queries_used': 0, 'stop_reason': 'verified original product identifiers are unavailable; an exact match cannot be proved'}}
+    result = _find_cheaper_options(str(row['url']), title, 0, False, 1, zipcode, tax_rate,
+                                  original_evidence=row, progress=progress, exact_only=True)
     return result
 
 
@@ -1880,8 +1968,12 @@ def render_similar_product_results(markdown: str, evidence: list[dict], zipcode:
                                    progress=None, *, source: str | None = None) -> str:
     """Replace model offers with app-verified choices, before source-owned notes."""
     state = option_research.current_run()
+    _remember_similar_inputs(source if source is not None else markdown, evidence)
     output = []
     source_rows, occurrences = {}, {}
+    product_total = sum(len(_l01_reference_section_blocks(section['text'])[1])
+                        for section in _l01_reference_document_sections(markdown) if not section['protected'])
+    product_done = 0
     if source is not None:
         for original_section in _l01_reference_document_sections(source):
             if original_section['protected']:
@@ -1925,16 +2017,34 @@ def render_similar_product_results(markdown: str, evidence: list[dict], zipcode:
             row = {**(row or {}), 'url': url, 'name': name, 'quantity': wanted}
             notes = [line for line in lines[1:] if not _explicit_option_item(line)
                      and not re.match(r'\s*[-*+]\s*(?:Similar-products search:\s*\d+/10 verified|Cheaper-price check:|'
-                                      r'(?:Same product elsewhere|Alternative product):\s*(?:The original is not|Search incomplete:|Search or page verification|No matching available offer))', line, re.I)]
+                                      r'(?:Same product elsewhere|Alternative product):\s*(?:Not verified|The original is not|Search incomplete:|Search or page verification|No matching available offer))', line, re.I)]
             if owned is not None:
                 notes = [line for line in notes if not line.strip() or line.strip() in owned]
+            report_progress(progress, f"Finding similar products · product {product_done + 1}/{product_total} · {name[:60]}",
+                            stage="products", completed=product_done, total=product_total)
             result = find_similar_products(url, name or str(row.get('name') or ''), zipcode=zipcode, tax_rate=tax_rate,
                                            quantity=wanted, original_evidence=row, constraints={'text': '\n'.join(notes)}, progress=progress)
             base = len(LIST_ITEM_RE.match(lines[0]).group(1)) if LIST_ITEM_RE.match(lines[0]) else 0
-            children = [_render_similar_offer(offer, index, ' ' * (base + 4))
-                        for index, offer in enumerate(result.get('offers', []), 1)]
+            exact = find_exact_product_elsewhere(row, name, zipcode, tax_rate, progress=progress)
+            product_done += 1
+            report_progress(progress, f"Exact and similar products checked · {product_done}/{product_total}",
+                            stage="products", completed=product_done, total=product_total)
+            same = exact.get('same_product_options') or []
+            if same:
+                same_line = _render_offer(same[0], 'same', tax_rate, ' ' * (base + 4)).replace(
+                    'Same product from another source:', 'Same product elsewhere:', 1)
+            else:
+                detail = exact.get('research', {})
+                reason = str(detail.get('stop_reason') or 'no verified exact offer found in the bounded search')
+                if reason == 'completed bounded search':
+                    reason = 'no available listing passed exact-product verification in the checked sources'
+                same_line = (' ' * (base + 4) + '- Same product elsewhere: Not verified — ' + reason
+                             + f"; {exact.get('checked_listings', 0)} listings checked in {detail.get('queries_used', 0)} searches.")
+            similar_lines = [_render_similar_offer(offer, index, ' ' * (base + 4))
+                             for index, offer in enumerate(result.get('offers', []), 1)]
+            children = [same_line, *similar_lines]
             research = result.get('research', {})
-            count = len(children)
+            count = len(similar_lines)
             detail = f'{count}/10 verified purchasable products; lowest verified delivered offers found in the bounded search.'
             if count < SIMILAR_TARGET:
                 stop = research.get('stop_reason')
@@ -2484,7 +2594,7 @@ def _purchase_query(title: str, identifier: str, *, route: tuple | None = None, 
 @option_research.within_run
 def _find_cheaper_options(product_url: str, product_title: str, original_total: float, personal_care: bool,
                           limit: int, zipcode: str, tax_rate: float, *, original_evidence: dict | None = None,
-                          evidence_cache: dict | None = None, progress=None) -> dict:
+                          evidence_cache: dict | None = None, progress=None, exact_only: bool = False) -> dict:
     """Attempt a small, explicit research budget without weakening offer evidence."""
     import copy
     import time
@@ -2501,7 +2611,7 @@ def _find_cheaper_options(product_url: str, product_title: str, original_total: 
     quantity = max(1, int(original.get("quantity") or 1))
     # Full URL (query parameters included) and quantity prevent variant reuse.
     # Model-supplied titles/totals/limits cannot restart an exhausted search.
-    key = (product_url, quantity, zipcode, tax_rate)
+    key = ("exact", product_url, quantity, zipcode, tax_rate) if exact_only else (product_url, quantity, zipcode, tax_rate)
     limit = max(1, min(5, int(limit)))
 
     def visible(result):
@@ -2532,6 +2642,8 @@ def _find_cheaper_options(product_url: str, product_title: str, original_total: 
     queries = [("same", _purchase_query(search_title, identifier), duckduckgo_search),
                ("same", search_title, duckduckgo_search),
                ("alternative", f'{title[:150]} compatible alternative buy price', duckduckgo_search)]
+    if exact_only:
+        queries = [entry for entry in queries if entry[0] == "same"]
     stopped = "completed bounded search"
     candidates = {}
     discovery_scores = {}
@@ -2547,7 +2659,7 @@ def _find_cheaper_options(product_url: str, product_title: str, original_total: 
                 break
             result["research"]["queries_used"] += 1
             if progress:
-                progress(f"Checking cheaper options · search {result['research']['queries_used']}/{limits.queries} · {title[:55]}")
+                report_progress(progress, f"Finding exact product elsewhere · search {result['research']['queries_used']}/{len(queries[:limits.queries])} · {title[:55]}", stage="exact_search", completed=result['research']['queries_used'] - 1, total=len(queries[:limits.queries])) if exact_only else progress(f"Checking offers · search {result['research']['queries_used']}/{limits.queries} · {title[:55]}")
             try:
                 found = search(query, limit=15)
             except Exception:
@@ -2557,7 +2669,8 @@ def _find_cheaper_options(product_url: str, product_title: str, original_total: 
                 result["research"]["empty_searches"] += 1
             for item in found:
                 url = str(item.get("url") or "")
-                if not urls_equivalent(url, product_url) and _option_discovery_product_url(url):
+                if (not urls_equivalent(url, product_url) and _option_discovery_product_url(url)
+                        and (not exact_only or _vendor_of(url) != _vendor_of(product_url))):
                     candidates.setdefault(url, set()).add(kind)
                     # SERP titles only prioritize limited page reads. They never
                     # establish merchant price, stock, identity, or suitability.
@@ -2597,6 +2710,15 @@ def _find_cheaper_options(product_url: str, product_title: str, original_total: 
             if not _merchant_evidence(page):
                 result["research"]["verification_failures"] += 1
             exact = _exact_product_match(original, page)
+            if exact_only:
+                actual = str(page.get('final_url') or page.get('url') or url)
+                if (not exact or not is_original_product({**page, 'url': actual}, [original])
+                        or _vendor_of(actual) == _vendor_of(product_url)
+                        or not _option_discovery_product_url(actual)):
+                    rejected = result['research']['rejections']
+                    rejected['exact identity at another merchant not established'] = rejected.get('exact identity at another merchant not established', 0) + 1
+                    continue
+                url = actual
             label = "same" if exact else "alternative"
             if label == "alternative" and "alternative" not in candidates[url]:
                 continue
@@ -3086,6 +3208,7 @@ def run_local_research(
 
     sections = _l01_reference_document_sections(markdown)
     state = option_research.current_run()
+    _remember_similar_inputs(markdown)
     quantities_by_url = {}
     for entry in extract_product_links(markdown):
         quantities_by_url.setdefault(entry["url"], set()).add(quantity_from_name(entry.get("name", "")))
@@ -3643,6 +3766,9 @@ class WishlistApp:
         self.telegram_notify_var = tk.BooleanVar(
             value=bool(self.settings.get("telegram_notify", True))
         )
+        self.telegram_daily_summary_var = tk.BooleanVar(
+            value=bool(self.settings.get("telegram_daily_summary", True))
+        )
         self.browser_enabled_var = tk.BooleanVar(
             value=bool(self.settings.get("browser_enabled", True))
         )
@@ -3676,14 +3802,23 @@ class WishlistApp:
             daily = {"enabled": True, "time": "07:00"}
         self.tracking_enabled_var = tk.BooleanVar(value=bool(daily.get("enabled", True)))
         self.tracking_time_var = tk.StringVar(value=str(daily.get("time") or "07:00"))
+        self.tracking_hourly_var = tk.BooleanVar(value=bool(self.settings.get("tracking_hourly", True)))
+        self.discovery_enabled_var = tk.BooleanVar(value=bool(self.settings.get("discovery_enabled", True)))
+        self.discovery_status_var = tk.StringVar(value="Categorized shopping-site discovery runs only while this app is open and idle.")
         self._configure_style()
         self._build_ui()
+        self.discovery = IdleDiscovery(self.root, self.bus, busy=self._discovery_busy,
+            snapshot=lambda: {"base_url": self.local_base_url_var.get().strip()},
+            enabled=lambda: bool(self.discovery_enabled_var.get()), status=self.discovery_status_var.set)
+        self.discovery.start()
         self.notebook.bind("<<NotebookTabChanged>>", self._on_notebook_tab_changed)
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
         self.root.after(180, self._poll_queue)
         self.root.after(1200, self._report_pending_update)
         self.root.after(1500, self._initialize_daily_tracking)
         self.root.after(60000, self._daily_tracking_tick)
+        # Offset these polls so the daily worker cannot win every minute.
+        self.root.after(30000, self._hourly_tracking_tick)
 
     def _configure_style(self) -> None:
         style = ttk.Style()
@@ -3691,15 +3826,33 @@ class WishlistApp:
             style.theme_use("clam")
         except tk.TclError:
             pass
-        style.configure("TFrame", background="#f4f6f8")
-        style.configure("Card.TFrame", background="#ffffff")
-        style.configure("TLabel", background="#f4f6f8", foreground="#202a35", font=("Segoe UI", 10))
-        style.configure("Card.TLabel", background="#ffffff", foreground="#202a35", font=("Segoe UI", 10))
-        style.configure("Title.TLabel", background="#f4f6f8", foreground="#142536", font=("Segoe UI", 20, "bold"))
-        style.configure("Sub.TLabel", background="#f4f6f8", foreground="#526273", font=("Segoe UI", 10))
-        style.configure("Accent.TButton", font=("Segoe UI", 10, "bold"), padding=(12, 8))
-        style.configure("TNotebook", background="#f4f6f8", borderwidth=0)
-        style.configure("TNotebook.Tab", padding=(14, 9), font=("Segoe UI", 10))
+        canvas, card, ink, muted, accent = "#f0f4f8", "#ffffff", "#182b44", "#526580", "#176cba"
+        self.root.configure(background=canvas)
+        style.configure(".", font=("Segoe UI", 10), foreground=ink)
+        style.configure("TFrame", background=canvas)
+        style.configure("Card.TFrame", background=card)
+        style.configure("TLabel", background=canvas, foreground=ink, padding=(0, 2))
+        style.configure("Card.TLabel", background=canvas, foreground=ink)
+        style.configure("Title.TLabel", background=canvas, foreground=ink, font=("Segoe UI", 23, "bold"))
+        style.configure("Sub.TLabel", background=canvas, foreground=muted, font=("Segoe UI", 10))
+        style.configure("TLabelframe", background=canvas, bordercolor="#d4dfeb", relief="solid")
+        style.configure("TLabelframe.Label", background=canvas, foreground=ink, font=("Segoe UI", 10, "bold"))
+        style.configure("TButton", padding=(12, 7), borderwidth=1, background=card, foreground=ink)
+        style.map("TButton", background=[("active", "#e3edf7")], foreground=[("disabled", "#7a8797")])
+        style.configure("Accent.TButton", font=("Segoe UI", 10, "bold"), padding=(16, 9), background=accent, foreground=card)
+        style.map("Accent.TButton", background=[("disabled", "#d4dfeb"), ("pressed", "#104e88"), ("active", "#145d9e")],
+                  foreground=[("disabled", muted), ("!disabled", card)])
+        style.configure("TEntry", padding=6, fieldbackground=card, bordercolor="#b8cadd")
+        style.configure("TCombobox", padding=5, fieldbackground=card)
+        style.configure("TCheckbutton", background=canvas, padding=(0, 3))
+        style.configure("TNotebook", background=canvas, borderwidth=0)
+        style.configure("TNotebook.Tab", padding=(18, 11), background="#e1e9f2", font=("Segoe UI", 10, "bold"))
+        style.map("TNotebook.Tab", background=[("selected", card)], foreground=[("selected", accent)])
+        style.configure("Treeview", rowheight=32, background=card, fieldbackground=card, borderwidth=0)
+        style.configure("Treeview.Heading", padding=(8, 10), background="#e1e9f2", font=("Segoe UI", 10, "bold"))
+        style.map("Treeview", background=[("selected", "#d9eafa")], foreground=[("selected", ink)])
+        style.configure("Accent.Horizontal.TProgressbar", background=accent, troughcolor="#dce6f0",
+                        borderwidth=0, lightcolor=accent, darkcolor=accent, thickness=9)
 
     def _build_ui(self) -> None:
         outer = ttk.Frame(self.root, padding=(20, 16, 20, 14))
@@ -3707,7 +3860,7 @@ class WishlistApp:
         header = ttk.Frame(outer)
         header.pack(fill="x", pady=(0, 12))
         ttk.Label(header, text="Wishlist Researcher", style="Title.TLabel").pack(anchor="w")
-        ttk.Label(header, text="Find similar products, review up to 10 verified offers, and track prices daily.", style="Sub.TLabel").pack(anchor="w", pady=(2, 0))
+        ttk.Label(header, text="Find an exact match, compare 10 alternatives, and track prices with Telegram alerts.", style="Sub.TLabel").pack(anchor="w", pady=(2, 0))
 
         self.notebook = ttk.Notebook(outer)
         self.notebook.pack(fill="both", expand=True)
@@ -3720,6 +3873,7 @@ class WishlistApp:
         self._build_research_tab()
         self._build_joplin_tab()
         self._build_history_tab()
+        self.companion = companion_desktop.DesktopCompanion(self)
         footer = ttk.Frame(outer)
         footer.pack(fill="x", pady=(12, 0))
         self.status_var = tk.StringVar(value=f"Ready · v{load_version()}")
@@ -3808,7 +3962,14 @@ class WishlistApp:
 
         self._update_provider_fields()
 
-        ttk.Label(self.research_tab, text="For each input, research finds up to 10 similar purchase offers and sorts the verified delivered totals. Fewer qualifying offers are reported as a shortfall.", style="Sub.TLabel", wraplength=1000).pack(anchor="w", pady=(0, 8))
+        discovery = ttk.Frame(settings)
+        discovery.pack(fill="x", pady=(7, 0))
+        ttk.Checkbutton(discovery, text="Discover categorized shopping sites while idle",
+                        variable=self.discovery_enabled_var, command=self._on_discovery_toggle).pack(side="left")
+        ttk.Label(discovery, textvariable=self.discovery_status_var, style="Sub.TLabel",
+                  wraplength=530).pack(side="left", padx=(10, 0))
+
+        ttk.Label(self.research_tab, text="For each input, find the same product elsewhere and up to 10 different alternatives, ranked by verified delivered estimates. Unverified matches and shortfalls are explained.", style="Sub.TLabel", wraplength=1000).pack(anchor="w", pady=(0, 8))
         pathrow = ttk.Frame(self.research_tab)
         pathrow.pack(fill="x", pady=(0, 8))
         ttk.Label(pathrow, text="Input links / Markdown").pack(side="left")
@@ -3830,7 +3991,7 @@ class WishlistApp:
 
         actions = ttk.Frame(self.research_tab)
         actions.pack(fill="x", pady=(10, 0))
-        self.research_button = ttk.Button(actions, text="Find similar products", style="Accent.TButton", command=self.start_research)
+        self.research_button = ttk.Button(actions, text="Research wishlist", style="Accent.TButton", command=self.start_research)
         self.research_button.pack(side="left")
         ttk.Button(actions, text="Clear output", command=self.clear_output).pack(side="left", padx=8)
         self.finalize_button = ttk.Button(actions, text="Treat reviewed output as final", command=self.mark_output_final, state="disabled")
@@ -3839,11 +4000,16 @@ class WishlistApp:
         self.export_button.pack(side="right")
         self.joplin_publish_button = ttk.Button(actions, text="Publish to Joplin", command=self.publish_to_joplin)
         self.joplin_publish_button.pack(side="right", padx=(8, 0))
+        self.research_progress = ProgressView(self.research_tab, "Ready to find similar products")
+        self.research_progress.pack(fill="x", pady=(10, 0))
 
     def _text_area(self, parent: ttk.Frame) -> tk.Text:
         frame = ttk.Frame(parent, style="Card.TFrame")
         frame.pack(fill="both", expand=True)
-        widget = tk.Text(frame, wrap="word", undo=True, font=("Consolas", 10), relief="flat", padx=10, pady=8)
+        widget = tk.Text(frame, wrap="word", undo=True, font=("Consolas", 10), relief="flat", padx=14, pady=12,
+                         background="#ffffff", foreground="#182b44", insertbackground="#176cba",
+                         selectbackground="#d9eafa", selectforeground="#182b44", highlightthickness=1,
+                         highlightbackground="#d4dfeb", highlightcolor="#176cba")
         scrollbar = ttk.Scrollbar(frame, orient="vertical", command=widget.yview)
         widget.configure(yscrollcommand=scrollbar.set)
         widget.pack(side="left", fill="both", expand=True)
@@ -3961,7 +4127,7 @@ class WishlistApp:
         ttk.Button(top, text="Remove selected", command=self.remove_selected_history).pack(side="right")
         ttk.Button(top, text="Refresh", command=self.refresh_history).pack(side="right", padx=8)
 
-        daily = ttk.LabelFrame(self.history_tab, text="Automatic daily tracking", padding=8)
+        daily = ttk.LabelFrame(self.history_tab, text="Automatic price tracking", padding=8)
         daily.pack(fill="x", pady=(0, 8))
         row = ttk.Frame(daily)
         row.pack(fill="x")
@@ -3971,14 +4137,19 @@ class WishlistApp:
         self.tracking_time_entry = ttk.Entry(row, textvariable=self.tracking_time_var, width=7)
         self.tracking_time_entry.pack(side="left")
         ttk.Label(row, text="local time").pack(side="left", padx=(4, 12))
-        self.tracking_save_button = ttk.Button(row, text="Save daily settings", command=self.save_daily_tracking)
+        self.tracking_save_button = ttk.Button(row, text="Save tracking settings", command=self.save_daily_tracking)
         self.tracking_save_button.pack(side="left")
         self.tracking_check_button = ttk.Button(row, text="Check now", command=self.check_prices_now)
         self.tracking_check_button.pack(side="right")
+        self.tracking_hourly_check = ttk.Checkbutton(daily, text="Also check hourly while this app is open",
+                                                    variable=self.tracking_hourly_var)
+        self.tracking_hourly_check.pack(anchor="w", pady=(5, 0))
         self.tracking_status_var = tk.StringVar(value="Daily tracking starts automatically for products added to History.")
         self.tracking_last_var = tk.StringVar(value="Last check: not yet checked")
         ttk.Label(daily, textvariable=self.tracking_status_var, style="Sub.TLabel", wraplength=920).pack(anchor="w", pady=(5, 0))
         ttk.Label(daily, textvariable=self.tracking_last_var, style="Sub.TLabel").pack(anchor="w")
+        self.tracking_progress = ProgressView(daily, "Ready to check History prices")
+        self.tracking_progress.pack(fill="x", pady=(8, 0))
 
         telegram = ttk.LabelFrame(self.history_tab, text="Telegram price alerts", padding=8)
         telegram.pack(fill="x", pady=(0, 8))
@@ -3994,7 +4165,9 @@ class WishlistApp:
         ttk.Label(chat_row, text="Chat ID", width=12).pack(side="left")
         ttk.Entry(chat_row, textvariable=self.telegram_chat_var, width=22).pack(side="left")
         ttk.Checkbutton(chat_row, text="Enable Telegram notifications", variable=self.telegram_notify_var).pack(side="left", padx=12)
-        ttk.Label(telegram, text="Daily checks alert on verified price increases and decreases. Configure your bot and an allowed recipient first.", style="Sub.TLabel", wraplength=920).pack(anchor="w", pady=(5, 0))
+        ttk.Checkbutton(telegram, text="Send a daily report with shopping-site totals and verified price changes",
+                        variable=self.telegram_daily_summary_var).pack(anchor="w", pady=(5, 0))
+        ttk.Label(telegram, text="Verified price drops alert as soon as they are checked. Daily reports include increases and decreases. Configure your bot and an allowed recipient first.", style="Sub.TLabel", wraplength=920).pack(anchor="w", pady=(5, 0))
 
         search = ttk.Frame(self.history_tab)
         search.pack(fill="x", pady=(0, 6))
@@ -4159,10 +4332,17 @@ class WishlistApp:
         self._update_provider_fields()
 
     def load_local_models(self) -> None:
+        if getattr(self, "_queue_shutdown", False):
+            return
+        if getattr(self, "local_models_loading", False):
+            return
         base_url = self.local_base_url_var.get().strip()
         if not base_url:
-            messagebox.showwarning("Local URL required", "Enter the local OpenAI-compatible base URL, such as http://localhost:1234/v1.")
+            messagebox.showwarning("Local URL required", "Enter the local OpenAI-compatible base URL, such as http://localhost:1235/v1.")
             return
+        if self._defer_discovery("models", self.load_local_models, priority=90):
+            return
+        self.local_models_loading = True
         self.local_models_button.configure(state="disabled")
         self.status_var.set("Loading local models…")
         api_key = self.api_key_var.get().strip()
@@ -4176,11 +4356,29 @@ class WishlistApp:
 
         threading.Thread(target=worker, daemon=True).start()
 
+    def _discovery_busy(self) -> bool:
+        return any(bool(getattr(self, name, False)) for name in
+                   ("research_running", "test_running", "tracking_running", "local_models_loading", "_queue_shutdown"))
+
+    def _defer_discovery(self, key, callback, *, priority=100) -> bool:
+        discovery = getattr(self, "discovery", None)
+        return bool(discovery and discovery.defer(key, callback, priority=priority))
+
+    def _on_discovery_toggle(self) -> None:
+        discovery = getattr(self, "discovery", None)
+        if discovery is not None:
+            discovery.changed()
+        self._save_preferences()
+
     def test_api_connection(self) -> None:
+        if getattr(self, "_queue_shutdown", False):
+            return
         if self.test_running:
             return
         if self.research_running or getattr(self, "tracking_running", False):
             messagebox.showinfo("Research in progress", "Wait for the current research run to finish before testing the connection.")
+            return
+        if self._defer_discovery("connection", self.test_api_connection, priority=90):
             return
         provider = self.research_method_var.get()
         if provider == MODE_WEB:
@@ -4194,7 +4392,7 @@ class WishlistApp:
         model = self.model_var.get().strip()
         base_url = self.local_base_url_var.get().strip()
         if provider == MODE_LOCAL and not base_url:
-            messagebox.showwarning("Local URL required", "Enter the local OpenAI-compatible base URL, such as http://localhost:1234/v1.")
+            messagebox.showwarning("Local URL required", "Enter the local OpenAI-compatible base URL, such as http://localhost:1235/v1.")
             return
         if provider == MODE_LOCAL and not model:
             messagebox.showwarning("Local model required", "Choose the model to test. Use List local models if needed.")
@@ -4648,6 +4846,9 @@ class WishlistApp:
             "joplin_versions": self.joplin_versions,
             "telegram_chat_id": self.telegram_chat_var.get().strip(),
             "telegram_notify": bool(self.telegram_notify_var.get()),
+            "telegram_daily_summary": bool(self.telegram_daily_summary_var.get()),
+            "tracking_hourly": bool(self.tracking_hourly_var.get()),
+            "discovery_enabled": bool(self.discovery_enabled_var.get()) if hasattr(self, "discovery_enabled_var") else self.settings.get("discovery_enabled", True),
             "browser_enabled": bool(self.browser_enabled_var.get()),
         })
         # The bot token belongs in the credential store, not in settings.json.
@@ -4684,10 +4885,14 @@ class WishlistApp:
         self.status_var.set(f"Loaded {path.name}")
 
     def start_research(self) -> None:
+        if getattr(self, "_queue_shutdown", False):
+            return
         if self.research_running:
             return
         if self.test_running or getattr(self, "tracking_running", False):
             messagebox.showinfo("Work in progress", "Wait for the connection test or daily price check to finish.")
+            return
+        if self._defer_discovery("research", self.start_research, priority=100):
             return
         markdown = self.input_text.get("1.0", "end-1c")
         self.last_input_markdown = markdown
@@ -4728,16 +4933,17 @@ class WishlistApp:
         location = self.location_var.get().strip()
         self._research_context = {"zipcode": zipcode, "tax_rate": rate, "source_name": self.document_path.name if self.document_path else ""}
         self.research_running = True
+        self.research_progress.update(ProgressUpdate("Preparing product research…", stage="preparing"))
         self.research_button.configure(state="disabled")
         self._save_preferences()
         if use_openai:
-            self.status_var.set(f"Finding up to 10 verified similar offers per product with OpenAI. This can take several minutes.")
+            self.status_var.set(f"Finding exact matches and up to 10 verified alternatives per product with OpenAI. This can take several minutes.")
         elif use_nvidia:
-            self.status_var.set(f"Finding up to 10 verified similar offers per product with NVIDIA and app web tools.")
+            self.status_var.set(f"Finding exact matches and up to 10 verified alternatives per product with NVIDIA and app web tools.")
         elif use_local:
-            self.status_var.set(f"Finding up to 10 verified similar offers per product with local model {model}.")
+            self.status_var.set(f"Finding exact matches and up to 10 verified alternatives per product with local model {model}.")
         else:
-            self.status_var.set("Finding up to 10 verified similar purchase offers per product using public sources; no AI model is called.")
+            self.status_var.set("Finding exact matches and up to 10 verified alternatives per product using public sources; no AI model is called.")
 
         def worker() -> None:
             try:
@@ -4922,6 +5128,9 @@ class WishlistApp:
                 try:
                     if self._handle_queue_event(item) is False:
                         self._queue_shutdown = True
+                        discovery = getattr(self, "discovery", None)
+                        if discovery is not None:
+                            discovery.close()
                         return
                 except Exception as exc:
                     # Isolate a failed optional display step from subsequent events.
@@ -4941,28 +5150,56 @@ class WishlistApp:
                     pass
 
     def on_close(self) -> None:
+        self._queue_shutdown = True
+        discovery = getattr(self, "discovery", None)
+        if discovery is not None:
+            discovery.close()
         self._save_preferences()
+        self.companion.stop()
         self.root.destroy()
 
     def _handle_queue_event(self, item):
+        discovery = getattr(self, "discovery", None)
+        if discovery is not None and discovery.handle_event(item):
+            return
+        if (item[0] == "phone_request" and not self._discovery_busy()
+                and self._defer_discovery("phone:" + str(item[1]["id"]),
+                    lambda: self._handle_queue_event(item), priority=100)):
+            return
+        companion = getattr(self, "companion", None)
+        if companion is not None and companion.handle_event(item):
+            return
         kind = item[0]
+        if kind == "tracking_progress":
+            self.tracking_progress.update(item[1])
+            self.tracking_status_var.set(str(item[1]))
+            return
         if kind == "tracking_done":
             _, summary, state, configuration = item
+            if getattr(self, "_tracking_mode", "") == "hourly" and (summary.get("state") == "error" or
+                    summary.get("skipped") and summary.get("status") != "Already checked this hour."):
+                self._last_hourly_slot = ""
             self._set_tracking_busy(False)
             self._refresh_tracking_status(state)
             detail = str(summary.get("status") or "Daily price check finished.")
             if configuration and configuration.get("status"):
                 detail += " · " + str(configuration["status"])
             self.tracking_status_var.set(detail)
+            state = summary.get("state") or ("skipped" if summary.get("skipped") or not summary.get("attempted") else "complete")
+            self.tracking_progress.finish(detail, state=state)
             self.refresh_history()
             return
         if kind == "tracking_error":
+            if getattr(self, "_tracking_mode", "") == "hourly":
+                self._last_hourly_slot = ""
             self._set_tracking_busy(False)
             self.tracking_status_var.set("Daily price tracking failed: " + item[1])
+            self.tracking_progress.finish("Price check failed · " + item[1], state="error")
             return
         if kind == "research_done":
             _, output, warnings, output_mode, method = item
             self.research_running = False
+            self.research_progress.finish("Similar-product research finished · review the verified offers and any shortfalls")
             self.research_button.configure(state="normal")
             self.output_text.delete("1.0", "end")
             self.output_text.insert("1.0", output)
@@ -5004,10 +5241,14 @@ class WishlistApp:
                     self.status_var.set(f"{provider_label} finished · original links preserved{detail}.")
         elif kind == "research_progress":
             _, done, total, name = item
-            self.status_var.set(f"Web search progress: {done}/{total} products · {name[:60]}")
+            self.status_var.set(str(name))
+            event = name if isinstance(name, ProgressUpdate) else ProgressUpdate(name, stage="products", completed=done, total=total)
+            self.research_progress.update(event)
         elif kind == "agent_progress":
-            self.status_var.set(item[1])
+            self.status_var.set(str(item[1]))
+            self.research_progress.update(item[1])
         elif kind == "local_models_loaded":
+            self.local_models_loading = False
             _, candidate, ids = item
             self.local_models_button.configure(state="normal")
             self.local_base_url_var.set(candidate)
@@ -5023,6 +5264,7 @@ class WishlistApp:
                     "The local server is reachable but returned no models. Load a model in LM Studio first.",
                 )
         elif kind == "local_models_error":
+            self.local_models_loading = False
             self.local_models_button.configure(state="normal")
             self.status_var.set("Could not load local models.")
             messagebox.showerror("Local models", item[1])
@@ -5113,6 +5355,7 @@ class WishlistApp:
         elif kind == "error":
             self.research_running = False
             self.research_button.configure(state="normal")
+            self.research_progress.finish("Research failed · " + item[1], state="error")
             self.status_var.set("Research failed.")
             messagebox.showerror("Research failed", item[1])
         elif kind == "update_none":
@@ -5203,6 +5446,7 @@ class WishlistApp:
 
         try:
             state = price_tracking.status() if state is None else state
+            self._last_daily_day = str(state.get("last_day") or "")
             day = str(state.get("last_day") or "not yet checked")
             self.tracking_last_var.set(f"Last daily check: {day}")
             self.tracking_status_var.set(str(state.get("status") or "Daily tracking is ready."))
@@ -5212,7 +5456,7 @@ class WishlistApp:
 
     def _set_tracking_busy(self, busy: bool) -> None:
         self.tracking_running = busy
-        for name in ("tracking_save_button", "tracking_check_button", "tracking_enabled_check", "tracking_time_entry"):
+        for name in ("tracking_save_button", "tracking_check_button", "tracking_enabled_check", "tracking_time_entry", "tracking_hourly_check"):
             widget = getattr(self, name, None)
             if widget:
                 widget.configure(state="disabled" if busy else "normal")
@@ -5220,32 +5464,49 @@ class WishlistApp:
             self.research_button.configure(state="disabled" if busy or self.research_running else "normal")
 
 
-    def _start_tracking_job(self, *, force=False, configure=False, quiet=False) -> None:
+    def _start_tracking_job(self, *, force=False, configure=False, quiet=False, mode="daily") -> None:
         import price_tracking
 
+        if getattr(self, "_queue_shutdown", False):
+            return
         if self.research_running or self.test_running or getattr(self, "tracking_running", False):
             if not quiet:
                 messagebox.showinfo("Work in progress", "Wait for the current research, connection test, or price check to finish.")
             return
+        if (mode == "hourly" and quiet and not force
+                and getattr(self, "_last_hourly_slot", "") == datetime.now(timezone.utc).strftime("%Y-%m-%dT%H")):
+            return
+        configure = bool(configure and mode == "daily")
         when = self.tracking_time_var.get().strip()
-        if not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", when):
+        if mode == "daily" and not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", when):
             if not quiet:
                 messagebox.showwarning("Check daily time", "Use a 24-hour local time such as 07:00.")
+            return
+        if self._defer_discovery("tracking-" + mode,
+                lambda: self._start_tracking_job(force=force, configure=configure, quiet=quiet, mode=mode),
+                priority=80 if mode == "manual" or configure else 70 if mode == "daily" else 60):
             return
         enabled = bool(self.tracking_enabled_var.get())
         snapshot = dict(self.settings)
         snapshot.update(zipcode=self.zip_var.get().strip(), tax_rate=self.tax_var.get().strip(),
                         browser_enabled=bool(self.browser_enabled_var.get()), telegram_chat_id=self.telegram_chat_var.get().strip(),
-                        telegram_notify=bool(self.telegram_notify_var.get()))
+                        telegram_notify=bool(self.telegram_notify_var.get()),
+                        telegram_daily_summary=bool(self.telegram_daily_summary_var.get()),
+                        tracking_hourly=bool(self.tracking_hourly_var.get()))
         executable = sys.executable
         prefix = [] if getattr(sys, "frozen", False) else [str(Path(__file__).resolve())]
         self._set_tracking_busy(True)
+        self._tracking_mode = mode
+        if mode == "hourly":
+            self._last_hourly_slot = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H")
+        self.tracking_progress.update(ProgressUpdate(f"Preparing {mode} History price check…", stage="history"))
         self.tracking_status_var.set("Saving daily tracking settings…" if configure else "Checking tracked product prices…")
 
         def worker():
             try:
                 configuration = price_tracking.configure(enabled, when, exe=executable, args=prefix) if configure else None
-                summary = price_tracking.run_daily(force=force, settings=snapshot)
+                summary = price_tracking.run_daily(force=force, settings=snapshot, mode=mode, catalog_stats=catalog_stats,
+                    progress=lambda event: self.bus.put(("tracking_progress", event)))
                 self.bus.put(("tracking_done", summary, price_tracking.status(), configuration))
             except Exception as exc:
                 self.bus.put(("tracking_error", str(exc)))
@@ -5254,6 +5515,8 @@ class WishlistApp:
 
 
     def _initialize_daily_tracking(self) -> None:
+        if getattr(self, "_queue_shutdown", False):
+            return
         if self.research_running or self.test_running or getattr(self, "tracking_running", False):
             self.root.after(60000, self._initialize_daily_tracking)
             return
@@ -5263,9 +5526,22 @@ class WishlistApp:
     def _daily_tracking_tick(self) -> None:
         if getattr(self, "_queue_shutdown", False):
             return
-        if bool(self.tracking_enabled_var.get()):
+        now = datetime.now()
+        when = self.tracking_time_var.get().strip()
+        if (bool(self.tracking_enabled_var.get()) and re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", when)
+                and now.strftime("%H:%M") >= when and getattr(self, "_last_daily_day", "") != now.date().isoformat()):
             self._start_tracking_job(quiet=True)
         self.root.after(60000, self._daily_tracking_tick)
+
+
+    def _hourly_tracking_tick(self) -> None:
+        if getattr(self, "_queue_shutdown", False):
+            return
+        if (self.tracking_enabled_var.get() and self.tracking_hourly_var.get()
+                and not self.research_running and not self.test_running and not self.tracking_running
+                and getattr(self, "_last_hourly_slot", "") != datetime.now(timezone.utc).strftime("%Y-%m-%dT%H")):
+            self._start_tracking_job(mode="hourly", quiet=True)
+        self.root.after(60000, self._hourly_tracking_tick)
 
 
     def save_daily_tracking(self) -> None:
@@ -5275,12 +5551,12 @@ class WishlistApp:
 
     def check_prices_now(self) -> None:
         self._save_preferences()
-        self._start_tracking_job(force=True)
+        self._start_tracking_job(mode="manual")
 
 
     def save_telegram_settings(self) -> None:
         self._save_preferences()
-        self.tracking_status_var.set("Telegram settings saved. Daily checks alert on verified increases and decreases.")
+        self.tracking_status_var.set("Telegram settings saved. Verified drops alert promptly; daily reports summarize price changes and shopping sites.")
 
 
 def create_app_mutex() -> None:

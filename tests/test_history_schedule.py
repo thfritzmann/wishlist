@@ -48,11 +48,24 @@ class PriceHistoryStoreTests(unittest.TestCase):
         ph.record_run(points, provider="local", path=self.tmp)
         ph.record_run(points, provider="local", path=self.tmp)
         rows = ph.products(path=self.tmp)
-        self.assertEqual(len(rows), 1)
-        self.assertEqual(rows[0]["observations"], 2)
-        series = ph.series(rows[0]["key"], path=self.tmp)
-        self.assertEqual(len(series), 2)
-        self.assertEqual(series[-1]["same"], 15.60)
+        self.assertEqual(len(rows), 2)
+        original_key, exact_key = points[0]['product_key'], points[1]['product_key']
+        self.assertNotEqual(original_key, exact_key)
+        self.assertEqual(points[1]['url'], 'https://www.walmart.com/ip/100000002')
+        self.assertEqual(exact_key, 'https://walmart.com/ip/100000002')
+        self.assertEqual({row['key'] for row in rows}, {original_key, exact_key})
+        self.assertTrue(all(row['observations'] == 2 for row in rows))
+        original_series = ph.series(original_key, path=self.tmp)
+        exact_series = ph.series(exact_key, path=self.tmp)
+        self.assertEqual((len(original_series), len(exact_series)), (2, 2))
+        for observation in original_series:
+            self.assertEqual(observation['total'], 17.03)
+            self.assertEqual(observation['alternative'], 14.90)
+            self.assertIsNone(observation['same'])
+        for observation in exact_series:
+            self.assertEqual(observation['same'], 15.60)
+            self.assertEqual(observation['total'], 15.60)
+            self.assertIsNone(observation['alternative'])
         self.assertEqual(ph.stats(path=self.tmp)["points"], 6)
 
     def test_duplicate_points_in_one_run_are_ignored(self):

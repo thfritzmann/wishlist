@@ -3,6 +3,7 @@ import json
 import contextlib
 import io
 import os
+import re
 from pathlib import Path
 import sys
 import tempfile
@@ -19,6 +20,20 @@ import wishlist_app as app
 
 
 class BuildVerificationTests(unittest.TestCase):
+    def test_release_waits_for_desktop_and_reusable_iphone_artifacts(self):
+        workflows = Path(__file__).resolve().parents[1] / '.github' / 'workflows'
+        release = (workflows / 'release.yml').read_text()
+        iphone = (workflows / 'iphone.yml').read_text()
+        gate = re.search(r'^  release:\n    needs: \[([^\]]+)\]', release, re.MULTILINE)
+        self.assertIsNotNone(gate)
+        self.assertEqual({job.strip() for job in gate.group(1).split(',')}, {'build', 'iphone'})
+        self.assertIn('uses: ./.github/workflows/iphone.yml', release)
+        self.assertIn('workflow_call:', iphone)
+        self.assertNotIn('action-gh-release', iphone)
+        self.assertNotIn('tags:', iphone)
+        self.assertIn('sha256sum WishlistResearcher-* Wishlist-iPhone.ipa', release)
+        self.assertIn('merge-multiple: true', release)
+
     def fixture(self, root):
         for name in checker.RESOURCES:
             (root / name).write_text("2.1.2" if name == "VERSION" else "fixture resource", encoding="utf-8")

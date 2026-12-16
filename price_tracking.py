@@ -14,6 +14,8 @@ from pathlib import Path
 import notifications
 import price_history as history
 import scheduler
+import telegram_format
+from research_progress import report as report_progress
 
 
 def ensure_schema(db):
@@ -65,9 +67,17 @@ def _money(value):
 
 
 def enroll(db, point):
-    if point.get('kind', 'original') not in {'original', 'similar'} or not point.get('url'):
+    kind = point.get('kind', 'original')
+    if kind not in {'original', 'similar', 'same'} or not point.get('url'):
+        return
+    if kind == 'same' and point.get('verification_state') != 'merchant':
         return
     key = str(point['product_key'])
+    if kind == 'same':
+        grouped = db.execute('SELECT url FROM watched_products WHERE product_key=?', (key,)).fetchone()
+        if grouped and grouped['url'] != point['url']:
+            # Legacy grouped history keys must not replace the original watch.
+            key = str(point['url'])
     old = db.execute("SELECT removed FROM watched_products WHERE product_key=?", (key,)).fetchone()
     if old and old['removed'] and not point.get('reenroll'):
         return
@@ -177,16 +187,117 @@ def inspect_status(path=None):
     return result
 
 
-def run_daily(force=False, path=None, settings=None, now=None, fetcher=None, sender=None):
+def _telegram_target(settings):
+    token = notifications.load_secret('telegram-bot-token')
+    chat = str(settings.get('telegram_chat_id') or '').strip()
+    return (token, chat) if token and chat in notifications.allowed_chat_ids() and settings.get('telegram_notify', True) else None
+
+
+def drain_notifications(path, settings, sender, summary, *, drops_only=False):
+    """Claim before delivery; uncertain sends must never be automatically retried."""
+    with closing(history.connect(path)) as db:
+        rows = db.execute("SELECT * FROM tracking_events WHERE state='pending'").fetchall()
+    if not rows:
+        return
+    target = _telegram_target(settings)
+    for pending in rows:
+        data = json.loads(pending['payload'])
+        if drops_only and not telegram_format.is_drop(data):
+            continue
+        with closing(history.connect(path)) as db:
+            db.execute('BEGIN IMMEDIATE')
+            row = db.execute("SELECT e.* FROM tracking_events e JOIN watched_products w ON w.product_key=e.product_key WHERE e.id=? AND e.state='pending' AND w.removed=0", (pending['id'],)).fetchone()
+            if row is None:
+                db.rollback()
+                continue
+            db.execute("UPDATE tracking_events SET state=? WHERE id=?", ('claimed' if target else 'skipped', row['id']))
+            db.commit()
+        if not target:
+            continue
+        try:
+            # Serialize removal against delivery as in the original daily checker.
+            with closing(history.connect(path)) as db:
+                db.execute('BEGIN IMMEDIATE')
+                if db.execute('SELECT 1 FROM watched_products WHERE product_key=? AND removed=0', (row['product_key'],)).fetchone():
+                    sender(*target, telegram_format.price_message(data))
+                    summary['notified'] += 1
+                    db.execute("UPDATE tracking_events SET state='sent' WHERE id=?", (row['id'],))
+                db.commit()
+        except Exception:
+            summary['errors'] += 1
+            with closing(history.connect(path)) as db, db:
+                db.execute("UPDATE tracking_events SET state='failed',error='Delivery failed or uncertain; not automatically resent' WHERE id=?", (row['id'],))
+
+
+def _record_counts(db, day, error, event):
+    for key in ('counts:' + day, 'digest_pending'):
+        counts = _get(db, key, {})
+        for name in ('checked', 'verified', 'unavailable', 'up', 'down'):
+            counts.setdefault(name, 0)
+        counts['checked'] += 1
+        counts['unavailable' if error else 'verified'] += 1
+        if event:
+            counts[telegram_format.direction(event).lower()] += 1
+            changes = counts.setdefault('changes', [])
+            if len(changes) < 50:
+                changes.append(event)
+        _put(db, key, counts)
+
+
+def _catalog_counts(callback):
+    try:
+        if callback is None:
+            import site_catalog
+            callback = site_catalog.stats
+        result = callback()
+        return result if isinstance(result, dict) else {}
+    except Exception:
+        return {}
+
+
+def _daily_digest(path, settings, sender, summary, day, catalog_stats):
+    if not settings.get('telegram_daily_summary', False):
+        return
+    target = _telegram_target(settings)
+    if not target:
+        return
+    catalog = _catalog_counts(catalog_stats)
+    key = 'digest:' + day
+    with closing(history.connect(path)) as db, db:
+        db.execute('BEGIN IMMEDIATE')
+        if _get(db, key):
+            return
+        counts = _get(db, 'digest_pending', {})
+        _put(db, key, {'state': 'claimed'})
+        _put(db, 'digest_pending', {})
+        # Increases appear in this report; drops already received direct alerts.
+        for row in db.execute("SELECT id,payload FROM tracking_events WHERE state='pending'").fetchall():
+            if telegram_format.direction(json.loads(row['payload'])) == 'UP':
+                db.execute("UPDATE tracking_events SET state='digest' WHERE id=?", (row['id'],))
+    try:
+        sender(*target, telegram_format.daily_message(day, counts, catalog))
+        summary['digest_sent'] = True
+        state = 'sent'
+    except Exception:
+        summary['errors'] += 1
+        state = 'failed'
+    with closing(history.connect(path)) as db, db:
+        _put(db, key, {'state': state})
+
+
+def run_daily(force=False, path=None, settings=None, now=None, fetcher=None, sender=None, progress=None, catalog_stats=None, *, mode='daily'):
     # Imports are lazy to keep the database layer independent from Tk startup.
     import wishlist_app as app
     from web_research import fetch_product_page, product_identity, normalize_product_url
+    if mode not in {'daily', 'hourly', 'manual'}:
+        raise ValueError('Tracking mode must be daily, hourly, or manual.')
     settings = dict(settings) if settings is not None else app.load_settings()
     app.wishlist_browser.set_enabled(bool(settings.get('browser_enabled', True)))
     now = now or datetime.now().astimezone()
     if now.tzinfo is None:
         now = now.astimezone()
     day, stamp = now.date().isoformat(), now.astimezone(timezone.utc).isoformat()
+    hour = now.astimezone(timezone.utc).strftime('%Y-%m-%dT%H')
     started = time.monotonic()
     owner = uuid.uuid4().hex
     summary = {'attempted': 0, 'changed': 0, 'errors': 0, 'notified': 0, 'skipped': False, 'status': ''}
@@ -197,23 +308,29 @@ def run_daily(force=False, path=None, settings=None, now=None, fetcher=None, sen
         reason = ''
         if lease and lease.get('until', '') > stamp:
             reason = 'A price check is already running.'
-        elif not force and not config['enabled']:
+        elif not force and mode != 'manual' and not config['enabled']:
             reason = 'Daily price tracking is disabled.'
-        elif not force and now.strftime('%H:%M') < config['time']:
+        elif not force and mode == 'daily' and now.strftime('%H:%M') < config['time']:
             reason = 'Waiting for the daily check time.'
-        elif not force and _get(db, 'last_day') == day:
+        elif not force and mode == 'daily' and _get(db, 'last_day') == day:
             reason = 'Already checked today.'
+        elif not force and mode == 'hourly' and _get(db, 'last_hourly_slot') == hour:
+            reason = 'Already checked this hour.'
         if reason:
             db.rollback()
+            report_progress(progress, reason, stage="history", completed=0, total=0, state="skipped")
             return {**summary, 'skipped': True, 'status': reason}
         _put(db, 'lease', {'owner': owner, 'until': (now.astimezone(timezone.utc) + timedelta(minutes=5)).isoformat()})
         db.commit()
     fetcher = fetcher or fetch_product_page
     sender = sender or notifications.send_message
     try:
-        for watch in list_tracked(path=path):
-            if not force and watch['last_check_day'] == day:
-                continue
+        watches = [watch for watch in list_tracked(path=path) if force or mode != 'daily' or watch['last_check_day'] != day]
+        watch_total = len(watches)
+        report_progress(progress, f"Checking History prices · 0/{watch_total}", stage="history", completed=0, total=watch_total)
+        for index, watch in enumerate(watches):
+            report_progress(progress, f"Checking History prices · {index + 1}/{watch_total} · {watch['title'][:70]}",
+                            stage="history", completed=index, total=watch_total)
             summary['attempted'] += 1
             page, error = {}, ''
             try:
@@ -245,15 +362,20 @@ def run_daily(force=False, path=None, settings=None, now=None, fetcher=None, sen
                 db.execute('BEGIN IMMEDIATE')
                 if _get(db, 'lease', {}).get('owner') != owner:
                     db.rollback()
+                    summary['state'] = 'error'
                     summary['status'] = 'Check ownership expired; retry safely.'
+                    report_progress(progress, summary['status'], stage="history", state="error")
                     return summary
                 _put(db, 'lease', {'owner': owner, 'until': (now.astimezone(timezone.utc) + timedelta(seconds=time.monotonic()-started, minutes=5)).isoformat()})
                 current = db.execute('SELECT * FROM watched_products WHERE product_key=? AND removed=0 AND revision=?', (watch['key'], watch['revision'])).fetchone()
                 if current is None:
                     db.commit()
+                    report_progress(progress, f"History prices checked · {index + 1}/{watch_total} (product removed)",
+                                    stage="history", completed=index + 1, total=watch_total)
                     continue
                 db.execute('UPDATE watched_products SET last_attempt=?,last_check_day=?,status=? WHERE product_key=?',
-                           (stamp, day, error or 'Verified original listing; delivered total is an estimate.', watch['key']))
+                           (stamp, day if mode == 'daily' else current['last_check_day'], error or 'Verified original listing; delivered total is an estimate.', watch['key']))
+                event = None
                 if not error:
                     prior_price, prior_total = watch['baseline_price'], watch['baseline_total']
                     changed = prior_price is not None and (abs(price-prior_price) >= .005 or (prior_total is not None and abs(total-prior_total) >= .005))
@@ -261,61 +383,38 @@ def run_daily(force=False, path=None, settings=None, now=None, fetcher=None, sen
                     db.execute('UPDATE watched_products SET baseline_price=?,baseline_total=?,currency=?,identity_json=?,last_seen=?,observations=observations+1,change=? WHERE product_key=?',
                                (price,total,'USD',json.dumps(identity),stamp,round(total-prior_total,2) if prior_total is not None else None,watch['key']))
                     run_id = 'tracking-' + owner
-                    db.execute('INSERT OR IGNORE INTO runs(id,captured_at,provider,source_name) VALUES(?,?,?,?)',(run_id,stamp,'Daily original-listing check','History watchlist'))
+                    db.execute('INSERT OR IGNORE INTO runs(id,captured_at,provider,source_name) VALUES(?,?,?,?)',(run_id,stamp,mode.title() + ' original-listing check','History watchlist'))
                     db.execute('INSERT OR IGNORE INTO points(run_id,captured_at,product_key,url,title,section,kind,vendor,item_price,delivered_total,currency) VALUES(?,?,?,?,?,?,?,?,?,?,?)',
                                (run_id,stamp,watch['key'],watch['url'],watch['title'],watch['section'],'original','',price,total,'USD'))
                     if changed:
                         event = {'title': watch['title'], 'url': watch['url'], 'old_price': prior_price, 'price': price,
-                                 'old_total': prior_total, 'total': total, 'quantity': watch['quantity']}
+                                 'old_total': prior_total, 'total': total, 'quantity': watch['quantity'],
+                                 'verified_at': (now.astimezone(timezone.utc) + timedelta(seconds=time.monotonic()-started)).isoformat(),
+                                 'stock': str(page.get('availability') or 'verified available')}
                         if settings.get('telegram_notify', True):
                             db.execute('INSERT INTO tracking_events(id,product_key,payload) VALUES(?,?,?)',(uuid.uuid4().hex,watch['key'],json.dumps(event)))
                         summary['changed'] += 1
+                _record_counts(db, day, error, event)
                 db.commit()
-        # Claim before sending: at most once across crashes/restarts. Unknown delivery
-        # after a transport timeout remains visible rather than risking duplicates.
-        token = notifications.load_secret('telegram-bot-token')
-        chat = str(settings.get('telegram_chat_id') or '').strip()
-        if token and chat and chat in notifications.allowed_chat_ids() and settings.get('telegram_notify', True):
-            with closing(history.connect(path)) as db:
-                ids = [r[0] for r in db.execute("SELECT id FROM tracking_events WHERE state='pending'")]
-            for event_id in ids:
-                with closing(history.connect(path)) as db:
-                    db.execute('BEGIN IMMEDIATE')
-                    row = db.execute("SELECT e.* FROM tracking_events e JOIN watched_products w ON w.product_key=e.product_key WHERE e.id=? AND e.state='pending' AND w.removed=0", (event_id,)).fetchone()
-                    if row is None:
-                        db.rollback()
-                        continue
-                    db.execute("UPDATE tracking_events SET state='claimed' WHERE id=?", (event_id,))
-                    db.commit()
-                data = json.loads(row['payload'])
-                delta = data['price'] - data['old_price']
-                direction = 'UP' if delta > 0 else 'DOWN' if delta < 0 else ('UP' if data['total'] > data['old_total'] else 'DOWN')
-                message = (f"Price {direction}: {data['title']}\nVerified item: ${data['old_price']:,.2f} -> ${data['price']:,.2f}\n"
-                           f"Delivered estimate ({data['quantity']} unit(s)): ${data['old_total']:,.2f} -> ${data['total']:,.2f}\n{data['url']}")
-                try:
-                    # Hold a short write transaction during send to serialize removal.
-                    with closing(history.connect(path)) as db:
-                        db.execute('BEGIN IMMEDIATE')
-                        active = db.execute('SELECT 1 FROM watched_products WHERE product_key=? AND removed=0',(row['product_key'],)).fetchone()
-                        if active:
-                            sender(token, chat, message)
-                            summary['notified'] += 1
-                            db.execute("UPDATE tracking_events SET state='sent' WHERE id=?",(event_id,))
-                        db.commit()
-                except Exception:
-                    summary['errors'] += 1
-                    with closing(history.connect(path)) as db:
-                        db.execute("UPDATE tracking_events SET state='failed',error='Delivery failed or uncertain; not automatically resent' WHERE id=?",(event_id,))
-                        db.commit()
-        else:
-            with closing(history.connect(path)) as db:
-                db.execute("UPDATE tracking_events SET state='skipped',error='Telegram disabled or not configured' WHERE state='pending'")
-                db.commit()
+            drain_notifications(path, settings, sender, summary, drops_only=True)
+            report_progress(progress, f"History prices checked · {index + 1}/{watch_total} · {summary['errors']} unavailable",
+                            stage="history", completed=index + 1, total=watch_total)
+        report_progress(progress, "Finishing price checks and Telegram updates…", stage="notifications")
+        drain_notifications(path, settings, sender, summary,
+                            drops_only=bool(settings.get('telegram_daily_summary', False)))
+        if mode == 'daily':
+            _daily_digest(path, settings, sender, summary, day, catalog_stats)
         summary['status'] = f"Checked {summary['attempted']}; {summary['changed']} changed; {summary['notified']} Telegram alerts; {summary['errors']} errors."
+        if summary.get('digest_sent'):
+            summary['status'] += ' Daily report sent.'
         with closing(history.connect(path)) as db:
-            _put(db, 'last_day', day)
+            if mode == 'daily':
+                _put(db, 'last_day', day)
+            elif mode == 'hourly':
+                _put(db, 'last_hourly_slot', hour)
             _put(db, 'last_summary', summary)
             db.commit()
+        report_progress(progress, summary['status'], stage="history", completed=watch_total, total=watch_total, state="complete")
         return summary
     finally:
         with closing(history.connect(path)) as db:

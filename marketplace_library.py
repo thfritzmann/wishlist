@@ -207,8 +207,33 @@ def _fallback_sources() -> list[Source]:
     ]
 
 
+def _merge_discovered(curated: list[Source]) -> list[Source]:
+    """Merge optional, read-only discovery outside the curated cache and lock."""
+    try:
+        import site_catalog
+        discovered = list(site_catalog.sources())
+    except Exception:
+        discovered = []
+    merged: list[Source] = []
+    seen: set[str] = set()
+    for source in [*curated, *discovered]:
+        if not isinstance(source, Source) or not isinstance(source.host, str):
+            continue
+        host = source.host.strip().lower().rstrip('.')
+        if host.startswith('www.'):
+            host = host[4:]
+        try:
+            host = host.encode('idna').decode('ascii')
+        except UnicodeError:
+            continue
+        if host and host not in seen:
+            seen.add(host)
+            merged.append(source)
+    return merged
+
+
 def load(force: bool = False) -> list[Source]:
-    """Return the parsed library, re-reading it when the file changes."""
+    """Return curated plus current discovered hosts, preferring curated records."""
     path = library_path()
     try:
         stat = path.stat()
@@ -216,8 +241,9 @@ def load(force: bool = False) -> list[Source]:
     except OSError:
         signature = (str(path), 0, 0)
     with _LOCK:
-        if not force and _CACHE["signature"] == signature and _CACHE["sources"]:
-            return list(_CACHE["sources"])  # type: ignore[arg-type]
+        cached = list(_CACHE["sources"]) if not force and _CACHE["signature"] == signature and _CACHE["sources"] else None
+    if cached is not None:
+        return _merge_discovered(cached)
     sources: list[Source] = []
     text = ""
     if signature[1]:
@@ -231,12 +257,11 @@ def load(force: bool = False) -> list[Source]:
         text = ""
     with _LOCK:
         _CACHE.update({"signature": signature, "sources": tuple(sources), "text": text})
-    return sources
+    return _merge_discovered(sources)
 
 
 def stats() -> dict[str, object]:
-    load()
-    sources = list(_CACHE["sources"])  # type: ignore[arg-type]
+    sources = load()
     by_type: dict[str, int] = {}
     for source in sources:
         by_type[source.type] = by_type.get(source.type, 0) + 1
@@ -322,6 +347,11 @@ CORE_NEW_HOSTS: tuple[str, ...] = (
     "poshmark.com",
 )
 
+
+def is_shipping_unverified(source: Source) -> bool:
+    """USD product evidence is a research lead, not proof of US delivery."""
+    return source.evidence.upper() == "PAGE" and source.markets.lower().strip() == "usd; shipping unverified"
+
 CORE_USED_HOSTS: tuple[str, ...] = (
     "ebay.com",
     "backmarket.com",
@@ -351,7 +381,7 @@ def rank_sources(
         return []
     wanted_types = _CONDITION_TYPES.get(condition, _CONDITION_TYPES["any"])
     categories = infer_categories(product_title)
-    pool = [source for source in sources if _is_domestic(source)] if require_domestic else list(sources)
+    pool = [source for source in sources if _is_domestic(source) or is_shipping_unverified(source)] if require_domestic else list(sources)
     if not pool:
         pool = list(sources)
     pool = [source for source in pool if source.evidence.upper() != "CANDIDATE" and source.host]
@@ -398,10 +428,20 @@ def rank_sources(
             score -= 1.0
         scored.append((score, source))
     scored.sort(key=lambda pair: (-pair[0], pair[1].name.lower()))
+    discoveries = [source for _, source in scored if is_shipping_unverified(source)
+                   and categories & set(source.category_tokens)]
+    # Keep known/core retailers first while allowing one category-matching new
+    # merchant lead. Its delivery uncertainty remains in Source.markets.
+    reserve = discoveries[:1] if limit > 3 else []
     for _, source in scored:
-        if len(picked) >= limit:
+        if is_shipping_unverified(source):
+            continue
+        if len(picked) >= limit - len(reserve):
             break
         take(source)
+    for source in reserve:
+        if len(picked) < limit:
+            take(source)
     return picked[:limit]
 
 

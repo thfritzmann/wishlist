@@ -4,12 +4,24 @@ This is the active version-history document for Wishlist Researcher. It records
 each released version, the user-visible changes, and the research pipeline used
 by that version.
 
-- Current version: **2.2.0**
+- Current version: **2.3.0**
 - Current pipeline: [research_pipeline.md](research_pipeline.md)
 - Pipeline snapshots: [docs/pipelines](docs/pipelines)
 - Improvement recommendations: [RECOMMENDATIONS.md](RECOMMENDATIONS.md)
 
 ## Version history
+
+### v2.3.0 — 2026-12-14
+
+- Find a separately verified seller of the exact product alongside up to ten genuinely different alternatives; exclude original listing aliases and matching original products from alternatives.
+- Add real research and History progress indicators and refresh the desktop interface.
+- Discover and categorize screened shopping websites while the app is open and idle, yielding to foreground research and price checks.
+- Check tracked prices hourly while open, preserve the independent daily Windows check, and send prompt verified-drop alerts with original/new prices, delivered estimates and direct product links.
+- Send daily price-change and shopping-site-count summaries, with unavailable counts labeled honestly.
+- Add an optional paired iPhone companion with shared History, research, progress and offline reading. The connection starts only when enabled in the desktop app; SideStore handles signing the device IPA.
+- Require successful desktop and iPhone builds before publication; support a build-only release-candidate check.
+
+**Pipeline snapshot:** [docs/pipelines/v2.3.0.md](docs/pipelines/v2.3.0.md)
 
 ### v2.2.0 — 2026-12-10
 

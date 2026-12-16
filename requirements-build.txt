@@ -2,3 +2,5 @@ pyinstaller>=6.0
 selenium>=4.20
 webdriver-manager>=4.0
 keyring>=24.0
+
+cryptography>=46,<52

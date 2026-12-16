@@ -106,14 +106,14 @@ class SimilarProductsTests(unittest.TestCase):
             self.assertEqual([offer['title'] for offer in constrained['offers']], [pages[0]['title']])
             self.assertEqual(self.find(constraints={'text': 'Must be USDA Organic certified'})['offers'], [])
 
-    def test_original_can_be_a_choice_and_variant_urls_remain_distinct(self):
+    def test_original_is_excluded_and_variant_urls_remain_distinct(self):
         original = floss(1, url=SOURCE)
         pages = [floss(2, url='https://merchant.example/products/floss?variant=red'),
                  floss(3, url='https://merchant.example/products/floss?variant=blue')]
         with self.sources(pages)[0], self.sources(pages)[1]:
             result = app.find_similar_products(SOURCE, 'Dental floss', original_evidence=original)
-        self.assertEqual(len(result['offers']), 3)
-        self.assertIn(SOURCE, [offer['url'] for offer in result['offers']])
+        self.assertEqual(len(result['offers']), 2)
+        self.assertNotIn(SOURCE, [offer['url'] for offer in result['offers']])
 
     def test_trusted_gtin_deduplicates_sellers_but_not_distinct_packs_or_variants(self):
         base = floss(1, 9, identifiers={'gtin12': '194644227531'})
@@ -131,6 +131,52 @@ class SimilarProductsTests(unittest.TestCase):
         local_skus = [floss(7, identifiers={'sku': 'SAME-LOCAL'}), floss(8, identifiers={'sku': 'SAME-LOCAL'})]
         with self.sources(local_skus)[0], self.sources(local_skus)[1]:
             self.assertEqual(len(self.find()['offers']), 2, 'A retailer-local SKU never proves global equivalence')
+
+    def test_other_source_urls_are_excluded_before_page_limit(self):
+        originals = [floss(i, url=f'https://merchant.example/products/original-{i}') for i in range(6)]
+        alternative = floss(10)
+        source = ''.join(f"- [{row['title']}]({row['url']})\n" for row in originals)
+        @option_research.within_run
+        def run():
+            app._remember_similar_inputs(source)
+            return app.find_similar_products(originals[0]['url'], 'Dental floss', original_evidence=originals[0])
+        with patch.object(app, 'SIMILAR_LIMITS', option_research.Limits(queries=4, candidate_pages=1, seconds=180)), \
+             patch.object(app, 'duckduckgo_search', return_value=[dict(url=p['url'], title=p['title']) for p in originals + [alternative]]), \
+             patch.object(app, '_similar_candidate_order', side_effect=lambda leads, *args: list(leads)), \
+             patch.object(app, 'fetch_product_page', return_value=alternative) as fetch:
+            result = run()
+        self.assertEqual([row['url'] for row in result['offers']], [alternative['url']])
+        fetch.assert_called_once_with(alternative['url'], '')
+        self.assertEqual(result['research']['candidate_count'], 1)
+        self.assertEqual(result['research']['rejections']['original listing excluded'], 6)
+
+    def test_enriched_original_identity_filters_cached_pool_and_backfills(self):
+        pages = [floss(i, identifiers={'gtin12': '194644227531'} if i == 0 else {}) for i in range(11)]
+        original_two = 'https://reference.example/products/another-original'
+        @option_research.within_run
+        def run():
+            source = TEXT + f'- [Dental floss]({original_two})\n'
+            app._remember_similar_inputs(source)
+            first = self.find()
+            option_research.remember_originals([dict(missing(original_two), identifiers={'gtin14': '00194644227531'})], '')
+            repeated = self.find()
+            return first, repeated
+        with self.sources(pages)[0] as search, self.sources(pages)[1]:
+            first, repeated = run()
+        self.assertIn(pages[0]['url'], [row['url'] for row in first['offers']])
+        self.assertNotIn(pages[0]['url'], [row['url'] for row in repeated['offers']])
+        self.assertEqual(len(repeated['offers']), 10)
+        self.assertIn(pages[-1]['url'], [row['url'] for row in repeated['offers']])
+        self.assertTrue(repeated['research']['cache_reused'])
+        self.assertEqual(search.call_count, 4)
+
+    def test_same_original_at_another_seller_excluded_but_repackaging_kept(self):
+        original = dict(missing(), identifiers={'gtin12': '194644227531'})
+        same = floss(1, identifiers={'gtin14': '00194644227531'})
+        pack = floss(2, title='Other Brand Dental Floss 3-Pack', identifiers={'gtin12': '194644227531'})
+        with self.sources([same, pack])[0], self.sources([same, pack])[1]:
+            result = app.find_similar_products(SOURCE, 'Dental floss', original_evidence=original)
+        self.assertEqual([row['url'] for row in result['offers']], [pack['url']])
 
     def test_lens_converter_is_an_adapter_with_requested_mounts_not_a_lens(self):
         title = 'EF camera lens converter for Micro Four Thirds'
@@ -152,7 +198,7 @@ class SimilarProductsTests(unittest.TestCase):
             output = app.finalize_research_output(raw, source, [missing()], 10, '60646')
         self.assertNotIn('invented.example', output)
         self.assertIn('1/10 verified', output)
-        self.assertNotIn('Same product elsewhere:', output)
+        self.assertIn('Same product elsewhere: Not verified', output)
         self.assertIn('  - NOTE: preserve  these words', output)
         self.assertLess(output.index('Similar product 1:'), output.index('  - NOTE:'))
         self.assertIn('## Need research\n- [Later](https://later.example/products/later)\n  - untouched\n', output)

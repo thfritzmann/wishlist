@@ -29,13 +29,13 @@ ZIP = '60646'
 def page(url=ORIGINAL, price=100, **extra):
     return {'url': url, 'title': 'Acme Camera Red', 'page_title': 'Acme Camera Red',
             'price_value': price, 'currency': 'USD', 'verification_state': 'merchant',
-            'availability': 'In stock', 'identifiers': {'gtin13': '1234567890123'},
+            'availability': 'In stock', 'identifiers': {'gtin13': '4006381333931'},
             'variants': {'color': 'red'}, 'quantity': 1, **extra}
 
 
 def other(price=80, **extra):
     fields = {'title': 'Other Camera Red', 'page_title': 'Other Camera Red',
-              'identifiers': {'gtin13': '9999999999999'}, **extra}
+              'identifiers': {'gtin13': '5901234123457'}, **extra}
     return page(ALT, price, **fields)
 
 
@@ -78,6 +78,14 @@ class OptionResultCoverageTests(unittest.TestCase):
             guard = patch.object(owner, name, side_effect=AssertionError('unmocked external call forbidden'))
             guard.start()
             self.addCleanup(guard.stop)
+        dns = patch('socket.getaddrinfo', side_effect=AssertionError('unmocked DNS forbidden'))
+        dns.start()
+        self.addCleanup(dns.stop)
+
+    @staticmethod
+    def no_exact_result():
+        return {'same_product_options': [], 'checked_listings': 0,
+                'research': {'queries_used': 0, 'stop_reason': 'offline fixture: exact match not verified'}}
 
     def assert_two_categories(self, text, count=1):
         blocks = products(text)
@@ -100,6 +108,8 @@ class OptionResultCoverageTests(unittest.TestCase):
         offers, rejected = [], {}
         for url, candidate in (candidate_pages or {}).items():
             offer, reason = app._similar_offer_from_evidence(url, candidate, reference, kwargs.get('tax_rate', 0), rules)
+            if offer and app.is_original_product(offer, app._similar_originals(source_url, reference)):
+                offer, reason = None, 'original product excluded'
             if offer:
                 offers.append(offer)
             else:
@@ -121,11 +131,14 @@ class OptionResultCoverageTests(unittest.TestCase):
                 self.assertIn('Shortfall:', status[0])
             if expected_offers is not None:
                 self.assertEqual(len(rows), expected_offers, block['text'])
-            self.assertEqual(categories(block), [])
+            generated = categories(block)
+            self.assertEqual(len(generated), 1, block['text'])
+            self.assertTrue(generated[0].startswith('    - Same product elsewhere:'), generated)
+            self.assertIn('Not verified', generated[0])
         return blocks
 
     def finalize(self, text, raw=None, originals=None, candidate_pages=None):
-        with patch.object(app, '_find_cheaper_options', return_value={}), \
+        with patch.object(app, 'find_exact_product_elsewhere', return_value=self.no_exact_result()), \
              patch.object(app, 'find_similar_products', side_effect=lambda *a, **k: self.similar_result(*a, candidate_pages=candidate_pages, **k)):
             return app.finalize_research_output(raw or text, text, self.evidence(text, originals), 0, ZIP)
 
@@ -144,6 +157,7 @@ class OptionResultCoverageTests(unittest.TestCase):
         discovery = patch.object(app, 'find_similar_products', side_effect=self.similar_result) if not actual_discovery else patch.object(app, 'duckduckgo_search', return_value=[])
         with patch.object(local_runtime, 'open_request', side_effect=endpoint), \
              patch.object(app, 'preflight_product_pages', side_effect=preflight), discovery as discovery_calls, \
+             patch.object(app, 'find_exact_product_elsewhere', return_value=self.no_exact_result()), \
              patch.object(app, 'bing_shopping_search', return_value=[]) as shopping:
             output = app.run_local_research('', 'fixture', 'http://localhost:1235/v1', ZIP, '0', 'Chicago',
                                            'Return product Markdown.', text,
@@ -158,8 +172,9 @@ class OptionResultCoverageTests(unittest.TestCase):
                 raw = text + f'  - Same product from another source: [Same]({SAME}) — $1.00 -> $1.00 delivered\n' \
                              f'  - Cheaper alternative: [Other]({ALT}) — $1.00 -> $1.00 delivered\n'
                 output = self.finalize(text, raw, candidate_pages={SAME: page(SAME, amount), ALT: other(amount)})
-                self.assert_similar_results(output, expected_offers=2)
-                for url in (SAME, ALT):
+                self.assert_similar_results(output, expected_offers=1)
+                self.assertNotIn(f']({SAME})', output, 'The original identity must not fill a similar-product slot')
+                for url in (ALT,):
                     self.assertEqual(output.count(f']({url})'), 1)
                     row = next(line for line in output.splitlines() if f']({url})' in line)
                     self.assertIn(f'${amount:.2f} -> ${amount:.2f}', row)
@@ -214,10 +229,10 @@ class OptionResultCoverageTests(unittest.TestCase):
         self.assertTrue(all(offer['cheaper'] is None for key in ('same_product_options', 'alternative_options') for offer in result[key]))
         raw = source() + f'  - Same product from another source: [Same]({SAME})\n  - Alternative product: [Other]({ALT})\n'
         output = self.finalize(source(), raw, originals=[original], candidate_pages={SAME: page(SAME, 60), ALT: other(70)})
-        self.assert_similar_results(output, expected_offers=2)
-        self.assertIn(f']({SAME})', output)
+        self.assert_similar_results(output, expected_offers=1)
+        self.assertNotIn(f']({SAME})', output)
         self.assertIn(f']({ALT})', output)
-        self.assertIn('2/10 verified purchasable products', output)
+        self.assertIn('1/10 verified purchasable products', output)
         self.assertNotIn('No cheaper version found', output)
 
     def test_missing_results_report_zero_verified_similar_offers_and_truthful_shortfall(self):

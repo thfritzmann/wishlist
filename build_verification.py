@@ -20,7 +20,11 @@ def _build_failure(exc: Exception) -> dict:
 def _core_modules() -> list[str]:
     # Literal imports are also the frozen bundle's dependency contract.
     import chart
+    import companion_desktop
+    import companion_server
+    from cryptography import x509
     import headless
+    import idle_discovery
     import keyring
     import local_runtime
     import marketplace_library
@@ -29,17 +33,23 @@ def _core_modules() -> list[str]:
     import price_history
     import product_url_policy
     import readiness_diagnostics
+    import research_progress
     import repo_config
     import scheduler
     import selenium
+    import similar_identity
+    import site_catalog
+    import telegram_format
     import webdriver_manager
     import web_research
     import wishlist_browser
 
     return [module.__name__ for module in (
-        chart, headless, keyring, local_runtime, marketplace_library, notifications,
+        chart, companion_desktop, companion_server, x509,
+        headless, idle_discovery, keyring, local_runtime, marketplace_library, notifications,
         option_research, price_history, product_url_policy, readiness_diagnostics,
-        repo_config, scheduler, selenium, webdriver_manager, web_research, wishlist_browser,
+        repo_config, research_progress, scheduler, selenium, similar_identity, site_catalog,
+        telegram_format, webdriver_manager, web_research, wishlist_browser,
     )]
 
 

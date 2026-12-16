@@ -73,7 +73,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def resolve_settings(args) -> dict:
-    settings = app.load_settings()
+    settings = dict(app.load_settings())
+    settings.setdefault('telegram_daily_summary', True)
     provider = PROVIDERS.get((args.provider or "").lower()) or settings.get("research_method") or app.MODE_WEB
     if provider not in PROVIDERS.values():
         provider = app.MODE_WEB
@@ -127,7 +128,10 @@ def run(args) -> int:
             except (OSError, AttributeError, ValueError):
                 pass
             return 0
-        result = price_tracking.run_daily(force=bool(args.force))
+        settings = dict(app.load_settings())
+        settings.setdefault('telegram_daily_summary', True)
+        result = price_tracking.run_daily(force=bool(args.force), settings=settings,
+                                          catalog_stats=app.catalog_stats)
         log(result["status"], quiet=quiet)
         return 1 if result["errors"] else 0
     config = resolve_settings(args)

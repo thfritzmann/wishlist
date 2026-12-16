@@ -1,0 +1,40 @@
+name: Build iPhone companion
+on:
+  push:
+    branches: [main, feat/progress-ios]
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+permissions:
+  contents: read
+jobs:
+  iphone:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Generate Xcode project
+        run: |
+          brew install xcodegen
+          xcodegen generate --spec ios/project.yml --project ios
+      - name: Compile unsigned iPhone device build
+        run: |
+          xcodebuild -project ios/Wishlist.xcodeproj -scheme Wishlist -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath build/ios CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build
+      - name: Verify device build and package IPA
+        shell: bash
+        run: |
+          set -euo pipefail
+          app=build/ios/Build/Products/Release-iphoneos/Wishlist.app
+          test -f "$app/Wishlist"
+          test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleSupportedPlatforms:0' "$app/Info.plist")" = 'iPhoneOS'
+          xcrun lipo "$app/Wishlist" -verify_arch arm64
+          mkdir -p build/package/Payload
+          cp -R "$app" build/package/Payload/Wishlist.app
+          cd build/package
+          /usr/bin/ditto -c -k --keepParent Payload ../Wishlist-iPhone.ipa
+          test -s ../Wishlist-iPhone.ipa
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Wishlist-iPhone-SideStore
+          path: build/Wishlist-iPhone.ipa
+          if-no-files-found: error
+          retention-days: 14

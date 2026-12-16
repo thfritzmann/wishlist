@@ -1,23 +1,26 @@
 # Wishlist Researcher
 
-Wishlist Researcher is a small desktop app for Windows and Linux. Paste or open a product-link list, find similar products, review their prices and delivered totals, and export the generated Markdown.
+Wishlist Researcher is a desktop app for Windows and Linux with an optional [iPhone companion](docs/IPHONE.md). Paste or open a product-link list, compare another seller of the exact product and different similar products, review prices and delivered estimates, and export the generated Markdown.
 
 ## What it does
 
 - Accepts pasted URLs and Markdown, plain-text, or CSV lists of links. It uses nearby labels for names and infers a name from the product page when a link has no label. A separate entry is created for every in-scope URL.
 - Reads product pages with a real headless Chromium browser (Selenium), so JavaScript-rendered prices and stock are visible; plain HTTP requests are only a fallback.
 - Offers public web searches without an API key, with retailer-specific price and stock extraction for Target, Walmart, and Amazon plus structured page data for other retailers.
-- Searches for similar products across retailers and brands, verifies purchasable product pages and prices, and ranks up to ten offers by estimated delivered cost. Search pages, unavailable items and unverified prices cannot become purchasable recommendations.
+- Searches for another seller of the exact product plus up to ten different similar products across retailers and brands. Original products and listing aliases are excluded from the similar choices. Verified offers are ranked by estimated delivered cost; factual shortfalls are shown when enough offers cannot be verified.
 - Sends optional Telegram notifications, with a **Send test notification** button. The bot can only message the allow-listed chat and never reads incoming messages.
 - Adds researched products and verified similar offers to local price history, with independent daily tracking for each product URL.
 - Checks tracked prices daily without an AI model, using a per-user Windows task so checks can run while the app window is closed. History contains the tracking controls.
+- Checks hourly while open and sends verified price-drop alerts promptly, showing original and new prices on separate lines with the product link. Daily summaries include price changes and shopping-site counts.
+- Discovers categorized shopping sites only while open and idle, with bounded checks and foreground priority. A screened commerce page is a research lead, not a guarantee of merchant safety or delivery eligibility.
+- Shows real research and History progress, including unavailable attempts, without inventing progress percentages during model waits.
 - Keeps the existing item-price, tax, shipping, delivered-total and section-total format. Each source product can have up to ten similar offers; pack prices are compared as quoted, without inventing per-unit prices.
 - Sorts products within each section from the cheapest verified delivered total to the most expensive.
 - Collects and validates similar offers in the app even when a local model does not call research tools. If fewer than ten offers can be verified, the output explains the shortfall.
 - Publishes the current Markdown to Joplin Desktop with versioned note titles and no tags.
 - Supports local OpenAI-compatible models, including LM Studio, with model discovery and local tool calling.
 - Optionally uses OpenAI web search or NVIDIA Nemotron with app-provided web-search, Bing Shopping, product-page, and similar-product discovery and page tools for automated research and complete Markdown drafting.
-- Uses fixed research instructions, with Research, Joplin and History tabs.
+- Uses fixed research instructions, with Research, Joplin, History and iPhone tabs. The optional phone connection is off until explicitly started.
 - Pre-fetches each original product page before automated drafting, so verified prices and stock are written even when the model's draft is incomplete.
 - Keeps input Markdown separate from the generated result.
 - Preserves source URLs, notes, quantities and excluded sections. An unavailable source can still describe the category to search, but cannot be offered as a verified purchase.

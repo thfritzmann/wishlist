@@ -92,7 +92,8 @@ class SimilarDiscoveryRefinementTests(unittest.TestCase):
         urls = [offer['url'] for offer in result['offers']]
         self.assertNotIn(bad['url'], urls)
         self.assertIn(good['url'], urls)
-        self.assertEqual(result['research']['shortfall'], 8)
+        self.assertNotIn(SOURCE, urls)
+        self.assertEqual(result['research']['shortfall'], 9)
 
 
 if __name__ == '__main__':
