@@ -4,14 +4,14 @@ This is the active version-history document for Wishlist Researcher. It records
 each released version, the user-visible changes, and the research pipeline used
 by that version.
 
-- Current version: **2.3.0**
+- Current version: **2.4.0**
 - Current pipeline: [research_pipeline.md](research_pipeline.md)
 - Pipeline snapshots: [docs/pipelines](docs/pipelines)
 - Improvement recommendations: [RECOMMENDATIONS.md](RECOMMENDATIONS.md)
 
 ## Version history
 
-### Unreleased — 2026-12-20
+### v2.4.0 — 2026-12-20
 
 - Fix the in-app Windows update: the PowerShell helper is now started with `CREATE_NO_WINDOW` only. Adding `DETACHED_PROCESS` made `powershell.exe` exit with code 0 without running the helper, so the app closed, nothing was installed and it did not reopen.
 - Confirm the helper has logged that it is running before the app closes; if it never starts, the app stays open, shows the error with the update log path, clears the pending-update marker and re-enables **Install update**.
@@ -19,7 +19,7 @@ by that version.
 - Add app artwork: a gradient magnifier-and-heart icon with a multi-size `.ico` for the executable, installer and window, a header logo and accent bar in the desktop UI, and an iOS AppIcon asset catalog for the iPhone companion; the frozen-build check now requires the icon assets.
 - Installer wizard and Add/Remove Programs entries use the new icon (`SetupIconFile`).
 
-**Pipeline snapshot:** unchanged from [docs/pipelines/v2.3.0.md](docs/pipelines/v2.3.0.md).
+**Pipeline snapshot:** [docs/pipelines/v2.4.0.md](docs/pipelines/v2.4.0.md)
 
 ### v2.3.0 — 2026-12-14
 
