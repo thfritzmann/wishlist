@@ -8,7 +8,8 @@ from pathlib import Path
 import re
 import sys
 
-RESOURCES = ("VERSION", "research_pipeline.md", "online_marketplace_library.md")
+RESOURCES = ("VERSION", "research_pipeline.md", "online_marketplace_library.md",
+             "assets/wishlist.ico", "assets/wishlist-48.png")
 
 
 def _build_failure(exc: Exception) -> dict:

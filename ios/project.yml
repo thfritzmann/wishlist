@@ -23,7 +23,9 @@ targets:
     platform: iOS
     sources:
       - path: WishlistApp.swift
+      - path: Assets.xcassets
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.thfritzmann.wishlist.companion
         PRODUCT_NAME: Wishlist
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon

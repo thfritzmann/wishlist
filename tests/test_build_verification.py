@@ -36,7 +36,9 @@ class BuildVerificationTests(unittest.TestCase):
 
     def fixture(self, root):
         for name in checker.RESOURCES:
-            (root / name).write_text("2.1.2" if name == "VERSION" else "fixture resource", encoding="utf-8")
+            target = root / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text("2.1.2" if name == "VERSION" else "fixture resource", encoding="utf-8")
         manager = root / "selenium-manager.exe"
         manager.write_bytes(b"packaged-binary-fixture")
         return manager

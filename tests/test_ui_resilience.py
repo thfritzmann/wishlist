@@ -70,6 +70,7 @@ def fake_app():
     ui._save_preferences = MagicMock()
     ui.current_release = {'tag_name': 'v2.2.0'}
     ui.check_button = MagicMock()
+    ui.install_button = MagicMock()
     return ui
 
 
@@ -157,6 +158,7 @@ class QueueRecoveryTests(unittest.TestCase):
         self.assertEqual(ui.status_var.value, 'following event processed')
         self.assertFalse(getattr(ui, '_queue_shutdown', False))
         self.assertEqual([delay for delay, _ in ui.root.callbacks], [180])
+        ui.install_button.configure.assert_called_with(state='normal')
 
     def test_destroyed_root_is_not_rearmed(self):
         ui = fake_app()

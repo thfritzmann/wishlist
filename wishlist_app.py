@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -47,6 +48,9 @@ from web_research import (
 
 APP_NAME = "Wishlist Researcher"
 APP_VERSION = "2.2.0"
+ACCENT = "#176cba"
+APP_ICON_PNG = "assets/wishlist-48.png"
+APP_ICON_ICO = "assets/wishlist.ico"
 MODE_WEB = "Public web search (no API key)"
 MODE_LOCAL = "Local / OpenAI-compatible"
 MODE_OPENAI = "Automated research (OpenAI API)"
@@ -733,6 +737,24 @@ def load_version() -> str:
         return resource_path("VERSION").read_text(encoding="utf-8").strip()
     except OSError:
         return APP_VERSION
+
+
+def apply_app_icon(root: tk.Tk) -> None:
+    """Set the window icon from the bundled artwork; never fail when it is absent."""
+    try:
+        logo_path = resource_path(APP_ICON_PNG)
+        if logo_path.is_file():
+            root._app_icon = tk.PhotoImage(file=str(logo_path))
+            root.iconphoto(True, root._app_icon)
+    except (tk.TclError, OSError, RuntimeError):
+        pass
+    if os.name == "nt":
+        try:
+            icon_path = resource_path(APP_ICON_ICO)
+            if icon_path.is_file():
+                root.iconbitmap(default=str(icon_path))
+        except (tk.TclError, OSError, RuntimeError):
+            pass
 
 
 def config_path() -> Path:
@@ -3570,13 +3592,41 @@ def clear_pending_update() -> None:
         pass
 
 
+HELPER_START_TIMEOUT = 10.0
+
+
+def update_helper_flags() -> int:
+    """Creation flags for the detached PowerShell update helper.
+
+    DETACHED_PROCESS must not be set: PowerShell then exits with code 0 without
+    running the script, so the app closed, nothing was installed and nothing
+    reopened. CREATE_NO_WINDOW alone hides the console and still runs the file.
+    """
+    return getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+
+def wait_for_helper_start(log_path: Path, token: str, timeout: float = 10.0) -> bool:
+    """Wait for the helper's first log line so the app never closes for nothing."""
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            if token in log_path.read_text(encoding="utf-8", errors="replace"):
+                return True
+        except OSError:
+            pass
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.2)
+
+
 def launch_installer_and_relaunch(setup: Path, version: str) -> None:
     """Run the downloaded installer silently, then reopen the installed app.
 
     Inno Setup is normally able to relaunch the app itself, but with a silent
-    install from a temporary folder that is unreliable.  A detached helper owns
-    the whole sequence (wait for this process, run the installer, start the new
-    build) so hitting **Install update** never leaves the app closed.
+    install from a temporary folder that is unreliable.  A helper owns the
+    whole sequence (wait for this process, run the installer, start the new
+    build) so hitting **Install update** never leaves the app closed.  The
+    helper must log that it is running before the app is allowed to close.
     """
     write_pending_update(version)
     log_path = update_log_path()
@@ -3598,6 +3648,15 @@ $setupArgs = @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/CLOSEAPPLICAT
 $proc = Start-Process -FilePath $Setup -ArgumentList $setupArgs -PassThru -Wait
 Write-Log ("Installer finished with exit code " + $proc.ExitCode)
 Start-Sleep -Seconds 1
+$reopened = $null
+for ($i = 0; $i -lt 10 -and -not $reopened; $i++) {
+  $reopened = Get-Process -Name 'WishlistResearcher' -ErrorAction SilentlyContinue
+  if (-not $reopened) { Start-Sleep -Milliseconds 300 }
+}
+if ($reopened) {
+  Write-Log 'Setup reopened the app.'
+  exit 0
+}
 $candidates = @(
   (Join-Path $env:LOCALAPPDATA 'Programs\WishlistResearcher\WishlistResearcher.exe'),
   (Join-Path $env:LOCALAPPDATA 'WishlistResearcher\WishlistResearcher.exe'),
@@ -3612,7 +3671,6 @@ Start-Process -FilePath $exe -WorkingDirectory (Split-Path -Parent $exe)
 Write-Log "Reopened $exe"
 '''
     helper.write_text(script, encoding="utf-8-sig")
-    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
     subprocess.Popen(
         [
             "powershell.exe",
@@ -3630,9 +3688,16 @@ Write-Log "Reopened $exe"
             "-ProcessId",
             str(os.getpid()),
         ],
-        creationflags=flags,
+        creationflags=update_helper_flags(),
         close_fds=True,
     )
+    # Only close the app once the helper has logged that it is running.
+    if not wait_for_helper_start(log_path, setup.name, HELPER_START_TIMEOUT):
+        clear_pending_update()
+        raise RuntimeError(
+            "The update helper did not start, so nothing was installed. "
+            f"{APP_NAME} was left running; see {log_path}"
+        )
 
 
 def can_write_directory(path: Path) -> bool:
@@ -3826,10 +3891,11 @@ class WishlistApp:
             style.theme_use("clam")
         except tk.TclError:
             pass
-        canvas, card, ink, muted, accent = "#f0f4f8", "#ffffff", "#182b44", "#526580", "#176cba"
+        canvas, card, ink, muted, accent = "#f0f4f8", "#ffffff", "#182b44", "#526580", ACCENT
         self.root.configure(background=canvas)
         style.configure(".", font=("Segoe UI", 10), foreground=ink)
         style.configure("TFrame", background=canvas)
+        style.configure("Accent.TFrame", background=accent)
         style.configure("Card.TFrame", background=card)
         style.configure("TLabel", background=canvas, foreground=ink, padding=(0, 2))
         style.configure("Card.TLabel", background=canvas, foreground=ink)
@@ -3854,13 +3920,30 @@ class WishlistApp:
         style.configure("Accent.Horizontal.TProgressbar", background=accent, troughcolor="#dce6f0",
                         borderwidth=0, lightcolor=accent, darkcolor=accent, thickness=9)
 
+    def _header_logo(self):
+        """Load the bundled header artwork once; return None when it is absent."""
+        try:
+            logo_path = resource_path(APP_ICON_PNG)
+            if logo_path.is_file():
+                self._header_logo_image = tk.PhotoImage(file=str(logo_path))
+                return self._header_logo_image
+        except (tk.TclError, OSError, RuntimeError):
+            pass
+        return None
+
     def _build_ui(self) -> None:
         outer = ttk.Frame(self.root, padding=(20, 16, 20, 14))
         outer.pack(fill="both", expand=True)
+        ttk.Frame(outer, height=5, style="Accent.TFrame").pack(fill="x", pady=(0, 12))
         header = ttk.Frame(outer)
         header.pack(fill="x", pady=(0, 12))
-        ttk.Label(header, text="Wishlist Researcher", style="Title.TLabel").pack(anchor="w")
-        ttk.Label(header, text="Find an exact match, compare 10 alternatives, and track prices with Telegram alerts.", style="Sub.TLabel").pack(anchor="w", pady=(2, 0))
+        logo = self._header_logo()
+        if logo is not None:
+            ttk.Label(header, image=logo, style="Card.TLabel").pack(side="left", padx=(0, 12))
+        heading = ttk.Frame(header)
+        heading.pack(side="left", fill="x", expand=True)
+        ttk.Label(heading, text="Wishlist Researcher", style="Title.TLabel").pack(anchor="w")
+        ttk.Label(heading, text="Find an exact match, compare 10 alternatives, and track prices with Telegram alerts.", style="Sub.TLabel").pack(anchor="w", pady=(2, 0))
 
         self.notebook = ttk.Notebook(outer)
         self.notebook.pack(fill="both", expand=True)
@@ -5393,6 +5476,7 @@ class WishlistApp:
             try:
                 self._save_preferences()
                 tag = str(self.current_release.get("tag_name", "") if self.current_release else "")
+                self.status_var.set("Starting the update helper…")
                 if is_installer:
                     launch_installer_and_relaunch(staged, tag)
                 else:
@@ -5405,6 +5489,7 @@ class WishlistApp:
                     pass
                 messagebox.showerror("Could not install update", str(exc))
                 self.check_button.configure(state="normal")
+                self.install_button.configure(state="normal")
                 return
             self.status_var.set(
                 f"Installing update; the app will reopen automatically. Log: {update_log_path()}"
@@ -5582,6 +5667,7 @@ def main() -> None:
         raise SystemExit(headless.main(sys.argv[1:]))
     create_app_mutex()
     root = tk.Tk()
+    apply_app_icon(root)
     WishlistApp(root)
     root.mainloop()
 

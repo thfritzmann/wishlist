@@ -26,6 +26,7 @@ Wishlist Researcher is a desktop app for Windows and Linux with an optional [iPh
 - Preserves source URLs, notes, quantities and excluded sections. An unavailable source can still describe the category to search, but cannot be offered as a verified purchase.
 - Exports updated Markdown after review.
 - Checks the configured GitHub repository for a newer release, verifies the release asset's SHA-256 digest, and installs the Windows or Linux binary.
+- Ships an app icon (magnifying glass with a heart), a branded header with logo and accent bar, an installer icon, and an iOS app icon for the iPhone companion.
 
 ## Requirements
 
@@ -153,20 +154,24 @@ Build on the target operating system; PyInstaller does not cross-compile Windows
 
 ```powershell
 python -m pip install -r requirements-build.txt
-pyinstaller --noconfirm --clean --onedir --windowed --name WishlistResearcher --add-data "VERSION;." --add-data "research_pipeline.md;." --add-data "online_marketplace_library.md;." --collect-all selenium --hidden-import headless --hidden-import price_tracking --hidden-import build_verification --hidden-import readiness_diagnostics wishlist_app.py
+pyinstaller --noconfirm --clean --onedir --windowed --name WishlistResearcher --icon "assets\wishlist.ico" --add-data "VERSION;." --add-data "research_pipeline.md;." --add-data "online_marketplace_library.md;." --add-data "assets;assets" --collect-all selenium --hidden-import headless --hidden-import price_tracking --hidden-import build_verification --hidden-import readiness_diagnostics wishlist_app.py
 $env:APP_VERSION = (Get-Content VERSION -Raw).Trim()
 iscc installer\wishlist_researcher.iss
 ```
 
 Install Inno Setup before running `iscc`. Its input is the complete `dist\WishlistResearcher` folder; keep the executable and its `_internal` dependencies together. The resulting installer is `dist\WishlistResearcher-setup.exe`. A one-file portable build is a separate artifact and cannot replace this installer input folder.
 
-For a separate Windows portable executable, use `--onefile --name WishlistResearcherPortable` instead of `--onedir --name WishlistResearcher`. For Linux, use a separate build with `--onefile`, omit `--windowed`, and change every `--add-data` separator from `;` to `:`. Chrome or Edge must be installed on the machine that runs rendered product-page research.
+For a separate Windows portable executable, use `--onefile --name WishlistResearcherPortable` instead of `--onedir --name WishlistResearcher`. For Linux, use a separate build with `--onefile`, omit `--windowed`, drop `--icon`, and change every `--add-data` separator from `;` to `:`. Chrome or Edge must be installed on the machine that runs rendered product-page research.
+
+The app artwork lives in `assets/` (window icon, header logo and the iOS `AppIcon`); regenerate it with `python assets/make_icons.py`, which needs Pillow.
 
 ## GitHub releases and updates
 
 Push a version tag such as `v2.2.0`, or run the `Build and publish desktop releases` workflow manually with a version input. The release workflow builds the Windows x64 portable executable, the per-user Windows installer, and the Linux x64 binary, creates a SHA-256 manifest, and publishes a GitHub release. In the app's Research tab, enter the repository as `owner/name`, choose **Check for updates**, then **Install update**. The install button appears only when a newer release for the current operating system is available. Keep the app in a folder writable by your account to install updates.
 
-The update checker reads public GitHub Releases. A GitHub repository must be created and the source pushed before release checking can work. On Windows, updates now download and run the per-user installer, which replaces the installed on-dir app and relaunches it. The portable one-file executable remains available as a separate asset for manual use. Updates are logged to `%APPDATA%\WishlistResearcher\update.log`.
+The update checker reads public GitHub Releases. A GitHub repository must be created and the source pushed before release checking can work. On Windows, updates download and run the per-user installer, which replaces the installed on-dir app and relaunches it. The portable one-file executable remains available as a separate asset for manual use. Updates are logged to `%APPDATA%\WishlistResearcher\update.log`.
+
+The app starts its update helper with `CREATE_NO_WINDOW` only (no `DETACHED_PROCESS`) and closes only after the helper has logged that it is running. If the helper cannot start, the app stays open and shows the error with the log path; use **Get installer** to download the latest installer by hand. Builds from before this fix cannot complete an in-app update: install the latest `WishlistResearcher-setup.exe` once manually, after which in-app updates work.
 
 ## Version history and pipeline snapshots
 

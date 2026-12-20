@@ -24,6 +24,8 @@ OutputBaseFilename=WishlistResearcher-setup
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
+; App icon shown by Setup and used for the Add/Remove Programs entry.
+SetupIconFile=..\assets\wishlist.ico
 PrivilegesRequired=lowest
 ArchitecturesInstallIn64BitMode=x64compatible
 ; The app creates this mutex so Setup can detect (and close) a running copy.

@@ -25,7 +25,7 @@ jobs:
       - name: Run regression tests
         run: python -m unittest discover -s tests -v
       - name: Build Linux executable
-        run: pyinstaller --noconfirm --clean --onefile --name WishlistResearcher --add-data "VERSION:." --add-data "research_pipeline.md:." --add-data "online_marketplace_library.md:." --collect-all selenium --hidden-import headless --hidden-import build_verification --hidden-import readiness_diagnostics wishlist_app.py
+        run: pyinstaller --noconfirm --clean --onefile --name WishlistResearcher --add-data "VERSION:." --add-data "research_pipeline.md:." --add-data "online_marketplace_library.md:." --add-data "assets:assets" --collect-all selenium --hidden-import headless --hidden-import build_verification --hidden-import readiness_diagnostics wishlist_app.py
       - name: Verify frozen resources and imports
         shell: python
         run: |
