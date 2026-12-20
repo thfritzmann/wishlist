@@ -4,12 +4,20 @@ This is the active version-history document for Wishlist Researcher. It records
 each released version, the user-visible changes, and the research pipeline used
 by that version.
 
-- Current version: **2.4.0**
+- Current version: **2.4.1**
 - Current pipeline: [research_pipeline.md](research_pipeline.md)
 - Pipeline snapshots: [docs/pipelines](docs/pipelines)
 - Improvement recommendations: [RECOMMENDATIONS.md](RECOMMENDATIONS.md)
 
 ## Version history
+
+### v2.4.1 — 2026-12-20
+
+- Fix the Windows title-bar and taskbar icon; the window icon is now set with `wm iconbitmap` given the `.ico` path, because `iconphoto` and `iconbitmap(default=...)` left the default Tk feather icon in place.
+- Keep the footer update buttons and the research action row visible in short windows: the footer, progress row and action buttons are packed from the bottom before the expanding text panes, and the text panes request a smaller default height.
+- Open the window at a screen-aware size and position (up to 1280×980, centred, clear of the taskbar) so the research panes keep usable height and nothing falls off-screen.
+
+**Pipeline snapshot:** [docs/pipelines/v2.4.1.md](docs/pipelines/v2.4.1.md)
 
 ### v2.4.0 — 2026-12-20
 

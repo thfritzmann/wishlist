@@ -740,7 +740,22 @@ def load_version() -> str:
 
 
 def apply_app_icon(root: tk.Tk) -> None:
-    """Set the window icon from the bundled artwork; never fail when it is absent."""
+    """Set the title-bar and taskbar icon from the bundled artwork.
+
+    On Windows the .ico must be passed as the positional bitmap of wm
+    iconbitmap: iconbitmap(default=...) only affects later toplevels and
+    iconphoto does not reach the native window, so both left the default
+    feather icon visible.
+    """
+    if os.name == "nt":
+        icon_path = resource_path(APP_ICON_ICO)
+        if icon_path.is_file():
+            try:
+                root.iconbitmap(str(icon_path))
+                root.iconbitmap(default=str(icon_path))
+                return
+            except (tk.TclError, OSError, RuntimeError):
+                pass
     try:
         logo_path = resource_path(APP_ICON_PNG)
         if logo_path.is_file():
@@ -748,13 +763,16 @@ def apply_app_icon(root: tk.Tk) -> None:
             root.iconphoto(True, root._app_icon)
     except (tk.TclError, OSError, RuntimeError):
         pass
-    if os.name == "nt":
-        try:
-            icon_path = resource_path(APP_ICON_ICO)
-            if icon_path.is_file():
-                root.iconbitmap(default=str(icon_path))
-        except (tk.TclError, OSError, RuntimeError):
-            pass
+
+
+def initial_window_geometry(screen_width: int, screen_height: int) -> str:
+    """Default window geometry: roomy enough for the research panes and above the taskbar."""
+    screen_width, screen_height = int(screen_width), int(screen_height)
+    width = min(1280, max(920, screen_width - 160))
+    height = min(980, max(720, screen_height - 170))
+    x = max(0, (screen_width - width) // 2)
+    y = max(0, (screen_height - height) // 3)
+    return f"{width}x{height}+{x}+{y}"
 
 
 def config_path() -> Path:
@@ -3785,7 +3803,11 @@ class WishlistApp:
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
         self.root.title(f"{APP_NAME} {load_version()}")
-        self.root.geometry("1120x780")
+        try:
+            screen_width, screen_height = int(self.root.winfo_screenwidth()), int(self.root.winfo_screenheight())
+        except (TypeError, ValueError, tk.TclError):
+            screen_width, screen_height = 1280, 800
+        self.root.geometry(initial_window_geometry(screen_width, screen_height))
         self.root.minsize(860, 620)
         self.root.configure(bg="#f4f6f8")
         self.settings = load_settings()
@@ -3946,7 +3968,6 @@ class WishlistApp:
         ttk.Label(heading, text="Find an exact match, compare 10 alternatives, and track prices with Telegram alerts.", style="Sub.TLabel").pack(anchor="w", pady=(2, 0))
 
         self.notebook = ttk.Notebook(outer)
-        self.notebook.pack(fill="both", expand=True)
         self.research_tab = ttk.Frame(self.notebook, padding=12)
         self.joplin_tab = ttk.Frame(self.notebook, padding=12)
         self.history_tab = ttk.Frame(self.notebook, padding=12)
@@ -3958,7 +3979,9 @@ class WishlistApp:
         self._build_history_tab()
         self.companion = companion_desktop.DesktopCompanion(self)
         footer = ttk.Frame(outer)
-        footer.pack(fill="x", pady=(12, 0))
+        # Pack the footer from the bottom before the notebook: pack reserves space in
+        # packing order, so a short window used to clip these update buttons away.
+        footer.pack(side="bottom", fill="x", pady=(12, 0))
         self.status_var = tk.StringVar(value=f"Ready · v{load_version()}")
         ttk.Label(footer, textvariable=self.status_var, style="Sub.TLabel").pack(side="left", fill="x", expand=True)
         self.check_button = ttk.Button(footer, text="Check for updates", command=self.check_updates)
@@ -3967,6 +3990,7 @@ class WishlistApp:
         self.install_button.pack(side="right")
         self.installer_button = ttk.Button(footer, text="Get installer", command=self.open_installer_page)
         self.installer_button.pack(side="right", padx=(8, 0))
+        self.notebook.pack(fill="both", expand=True)
 
     def _build_research_tab(self) -> None:
         settings = ttk.LabelFrame(self.research_tab, text="Research settings", padding=10)
@@ -4060,6 +4084,21 @@ class WishlistApp:
         ttk.Label(pathrow, textvariable=self.path_var, style="Sub.TLabel").pack(side="left", padx=10, fill="x", expand=True)
         ttk.Button(pathrow, text="Open link list", command=self.open_markdown).pack(side="right")
 
+        # Bottom rows are packed first from the bottom so a short window never hides them.
+        self.research_progress = ProgressView(self.research_tab, "Ready to find similar products")
+        self.research_progress.pack(side="bottom", fill="x", pady=(10, 0))
+        actions = ttk.Frame(self.research_tab)
+        actions.pack(side="bottom", fill="x", pady=(10, 0))
+        self.research_button = ttk.Button(actions, text="Research wishlist", style="Accent.TButton", command=self.start_research)
+        self.research_button.pack(side="left")
+        ttk.Button(actions, text="Clear output", command=self.clear_output).pack(side="left", padx=8)
+        self.finalize_button = ttk.Button(actions, text="Treat reviewed output as final", command=self.mark_output_final, state="disabled")
+        self.finalize_button.pack(side="right", padx=(8, 0))
+        self.export_button = ttk.Button(actions, text="Export updated Markdown", command=self.export_markdown)
+        self.export_button.pack(side="right")
+        self.joplin_publish_button = ttk.Button(actions, text="Publish to Joplin", command=self.publish_to_joplin)
+        self.joplin_publish_button.pack(side="right", padx=(8, 0))
+
         panes = ttk.Panedwindow(self.research_tab, orient="horizontal")
         panes.pack(fill="both", expand=True)
         left = ttk.Frame(panes)
@@ -4072,24 +4111,10 @@ class WishlistApp:
         self.input_text = self._text_area(left)
         self.output_text = self._text_area(right)
 
-        actions = ttk.Frame(self.research_tab)
-        actions.pack(fill="x", pady=(10, 0))
-        self.research_button = ttk.Button(actions, text="Research wishlist", style="Accent.TButton", command=self.start_research)
-        self.research_button.pack(side="left")
-        ttk.Button(actions, text="Clear output", command=self.clear_output).pack(side="left", padx=8)
-        self.finalize_button = ttk.Button(actions, text="Treat reviewed output as final", command=self.mark_output_final, state="disabled")
-        self.finalize_button.pack(side="right", padx=(8, 0))
-        self.export_button = ttk.Button(actions, text="Export updated Markdown", command=self.export_markdown)
-        self.export_button.pack(side="right")
-        self.joplin_publish_button = ttk.Button(actions, text="Publish to Joplin", command=self.publish_to_joplin)
-        self.joplin_publish_button.pack(side="right", padx=(8, 0))
-        self.research_progress = ProgressView(self.research_tab, "Ready to find similar products")
-        self.research_progress.pack(fill="x", pady=(10, 0))
-
     def _text_area(self, parent: ttk.Frame) -> tk.Text:
         frame = ttk.Frame(parent, style="Card.TFrame")
         frame.pack(fill="both", expand=True)
-        widget = tk.Text(frame, wrap="word", undo=True, font=("Consolas", 10), relief="flat", padx=14, pady=12,
+        widget = tk.Text(frame, wrap="word", undo=True, height=10, font=("Consolas", 10), relief="flat", padx=14, pady=12,
                          background="#ffffff", foreground="#182b44", insertbackground="#176cba",
                          selectbackground="#d9eafa", selectforeground="#182b44", highlightthickness=1,
                          highlightbackground="#d4dfeb", highlightcolor="#176cba")
