@@ -40,6 +40,7 @@ def _core_modules() -> list[str]:
     import selenium
     import similar_identity
     import site_catalog
+    import source_price_checks
     import telegram_format
     import webdriver_manager
     import web_research
@@ -50,7 +51,7 @@ def _core_modules() -> list[str]:
         headless, idle_discovery, keyring, local_runtime, marketplace_library, notifications,
         option_research, price_history, product_url_policy, readiness_diagnostics,
         repo_config, research_progress, scheduler, selenium, similar_identity, site_catalog,
-        telegram_format, webdriver_manager, web_research, wishlist_browser,
+        source_price_checks, telegram_format, webdriver_manager, web_research, wishlist_browser,
     )]
 
 

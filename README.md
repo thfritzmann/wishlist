@@ -13,6 +13,8 @@ Wishlist Researcher is a desktop app for Windows and Linux with an optional [iPh
 - Checks tracked prices daily without an AI model, using a per-user Windows task so checks can run while the app window is closed. History contains the tracking controls.
 - Checks hourly while open and sends verified price-drop alerts promptly, showing original and new prices on separate lines with the product link. Daily summaries include price changes and shopping-site counts.
 - Discovers categorized shopping sites only while open and idle, with bounded checks and foreground priority. A screened commerce page is a research lead, not a guarantee of merchant safety or delivery eligibility.
+- When a new library source is discovered, automatically checks it for cheaper verified prices among tracked History products, adds cheaper offers to History, and sends a Telegram alert when notifications are configured.
+- Includes a **Console** tab that continuously updates with current site-search and History activity and a timestamped event log.
 - Shows real research and History progress, including unavailable attempts, without inventing progress percentages during model waits.
 - Keeps the existing item-price, tax, shipping, delivered-total and section-total format. Each source product can have up to ten similar offers; pack prices are compared as quoted, without inventing per-unit prices.
 - Sorts products within each section from the cheapest verified delivered total to the most expensive.
@@ -20,7 +22,7 @@ Wishlist Researcher is a desktop app for Windows and Linux with an optional [iPh
 - Publishes the current Markdown to Joplin Desktop with versioned note titles and no tags.
 - Supports local OpenAI-compatible models, including LM Studio, with model discovery and local tool calling.
 - Optionally uses OpenAI web search or NVIDIA Nemotron with app-provided web-search, Bing Shopping, product-page, and similar-product discovery and page tools for automated research and complete Markdown drafting.
-- Uses fixed research instructions, with Research, Joplin, History and iPhone tabs. The optional phone connection is off until explicitly started.
+- Uses fixed research instructions, with Research, Joplin, History, Console and iPhone tabs. The optional phone connection is off until explicitly started.
 - Pre-fetches each original product page before automated drafting, so verified prices and stock are written even when the model's draft is incomplete.
 - Keeps input Markdown separate from the generated result.
 - Preserves source URLs, notes, quantities and excluded sections. An unavailable source can still describe the category to search, but cannot be offered as a verified purchase.
@@ -110,6 +112,8 @@ Daily checking defaults to **07:00 local time**. Use the controls in History to 
 Checks revisit the stored product pages directly; they do not start Mellum or another AI research run. Only a current, available, merchant-verified USD price can update the comparison baseline. An unavailable, blocked or ambiguous page gets a status explanation and retains its last verified price. Tax and shipping remain estimates; changes to those estimates can change the delivered total.
 
 When Telegram price-change notifications are enabled and the bot is configured, price-change alerts report verified increases and decreases. Unchanged products do not generate price-change alerts. Configure the token and allowed chat in History; saved notification preferences still apply.
+
+When idle site discovery adds a new shopping source, the app automatically searches that source for your tracked History products. Only merchant-verified, available USD offers that match the product and beat its current best delivered total are recorded: a cheaper offer is added to History as its own tracked row, the original row shows the best price found, and a Telegram alert is sent if notifications are configured. Checks run in small batches on later idle passes, so a large History list completes over time without slowing foreground work. The **Console** tab shows current site-search and History activity plus a timestamped log of site searches, new-source checks, History updates and Telegram alerts.
 
 - Newly researched source products and verified similar offers are tracked by their own retailer identity and URL.
 - Removed products stay removed until a new research run explicitly adds them again.

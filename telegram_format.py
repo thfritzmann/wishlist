@@ -96,3 +96,35 @@ def daily_message(day, counts, catalog):
     if omitted > 0:
         message += f'\n\nAnd {omitted} more price change(s) in History.'
     return message
+
+
+def source_price_message(data):
+    """Telegram alert for a better price found at a newly discovered source."""
+    old_total, new_total = data.get('old_total'), data.get('new_total')
+    try:
+        amount = float(old_total) - float(new_total)
+        percent = float(new_total) / float(old_total) - 1
+        savings = f'Savings: ${amount:,.2f} ({percent * 100:+.2f}%) delivered' if amount > 0 else ''
+    except (TypeError, ValueError, ZeroDivisionError):
+        savings = ''
+    quantity = data.get('quantity') or 1
+    weight = ' each' if quantity > 1 else ''
+    try:
+        price_text = f"${float(data.get('price')):,.2f}{weight}"
+    except (TypeError, ValueError):
+        price_text = 'unavailable'
+    lines = [
+        f"Better price found at a new library source: {str(data.get('product') or 'Tracked product')[:160]}",
+        f"New source: {data.get('source_host')}",
+        f"Price at source: {price_text} -> {_amount(new_total)} delivered",
+        f"Previous best: {_amount(old_total)} delivered",
+    ]
+    if savings:
+        lines.append(savings)
+    lines.extend([
+        f"Match: {data.get('match') or 'verified product match'}",
+        f"Checked: {data.get('checked_at', 'timestamp unavailable')}",
+        f"{data.get('offer_url')}",
+        'Added to History as a tracked offer.',
+    ])
+    return '\n'.join(lines)

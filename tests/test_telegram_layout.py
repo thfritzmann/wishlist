@@ -39,3 +39,18 @@ class TelegramLayoutTests(unittest.TestCase):
                     message = telegram_format.daily_message('2026-12-13', {}, {total: 0, additions: 0})
                     label = 'added in 24h' if additions == 'new_24h' else 'new today'
                     self.assertIn(f'Shopping sites: 0; {label}: 0', message)
+
+    def test_new_source_alert_states_source_previous_price_savings_and_history(self):
+        message = telegram_format.source_price_message(dict(
+            product='Mint dental floss', source_host='newshop.com', price=100.0, new_total=105.99,
+            old_total=150.0, quantity=2, match='exact product match',
+            checked_at='2026-12-20T12:00:00+00:00',
+            offer_url='https://newshop.com/products/mint-floss'))
+        self.assertIn('Better price found at a new library source: Mint dental floss', message)
+        self.assertIn('New source: newshop.com', message)
+        self.assertIn('Price at source: $100.00 each -> $105.99 delivered', message)
+        self.assertIn('Previous best: $150.00 delivered', message)
+        self.assertIn('Savings: $44.01', message)
+        self.assertIn('Match: exact product match', message)
+        self.assertTrue(message.endswith(
+            'https://newshop.com/products/mint-floss\nAdded to History as a tracked offer.'))

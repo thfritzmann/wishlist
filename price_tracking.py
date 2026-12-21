@@ -31,6 +31,11 @@ def ensure_schema(db):
     CREATE TABLE IF NOT EXISTS tracking_events (
       id TEXT PRIMARY KEY, product_key TEXT NOT NULL, payload TEXT NOT NULL,
       state TEXT DEFAULT 'pending', error TEXT DEFAULT '');
+    CREATE TABLE IF NOT EXISTS source_check_state (
+      host TEXT PRIMARY KEY, checked_utc TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS source_check_progress (
+      host TEXT NOT NULL, product_key TEXT NOT NULL, checked_utc TEXT NOT NULL,
+      PRIMARY KEY(host, product_key));
     """)
     # One migration only; never reconstruct removed products from old observations.
     if db.execute("SELECT 1 FROM tracking_state WHERE key='migrated'").fetchone():
@@ -122,6 +127,29 @@ def list_tracked(query='', path=None):
         item.update(key=item['product_key'], latest_total=item['baseline_total'], item_price=item['baseline_price'])
         output.append(item)
     return output
+
+
+def annotate_status(product_key, status, path=None):
+    """Update a History row's status text without changing its tracked price."""
+    with closing(history.connect(path)) as db:
+        db.execute('BEGIN IMMEDIATE')
+        db.execute('UPDATE watched_products SET status=? WHERE product_key=? AND removed=0',
+                   (str(status or '')[:240], str(product_key)))
+        db.commit()
+
+
+def best_offer(product_key, path=None):
+    """Return the best verified new-source offer recorded for a tracked product."""
+    with closing(history.connect(path)) as db:
+        value = _get(db, 'best_offer:' + str(product_key), None)
+    return value if isinstance(value, dict) else None
+
+
+def record_best_offer(product_key, *, total, host, url, path=None):
+    with closing(history.connect(path)) as db:
+        _put(db, 'best_offer:' + str(product_key),
+             dict(total=float(total), host=str(host)[:253], url=str(url)[:4096]))
+        db.commit()
 
 
 def remove_tracked(keys, path=None):

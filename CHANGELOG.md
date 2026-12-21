@@ -4,12 +4,19 @@ This is the active version-history document for Wishlist Researcher. It records
 each released version, the user-visible changes, and the research pipeline used
 by that version.
 
-- Current version: **2.4.3**
+- Current version: **2.5.0**
 - Current pipeline: [research_pipeline.md](research_pipeline.md)
 - Pipeline snapshots: [docs/pipelines](docs/pipelines)
 - Improvement recommendations: [RECOMMENDATIONS.md](RECOMMENDATIONS.md)
 
 ## Version history
+
+### v2.5.0 — 2026-12-20
+
+- When idle site discovery adds a new library source, automatically check it for cheaper verified offers among tracked History products. Category matches are checked first; products with unknown categories are also checked, and larger watchlists continue in bounded batches on later idle passes. Cheaper verified offers are added to History as tracked offers, the original row shows the best price found, and a Telegram alert is sent when notifications are configured.
+- Add a **Console** tab that continuously shows current site-search and History activity, a timestamped log of site searches, new-source price checks, History updates and Telegram alerts, plus auto-scroll and Clear controls.
+
+**Pipeline snapshot:** [docs/pipelines/v2.5.0.md](docs/pipelines/v2.5.0.md)
 
 ### v2.4.3 — 2026-12-20
 

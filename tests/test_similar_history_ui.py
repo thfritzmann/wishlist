@@ -190,7 +190,7 @@ class SimilarHistoryUITests(unittest.TestCase):
         self.assertEqual(len(self.ui.root.timers), count)
 
     def test_actual_construction_has_three_tabs_no_deleted_widgets_and_daily_timers(self):
-        self.assertEqual(self.ui.notebook.tabs, ["Research", "Joplin", "History", "iPhone"])
+        self.assertEqual(self.ui.notebook.tabs, ["Research", "Joplin", "History", "Console", "iPhone"])
         self.assertFalse(hasattr(self.ui, "pipeline_text"))
         self.assertFalse(hasattr(self.ui, "pipeline_tab"))
         self.assertFalse(hasattr(self.ui, "schedule_tab"))
@@ -435,6 +435,91 @@ class SimilarHistoryUITests(unittest.TestCase):
         self.assertEqual(result[0], "research_done")
         self.assertEqual(result[3], "markdown")
         self.assertIn("no AI model", self.ui.status_var.get())
+
+    def test_console_tab_logs_source_checks_history_progress_and_clears(self):
+        lines = self.ui.console_lines
+        self.assertTrue(any("[System]" in line for line in lines))
+        self.ui._handle_queue_event(("console_log", "Source check", "Better price found for floss at newshop.com"))
+        self.assertIn("[Source check] Better price found for floss at newshop.com", lines[-1])
+        progress = app.ProgressUpdate("Checking History prices · 1/2", stage="history", completed=1, total=2)
+        self.ui._handle_queue_event(("tracking_progress", progress))
+        self.assertIn("[History] Checking History prices · 1/2", lines[-1])
+        self.ui._handle_queue_event(("tracking_done", {"state": "complete", "attempted": 1,
+            "status": "History prices checked · 1 updated"}, {}, None))
+        self.assertIn("[History] History prices checked · 1 updated", lines[-1])
+        self.ui._handle_queue_event(("tracking_error", "network down"))
+        self.assertIn("[History] Price tracking failed: network down", lines[-1])
+        self.assertIn("Better price found for floss", self.ui.console_text.text)
+        self.ui.clear_console()
+        self.assertEqual(len(self.ui.console_lines), 1)
+        self.assertIn("Console cleared.", self.ui.console_lines[0])
+
+    def test_console_appends_are_capped_and_respect_autoscroll(self):
+        for index in range(510):
+            self.ui._append_console("Site search", f"line {index}")
+        self.assertEqual(len(self.ui.console_lines), 500)
+        self.assertTrue(self.ui.console_lines[0].endswith("line 10"))
+        self.ui.console_autoscroll_var.set(False)
+        self.ui.console_text.calls.clear()
+        self.ui._append_console("History", "one more")
+        self.assertNotIn("see", [call[0] for call in self.ui.console_text.calls])
+        self.ui.console_autoscroll_var.set(True)
+        self.ui._append_console("History", "another")
+        self.assertIn("see", [call[0] for call in self.ui.console_text.calls])
+
+    def test_new_source_check_callback_dedupes_hosts_and_reports_console_progress(self):
+        with patch.object(app.source_price_checks, "pending_sources", return_value=[]):
+            self.assertEqual(self.ui._check_new_sources([], cancelled=lambda: False,
+                                                        progress=lambda event: None, settings={}), {})
+        seen = {}
+        def fake_check(sources, *, settings, cancelled, progress):
+            seen["sources"] = sources
+            seen["settings"] = settings
+            progress({"stage": "source_check", "host": "newshop.com",
+                      "message": "Better price found for Mint dental floss at newshop.com."})
+            return {"sources_checked": 1, "history_added": 1}
+        pending = [{"host": "secondshop.com", "categories": ["home"]}]
+        with patch.object(app.source_price_checks, "pending_sources", return_value=pending), \
+             patch.object(app.source_price_checks, "check_new_sources", side_effect=fake_check):
+            result = self.ui._check_new_sources(
+                [{"host": "www.newshop.com", "categories": ["home"]},
+                 {"host": "newshop.com", "categories": ["home"]}],
+                cancelled=lambda: False, progress=lambda event: None, settings={"zipcode": "10001"})
+        self.assertEqual(result["history_added"], 1)
+        self.assertEqual([source["host"] for source in seen["sources"]],
+                         ["www.newshop.com", "secondshop.com"])
+        self.assertEqual(seen["settings"], {"zipcode": "10001"})
+        event = self.ui.bus.get_nowait()
+        self.assertEqual(event[0], "console_log")
+        self.assertEqual(event[1], "Source check")
+        self.assertIn("Better price found", event[2])
+
+    def test_discovery_completion_logs_new_sources_and_refreshes_history_after_updates(self):
+        self.ui.discovery.running = True
+        self.ui.discovery.token = 9
+        report = {"status": "completed", "added": 1,
+                  "added_sites": [{"host": "newshop.com", "title": "New Shop",
+                                   "url": "https://newshop.com/products/x", "categories": ["home"]}],
+                  "source_checks": {"sources_checked": 1, "pages_checked": 2, "better_prices": 1,
+                                    "history_added": 1, "alerts_sent": 1}}
+        with patch.object(self.ui, "refresh_history") as refresh:
+            self.ui._handle_queue_event(("discovery_done", 9, report))
+        refresh.assert_called_once()
+        joined = "\n".join(self.ui.console_lines)
+        self.assertIn("New library source(s): newshop.com", joined)
+        self.assertIn("1 better price(s), 1 History update(s), 1 Telegram alert(s)", joined)
+        self.assertIn("Found 1 better price(s) and updated History.", self.ui.discovery_status_var.get())
+
+    def test_discovery_completion_without_history_updates_does_not_refresh_history(self):
+        self.ui.discovery.running = True
+        self.ui.discovery.token = 10
+        report = {"status": "completed", "added": 0, "added_sites": [],
+                  "source_checks": {"sources_checked": 0, "pages_checked": 0, "better_prices": 0,
+                                    "history_added": 0, "alerts_sent": 0}}
+        with patch.object(self.ui, "refresh_history") as refresh:
+            self.ui._handle_queue_event(("discovery_done", 10, report))
+        refresh.assert_not_called()
+        self.assertIn("0 History update(s)", "\n".join(self.ui.console_lines))
 
 
 if __name__ == "__main__":

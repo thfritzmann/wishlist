@@ -787,9 +787,11 @@ def _search(query, limit, transport):
     return result
 
 
-def _catalog_search(keyword, limit, transport):
-    """Find product pages across Shopify merchants with the keyless Global Catalog."""
-    payload = {
+def _catalog_request(keyword, page_size, shops=()):
+    filters = {'available': True, 'ships_to': {'country': 'US'}}
+    if shops:
+        filters['shops'] = list(shops)[:50]
+    return {
         'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call',
         'params': {
             'name': 'search_catalog',
@@ -798,14 +800,16 @@ def _catalog_search(keyword, limit, transport):
                 'catalog': {
                     'query': keyword,
                     'view': 'compact',
-                    'filters': {'available': True, 'ships_to': {'country': 'US'}},
+                    'filters': filters,
                     'context': {'address_country': 'US', 'currency': 'USD'},
-                    'pagination': {'limit': max(10, min(20, int(limit) * 4))},
+                    'pagination': {'limit': max(1, min(50, int(page_size)))},
                 },
             },
         },
     }
-    reply = transport.post_json(_CATALOG_ENDPOINT, payload)
+
+
+def _catalog_products(reply):
     result = reply.get('result') if isinstance(reply, dict) else None
     if not isinstance(result, dict) or result.get('isError'):
         raise CatalogError('catalog provider returned an error')
@@ -815,6 +819,14 @@ def _catalog_search(keyword, limit, transport):
     products = content.get('products')
     if not isinstance(products, list):
         raise CatalogError('catalog provider returned an invalid response')
+    return products
+
+
+def _catalog_search(keyword, limit, transport):
+    """Find product pages across Shopify merchants with the keyless Global Catalog."""
+    payload = _catalog_request(keyword, max(10, min(20, int(limit) * 4)))
+    reply = transport.post_json(_CATALOG_ENDPOINT, payload)
+    products = _catalog_products(reply)
     found, seen = [], set()
     for product in products[:50]:
         transport.budget.check()
@@ -852,6 +864,57 @@ def _catalog_search(keyword, limit, transport):
             found.append(dict(url=url, title=title, body=''))
             if len(found) >= limit:
                 return found
+    return found
+
+
+def search_shop_products(host, keyword, *, limit=2, timeout=20, cancelled=lambda: False):
+    """Search one merchant's Shopify catalog for a product title.
+
+    Used after a new library source is discovered to look for the user's
+    tracked History products at that source. Runs through the same keyless
+    Global Catalog provider and pinned HTTPS transport as idle discovery.
+    Returns up to ``limit`` distinct candidate products on ``host``; the caller
+    verifies the merchant page, identity and price.
+    """
+    host = _canonical(host)
+    if not isinstance(keyword, str) or not keyword.strip():
+        return []
+    limit = max(1, min(5, int(limit)))
+    budget = _Budget(cancelled, max(5, min(60, float(timeout))))
+    transport = _Transport(budget)
+    payload = _catalog_request(keyword.strip()[:150], max(4, limit * 2), shops=[host])
+    reply = transport.post_json(_CATALOG_ENDPOINT, payload)
+    products = _catalog_products(reply)
+    found, seen = [], set()
+    for product in products[:50]:
+        budget.check()
+        if not isinstance(product, dict):
+            continue
+        title = _clean(product.get('title') or '')
+        variants = product.get('variants')
+        if not isinstance(variants, list):
+            continue
+        for variant in variants[:8]:
+            if not isinstance(variant, dict):
+                continue
+            raw = variant.get('url')
+            if not isinstance(raw, str) or not raw:
+                continue
+            try:
+                parsed = urllib.parse.urlsplit(raw)
+                if parsed.fragment:
+                    continue
+                clean = urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, parsed.path, '', ''))
+                url, url_host = _url(clean)
+                if _canonical(url_host) != host or _listing_page(url) or url in seen:
+                    continue
+            except CatalogError:
+                continue
+            seen.add(url)
+            found.append(dict(url=url, title=title, body=''))
+            break  # one candidate per product; variants share the same page family
+        if len(found) >= limit:
+            break
     return found
 
 
@@ -948,6 +1011,12 @@ def sources(path=None):
             url='https://' + host + '/', host=host, type='retailer', markets='USD; shipping unverified',
             categories='; '.join(row['labels']), condition='mixed', evidence='PAGE', section='Discovered (screened)',
             category_tokens=frozenset(row['labels']), notes='screened; safety/shipping unverified; ' + row['evidence_url'])
+            for host, row in sorted(_active(path).items())]
+
+
+def discovered_sites(path=None):
+    """Return screened discovered sites as plain records for follow-up checks."""
+    return [dict(host=host, title=_clean(row['title']), url=row['evidence_url'], categories=list(row['labels']))
             for host, row in sorted(_active(path).items())]
 
 
@@ -1069,7 +1138,7 @@ def _classify(summary, allowed, model, base_url, budget):
 def discover_once(*, path=None, model='', base_url='http://localhost:1235/v1', cancelled=lambda: False,
                   progress=None, search=None, fetch=None, classify=None, render=None, max_candidates=3, max_new=3, max_seconds=90):
     """Screen a small explicit batch; never start a service or background scan."""
-    report = dict(status='completed', candidates=0, checked=0, added=0, skipped=0, errors=[])
+    report = dict(status='completed', candidates=0, checked=0, added=0, skipped=0, errors=[], added_sites=[])
     def error(message):
         if len(report['errors']) < 10:
             report['errors'].append(message)
@@ -1143,6 +1212,8 @@ def discover_once(*, path=None, model='', base_url='http://localhost:1235/v1', c
                 if _store(row, labels, path, budget):
                     report['added'] += 1
                     blocked.add(row['host'])
+                    report['added_sites'].append(dict(host=row['host'], title=row['title'],
+                                                      url=row['evidence_url'], categories=list(labels)))
                 else:
                     report['skipped'] += 1
                 emit('screened')

@@ -145,14 +145,21 @@ class DesktopCompanion:
             if kind == 'phone_done':
                 _, job_id, output, warnings, context = item
                 warnings = list(warnings)
+                logger = getattr(ui, '_append_console', None)
                 try:
                     saved = self.engine.record_history(output, context['markdown'], 'Local model', 'iPhone',
                         zipcode=context['zipcode'], tax_rate=context['tax_rate'])
                     if saved.get('error'):
                         warnings.append('Research finished, but shared History could not be saved. Review the Windows app.')
+                        if callable(logger):
+                            logger('History', 'iPhone research could not save History: ' + str(saved['error'])[:300])
+                    elif saved.get('points') and callable(logger):
+                        logger('History', f"iPhone research recorded {saved['points']} price point(s) for {saved.get('products', 0)} product(s).")
                     ui.refresh_history()
                 except Exception:
                     warnings.append('Research finished, but shared History could not be refreshed. Review the Windows app.')
+                    if callable(logger):
+                        logger('History', 'iPhone research finished, but shared History could not be refreshed.')
                 self.hub.finish(job_id, output=output, warnings=warnings)
             else:
                 self.hub.finish(item[1], error='research')

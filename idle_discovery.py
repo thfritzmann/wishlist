@@ -1,16 +1,21 @@
 """GUI-owned idle discovery; workers never touch Tk and foreground work wins."""
 from __future__ import annotations
 
+import re
 import threading
 import time
 
 
 class IdleDiscovery:
     def __init__(self, root, bus, *, busy, snapshot, enabled, status,
-                 discover=None, thread_factory=None, clock=time.monotonic):
+                 discover=None, thread_factory=None, clock=time.monotonic,
+                 check_sources=None, check_snapshot=None, on_complete=None):
         self.root, self.bus = root, bus
         self.busy, self.snapshot, self.enabled, self.status = busy, snapshot, enabled, status
         self.discover = discover
+        self.check_sources = check_sources
+        self.check_snapshot = check_snapshot
+        self.on_complete = on_complete
         self.thread_factory = thread_factory or threading.Thread
         self.clock = clock
         self.running = self.closed = False
@@ -92,6 +97,12 @@ class IdleDiscovery:
         # Deterministic categories avoid leaving an uncancellable model request
         # active after a transport timeout. No cloud or local inference is used.
         snapshot.update(model='', max_candidates=3, max_new=3, max_seconds=90)
+        source_settings = None
+        if self.check_sources is not None:
+            try:
+                source_settings = dict(self.check_snapshot() or {}) if self.check_snapshot is not None else {}
+            except Exception:
+                source_settings = {}
         self.running = True
         self.cancel = threading.Event()
         self.token += 1
@@ -109,8 +120,22 @@ class IdleDiscovery:
                         discover = site_catalog.discover_once
                     report = discover(**snapshot, cancelled=cancelled.is_set,
                                       progress=lambda event: self.bus.put(('discovery_progress', token, event)))
-                if not isinstance(report, dict):
-                    report = {'status': 'error'}
+                    if not isinstance(report, dict):
+                        report = {'status': 'error'}
+                    if (self.check_sources is not None and not cancelled.is_set()
+                            and report.get('status') != 'cancelled'):
+                        added_sites = report.get('added_sites')
+                        if not isinstance(added_sites, list):
+                            added_sites = []
+                        try:
+                            checks = self.check_sources(
+                                added_sites, cancelled=cancelled.is_set,
+                                progress=lambda event: self.bus.put(('discovery_progress', token, event)),
+                                settings=source_settings)
+                            if isinstance(checks, dict) and checks:
+                                report['source_checks'] = checks
+                        except Exception:
+                            report['source_checks'] = {'error': 'New-source price check failed.'}
             except Exception:
                 report = {'status': 'error'}
             self.bus.put(('discovery_done', token, report))
@@ -131,9 +156,16 @@ class IdleDiscovery:
         if item[0] == 'discovery_progress':
             if not self.cancel.is_set():
                 event = item[2] if isinstance(item[2], dict) else {}
-                checked = event.get('checked')
-                self.status(f'Checking shopping sites: {checked}/3…' if type(checked) is int and 0 <= checked <= 3
-                            else 'Looking for categorized shopping sites…')
+                if event.get('stage') == 'source_check':
+                    host = event.get('host')
+                    if isinstance(host, str) and re.fullmatch(r'[a-z0-9.-]{1,253}', host):
+                        self.status(f'Checking new source {host} for better prices…')
+                    else:
+                        self.status('Checking new sources for better prices…')
+                else:
+                    checked = event.get('checked')
+                    self.status(f'Checking shopping sites: {checked}/3…' if type(checked) is int and 0 <= checked <= 3
+                                else 'Looking for categorized shopping sites…')
             return True
         self.running = False
         self.next_run = self.clock() + 300
@@ -146,11 +178,27 @@ class IdleDiscovery:
             self.next_run = self.clock() + 1800
             self.status('The search provider is rate-limiting site discovery; it will retry later.')
         elif report.get('status') in {'error', 'budget_exhausted'} and not report.get('added'):
-            self.status('Site discovery could not complete; it will retry later.')
+            checks = report.get('source_checks') if isinstance(report.get('source_checks'), dict) else {}
+            history_added = checks.get('history_added')
+            if type(history_added) is int and history_added > 0:
+                self.status(f'Found {history_added} better price(s) at new sources and updated History.')
+            else:
+                self.status('Site discovery could not complete; it will retry later.')
         else:
             count = report.get('added')
             count = count if type(count) is int and 0 <= count <= 3 else 0
-            self.status(f'Added {count} screened shopping site(s). Delivery and merchant safety remain unverified.')
+            checks = report.get('source_checks') if isinstance(report.get('source_checks'), dict) else {}
+            history_added = checks.get('history_added')
+            if type(history_added) is int and history_added > 0:
+                self.status(f'Added {count} screened shopping site(s). Found {history_added} better price(s) and updated History.')
+            else:
+                self.status(f'Added {count} screened shopping site(s). Delivery and merchant safety remain unverified.')
+        if (self.on_complete is not None and not self.cancel.is_set()
+                and report.get('status') != 'cancelled'):
+            try:
+                self.on_complete(report)
+            except Exception:
+                pass
         self._schedule(0 if self.pending else 30000)
         return True
 

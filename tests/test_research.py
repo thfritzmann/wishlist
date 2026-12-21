@@ -499,7 +499,9 @@ class MarketplaceLibraryTests(unittest.TestCase):
             self.assertTrue(query.startswith("site:" + host))
 
     def test_missing_library_falls_back(self):
-        with patch.object(ml, "library_path", return_value=Path("does-not-exist.md")):
+        import site_catalog
+        with patch.object(ml, "library_path", return_value=Path("does-not-exist.md")), \
+                patch.object(site_catalog, "sources", return_value=[]):
             sources = ml.load(force=True)
             self.assertTrue(sources)
             self.assertTrue(all(source.source_id.startswith("fallback-") for source in sources))

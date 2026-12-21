@@ -65,6 +65,19 @@ class CatalogTests(Fixtures):
         with closing(sqlite3.connect(self.path)) as db, db:self.assertEqual(db.execute('SELECT added_utc,evidence_url,status FROM sites').fetchone(),before)
         with patch.object(library,'load',side_effect=AssertionError('recursive load')):self.assertEqual(len(catalog.sources(self.path)),1)
 
+    def test_discover_report_and_discovered_sites_expose_added_source_records(self):
+        report=self.discover()
+        added=report['added_sites']
+        self.assertEqual(len(added),1)
+        record=added[0]
+        self.assertEqual(record['host'],'merchant-alpha.com')
+        self.assertEqual(record['url'],URL)
+        self.assertEqual(record['title'],'Mint dental floss')
+        self.assertIn('personal care',record['categories'])
+        discovered=catalog.discovered_sites(self.path)
+        self.assertEqual(discovered,[record])
+        self.assertEqual(catalog.discovered_sites(Path(self.path).parent/'missing.sqlite'),[])
+
     def test_tombstones_normalize_www_are_idempotent_and_win_mid_fetch(self):
         self.assertTrue(catalog.remove_site('WWW.MERCHANT-ALPHA.COM.',self.path))
         self.assertFalse(catalog.remove_site('merchant-alpha.com',self.path))
@@ -475,6 +488,31 @@ class CatalogProviderTests(Fixtures):
         response.read1.side_effect=[b'not json',b'']
         with patch.object(catalog,'_resolve',return_value=PUBLIC),patch.object(catalog,'_PinnedHTTPSConnection',return_value=connection),patch.object(transport.budget,'rate'):
             with self.assertRaisesRegex(catalog.CatalogError,'invalid JSON'):transport.post_json(catalog._CATALOG_ENDPOINT,{})
+
+
+    def test_shop_search_pins_catalog_filters_to_the_merchant_host(self):
+        reply=self.reply([
+            {'title':'Mint floss','variants':[{'url':'https://www.merchant-a.com/products/floss#frag'},
+                                             {'url':'https://www.merchant-a.com/products/floss?variant=1'}]},
+            {'title':'Other host','variants':[{'url':'https://merchant-b.com/products/x'}]},
+            {'title':'Listing','variants':[{'url':'https://merchant-a.com/collections/all'}]},
+            {'title':'Second','variants':[{'url':'https://merchant-a.com/products/mint'}]},
+            {'title':'Third','variants':[{'url':'https://merchant-a.com/products/third'}]}])
+        with patch.object(catalog._Transport,'post_json',return_value=reply) as post:
+            results=catalog.search_shop_products('www.merchant-a.com','mint floss',limit=2)
+        self.assertEqual([item['url'] for item in results],
+                         ['https://www.merchant-a.com/products/floss','https://merchant-a.com/products/mint'])
+        self.assertEqual([item['title'] for item in results],['Mint floss','Second'])
+        arguments=post.call_args.args[1]['params']['arguments']
+        self.assertEqual(post.call_args.args[0],catalog._CATALOG_ENDPOINT)
+        self.assertEqual(arguments['catalog']['filters']['shops'],['merchant-a.com'])
+        self.assertEqual(arguments['catalog']['query'],'mint floss')
+        with patch.object(catalog._Transport,'post_json',return_value=reply) as post:
+            clamped=catalog.search_shop_products('merchant-a.com','floss',limit=0)
+            empty=catalog.search_shop_products('merchant-a.com','   ')
+        self.assertEqual(len(clamped),1)
+        self.assertEqual(empty,[])
+        self.assertEqual(post.call_args.args[1]['params']['arguments']['catalog']['pagination']['limit'],4)
 
 
 class SharedCooldownTests(unittest.TestCase):

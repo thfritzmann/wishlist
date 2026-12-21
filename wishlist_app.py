@@ -32,6 +32,7 @@ import price_history
 from research_progress import ProgressUpdate, ProgressView, report as report_progress
 import scheduler
 from similar_identity import is_original_product
+import source_price_checks
 import wishlist_browser
 from web_research import (
     bing_shopping_search,
@@ -3937,11 +3938,15 @@ class WishlistApp:
         self.tracking_hourly_var = tk.BooleanVar(value=bool(self.settings.get("tracking_hourly", True)))
         self.discovery_enabled_var = tk.BooleanVar(value=bool(self.settings.get("discovery_enabled", True)))
         self.discovery_status_var = tk.StringVar(value="Categorized shopping-site discovery runs only while this app is open and idle.")
+        self.console_lines: list[str] = []
+        self._last_discovery_console = ""
         self._configure_style()
         self._build_ui()
         self.discovery = IdleDiscovery(self.root, self.bus, busy=self._discovery_busy,
             snapshot=lambda: {"base_url": self.local_base_url_var.get().strip()},
-            enabled=lambda: bool(self.discovery_enabled_var.get()), status=self.discovery_status_var.set)
+            enabled=lambda: bool(self.discovery_enabled_var.get()), status=self._set_discovery_status,
+            check_sources=self._check_new_sources, check_snapshot=self._source_check_settings,
+            on_complete=self._on_discovery_complete)
         self.discovery.start()
         self.notebook.bind("<<NotebookTabChanged>>", self._on_notebook_tab_changed)
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
@@ -4016,12 +4021,15 @@ class WishlistApp:
         self.research_tab = ttk.Frame(self.notebook, padding=12)
         self.joplin_tab = ttk.Frame(self.notebook, padding=12)
         self.history_tab = ttk.Frame(self.notebook, padding=12)
+        self.console_tab = ttk.Frame(self.notebook, padding=12)
         self.notebook.add(self.research_tab, text="Research")
         self.notebook.add(self.joplin_tab, text="Joplin")
         self.notebook.add(self.history_tab, text="History")
+        self.notebook.add(self.console_tab, text="Console")
         self._build_research_tab()
         self._build_joplin_tab()
         self._build_history_tab()
+        self._build_console_tab()
         self.companion = companion_desktop.DesktopCompanion(self)
         footer = ttk.Frame(outer)
         # Pack the footer from the bottom before the notebook: pack reserves space in
@@ -4352,6 +4360,163 @@ class WishlistApp:
         self._refresh_tracking_status()
 
 
+    def _build_console_tab(self) -> None:
+        top = ttk.Frame(self.console_tab)
+        top.pack(fill="x", pady=(0, 6))
+        ttk.Label(top, text="Live activity · site searches, History updates and Telegram alerts").pack(side="left")
+        self.console_autoscroll_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(top, text="Auto-scroll", variable=self.console_autoscroll_var).pack(side="right")
+        ttk.Button(top, text="Clear", command=self.clear_console).pack(side="right", padx=8)
+
+        status = ttk.LabelFrame(self.console_tab, text="Current activity", padding=8)
+        status.pack(fill="x", pady=(0, 8))
+        row = ttk.Frame(status)
+        row.pack(fill="x")
+        ttk.Label(row, text="Site search", width=12).pack(side="left")
+        ttk.Label(row, textvariable=self.discovery_status_var, style="Sub.TLabel", wraplength=820).pack(side="left", fill="x", expand=True)
+        row = ttk.Frame(status)
+        row.pack(fill="x", pady=(4, 0))
+        ttk.Label(row, text="History", width=12).pack(side="left")
+        ttk.Label(row, textvariable=self.tracking_status_var, style="Sub.TLabel", wraplength=820).pack(side="left", fill="x", expand=True)
+
+        body = ttk.Frame(self.console_tab)
+        body.pack(fill="both", expand=True)
+        self.console_text = tk.Text(body, wrap="word", height=18, state="disabled", font=("Consolas", 9))
+        scroll = ttk.Scrollbar(body, orient="vertical", command=self.console_text.yview)
+        self.console_text.configure(yscrollcommand=scroll.set)
+        self.console_text.pack(side="left", fill="both", expand=True)
+        scroll.pack(side="right", fill="y")
+        self.console_lines = []
+        self._append_console("System", "Console ready. Site-search progress and History updates appear here.")
+
+
+    def _append_console(self, category: str, message: str) -> None:
+        lines = getattr(self, "console_lines", None)
+        if lines is None:
+            return
+        clean = " ".join(str(message or "").split())
+        if not clean:
+            return
+        stamp = datetime.now().strftime("%H:%M:%S")
+        line = f"[{stamp}] [{category}] {clean[:500]}"
+        lines.append(line)
+        prune = len(lines) > 500
+        if prune:
+            del lines[0]
+        widget = getattr(self, "console_text", None)
+        if widget is None:
+            return
+        try:
+            widget.configure(state="normal")
+            if prune:
+                widget.delete("1.0", "2.0")
+            widget.insert("end", line + "\n")
+            widget.configure(state="disabled")
+            auto = getattr(self, "console_autoscroll_var", None)
+            if auto is None or auto.get():
+                widget.see("end")
+        except Exception:
+            pass
+
+
+    def clear_console(self) -> None:
+        lines = getattr(self, "console_lines", None)
+        if lines is None:
+            return
+        lines.clear()
+        widget = getattr(self, "console_text", None)
+        if widget is not None:
+            try:
+                widget.configure(state="normal")
+                widget.delete("1.0", "end")
+                widget.configure(state="disabled")
+            except Exception:
+                pass
+        self._append_console("System", "Console cleared.")
+
+
+    def _set_discovery_status(self, message) -> None:
+        text = str(message or "")
+        try:
+            self.discovery_status_var.set(text)
+        except Exception:
+            pass
+        if text and text != getattr(self, "_last_discovery_console", ""):
+            self._last_discovery_console = text
+            self._append_console("Site search", text)
+
+
+    def _source_check_settings(self) -> dict:
+        snapshot = dict(getattr(self, "settings", {}) or {})
+        snapshot.update(
+            zipcode=self.zip_var.get().strip() if hasattr(self, "zip_var") else "",
+            tax_rate=self.tax_var.get().strip() if hasattr(self, "tax_var") else "",
+            telegram_chat_id=self.telegram_chat_var.get().strip() if hasattr(self, "telegram_chat_var") else "",
+            telegram_notify=bool(self.telegram_notify_var.get()) if hasattr(self, "telegram_notify_var") else True,
+            browser_enabled=bool(self.browser_enabled_var.get()) if hasattr(self, "browser_enabled_var") else True,
+        )
+        return snapshot
+
+
+    def _check_new_sources(self, sources, *, cancelled, progress, settings):
+        added, seen = [], set()
+        for source in sources or []:
+            if not isinstance(source, dict):
+                continue
+            host = str(source.get("host") or "").strip().lower().removeprefix("www.")
+            if host and host not in seen:
+                seen.add(host)
+                added.append(source)
+        try:
+            for source in source_price_checks.pending_sources():
+                host = str(source.get("host") or "").strip().lower().removeprefix("www.")
+                if host and host not in seen:
+                    seen.add(host)
+                    added.append(source)
+        except Exception:
+            pass
+        if not added:
+            return {}
+
+        def report(event):
+            event = dict(event) if isinstance(event, dict) else {}
+            message = event.pop("message", "")
+            progress(event)
+            if message:
+                self.bus.put(("console_log", "Source check", str(message)[:600]))
+
+        try:
+            return source_price_checks.check_new_sources(
+                added, settings=settings, cancelled=cancelled, progress=report)
+        except Exception as exc:
+            self.bus.put(("console_log", "Source check", f"New-source price check failed: {str(exc)[:200]}"))
+            return {"error": "New-source price check failed."}
+
+
+    def _on_discovery_complete(self, report) -> None:
+        if not isinstance(report, dict):
+            return
+        added = report.get("added_sites") if isinstance(report.get("added_sites"), list) else []
+        hosts = [str(item.get("host")) for item in added if isinstance(item, dict) and item.get("host")]
+        if hosts:
+            self._append_console("Site search", "New library source(s): " + ", ".join(hosts[:5]))
+        checks = report.get("source_checks")
+        if isinstance(checks, dict):
+            if checks.get("error"):
+                self._append_console("Source check", str(checks.get("error"))[:300])
+            else:
+                self._append_console(
+                    "Source check",
+                    f"Checked {checks.get('sources_checked', 0)} source(s), {checks.get('pages_checked', 0)} listing(s); "
+                    f"{checks.get('better_prices', 0)} better price(s), {checks.get('history_added', 0)} History update(s), "
+                    f"{checks.get('alerts_sent', 0)} Telegram alert(s).")
+            if checks.get("history_added"):
+                try:
+                    self.refresh_history()
+                except Exception:
+                    pass
+
+
     def refresh_history(self) -> None:
         import price_tracking
 
@@ -4584,6 +4749,14 @@ class WishlistApp:
             return
         if selected == str(self.history_tab):
             self.refresh_history()
+        if selected == str(getattr(self, "console_tab", "")):
+            widget = getattr(self, "console_text", None)
+            auto = getattr(self, "console_autoscroll_var", None)
+            try:
+                if widget is not None and (auto is None or auto.get()):
+                    widget.see("end")
+            except Exception:
+                pass
         if (
             selected == str(self.joplin_tab)
             and not self.joplin_tree_loaded
@@ -5323,9 +5496,13 @@ class WishlistApp:
         if companion is not None and companion.handle_event(item):
             return
         kind = item[0]
+        if kind == "console_log":
+            self._append_console(str(item[1]), str(item[2]))
+            return
         if kind == "tracking_progress":
             self.tracking_progress.update(item[1])
             self.tracking_status_var.set(str(item[1]))
+            self._append_console("History", str(item[1]))
             return
         if kind == "tracking_done":
             _, summary, state, configuration = item
@@ -5338,6 +5515,7 @@ class WishlistApp:
             if configuration and configuration.get("status"):
                 detail += " · " + str(configuration["status"])
             self.tracking_status_var.set(detail)
+            self._append_console("History", detail)
             state = summary.get("state") or ("skipped" if summary.get("skipped") or not summary.get("attempted") else "complete")
             self.tracking_progress.finish(detail, state=state)
             self.refresh_history()
@@ -5348,6 +5526,7 @@ class WishlistApp:
             self._set_tracking_busy(False)
             self.tracking_status_var.set("Daily price tracking failed: " + item[1])
             self.tracking_progress.finish("Price check failed · " + item[1], state="error")
+            self._append_console("History", "Price tracking failed: " + str(item[1])[:300])
             return
         if kind == "research_done":
             _, output, warnings, output_mode, method = item
@@ -5377,6 +5556,9 @@ class WishlistApp:
                 self.status_var.set(
                     f"Recorded {saved['points']} price point(s) for {saved['products']} product(s)."
                 )
+                self._append_console("History", f"Recorded {saved['points']} price point(s) for {saved['products']} product(s).")
+            elif saved.get("error"):
+                self._append_console("History", "Research finished, but History could not be saved: " + str(saved["error"])[:300])
             self.refresh_history()
             self._notify_research_complete(output, warnings, provider_label)
             options_summary = "Up to 10 verified similar offers per product; review any reported shortfall"
@@ -5656,6 +5838,7 @@ class WishlistApp:
             self._last_hourly_slot = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H")
         self.tracking_progress.update(ProgressUpdate(f"Preparing {mode} History price check…", stage="history"))
         self.tracking_status_var.set("Saving daily tracking settings…" if configure else "Checking tracked product prices…")
+        self._append_console("History", f"Starting {mode} History price check…" if not configure else "Saving daily History tracking settings…")
 
         def worker():
             try:

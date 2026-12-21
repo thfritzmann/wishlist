@@ -157,6 +157,69 @@ class IdleDiscoveryTests(unittest.TestCase):
         self.controller.handle_event(('discovery_done', self.controller.token, {'status': 'budget_exhausted', 'added': 0}))
         self.assertIn('could not complete', self.statuses[-1])
 
+    def test_source_check_runs_after_discovery_with_snapshot_and_history_status(self):
+        source_calls, completed = [], []
+        snapshot = {'zipcode': '10001', 'telegram_chat_id': '9250414461', 'telegram_notify': True}
+        def check_sources(added, *, cancelled, progress, settings):
+            source_calls.append((list(added), cancelled(), dict(settings)))
+            progress({'stage': 'source_check', 'host': 'newshop.com', 'completed': 0, 'total': 1})
+            return {'sources_checked': 1, 'better_prices': 1, 'history_added': 1, 'alerts_sent': 1}
+        def discover(**kwargs):
+            return {'status': 'completed', 'added': 1,
+                    'added_sites': [{'host': 'newshop.com', 'categories': ['home']}]}
+        self.controller = IdleDiscovery(self.root, self.bus, busy=lambda: self.busy,
+            snapshot=lambda: {'base_url': 'http://localhost:1235/v1'}, enabled=lambda: self.enabled,
+            status=self.statuses.append, discover=discover, thread_factory=DeferredThread,
+            clock=lambda: self.now, check_sources=check_sources,
+            check_snapshot=lambda: snapshot, on_complete=completed.append)
+        self.begin()
+        self.finish()
+        self.assertEqual(source_calls,
+                         [([{'host': 'newshop.com', 'categories': ['home']}], False, snapshot)])
+        self.assertIn('Checking new source newshop.com for better prices…', self.statuses)
+        self.assertIn('Added 1 screened shopping site(s). Found 1 better price(s) and updated History.',
+                      self.statuses[-1])
+        self.assertEqual(len(completed), 1)
+        self.assertEqual(completed[0]['source_checks']['history_added'], 1)
+    def test_cancelled_discovery_skips_source_check_and_completion_callback(self):
+        source_calls, completed = [], []
+        def discover(**kwargs):
+            return {'status': 'cancelled'}
+        self.controller = IdleDiscovery(self.root, self.bus, busy=lambda: self.busy,
+            snapshot=lambda: {'base_url': 'http://localhost:1235/v1'}, enabled=lambda: self.enabled,
+            status=self.statuses.append, discover=discover, thread_factory=DeferredThread,
+            clock=lambda: self.now, check_sources=lambda *args, **kwargs: source_calls.append(args),
+            on_complete=completed.append)
+        self.begin()
+        self.controller.defer('research', lambda: None)
+        self.finish()
+        self.assertEqual(source_calls, [])
+        self.assertEqual(completed, [])
+    def test_rate_limited_discovery_still_checks_pending_sources(self):
+        source_calls, completed = [], []
+        def check_sources(added, *, cancelled, progress, settings):
+            source_calls.append(list(added))
+            return {}
+        def discover(**kwargs):
+            return {'status': 'rate_limited'}
+        self.controller = IdleDiscovery(self.root, self.bus, busy=lambda: self.busy,
+            snapshot=lambda: {'base_url': 'http://localhost:1235/v1'}, enabled=lambda: self.enabled,
+            status=self.statuses.append, discover=discover, thread_factory=DeferredThread,
+            clock=lambda: self.now, check_sources=check_sources, on_complete=completed.append)
+        self.begin()
+        self.finish()
+        self.assertEqual(source_calls, [[]])
+        self.assertIn('rate-limiting', self.statuses[-1])
+        self.assertEqual(len(completed), 1)
+        self.assertEqual(completed[0]['status'], 'rate_limited')
+    def test_idle_discovery_without_pending_work_emits_no_source_check_status(self):
+        completed = []
+        self.controller.check_sources = lambda added, *, cancelled, progress, settings: {}
+        self.controller.on_complete = completed.append
+        self.begin()
+        self.finish()
+        self.assertFalse(any('Checking new source' in text for text in self.statuses))
+        self.assertNotIn('source_checks', completed[0])
     def test_start_failure_does_not_block_foreground_or_duplicate_timers(self):
         def failing_factory(**kwargs):
             raise RuntimeError('private failure')
