@@ -18,7 +18,7 @@ import urllib.request
 import webbrowser
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 import tkinter as tk
@@ -3938,6 +3938,7 @@ class WishlistApp:
         self.tracking_hourly_var = tk.BooleanVar(value=bool(self.settings.get("tracking_hourly", True)))
         self.discovery_enabled_var = tk.BooleanVar(value=bool(self.settings.get("discovery_enabled", True)))
         self.discovery_status_var = tk.StringVar(value="Categorized shopping-site discovery runs only while this app is open and idle.")
+        self.console_next_search_var = tk.StringVar(value="Next site search: waiting for the first idle pass.")
         self.console_lines: list[str] = []
         self._last_discovery_console = ""
         self._configure_style()
@@ -3946,7 +3947,7 @@ class WishlistApp:
             snapshot=lambda: {"base_url": self.local_base_url_var.get().strip()},
             enabled=lambda: bool(self.discovery_enabled_var.get()), status=self._set_discovery_status,
             check_sources=self._check_new_sources, check_snapshot=self._source_check_settings,
-            on_complete=self._on_discovery_complete)
+            on_complete=self._on_discovery_complete, on_schedule=self._on_site_search_schedule)
         self.discovery.start()
         self.notebook.bind("<<NotebookTabChanged>>", self._on_notebook_tab_changed)
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
@@ -4378,6 +4379,10 @@ class WishlistApp:
         row.pack(fill="x", pady=(4, 0))
         ttk.Label(row, text="History", width=12).pack(side="left")
         ttk.Label(row, textvariable=self.tracking_status_var, style="Sub.TLabel", wraplength=820).pack(side="left", fill="x", expand=True)
+        row = ttk.Frame(status)
+        row.pack(fill="x", pady=(4, 0))
+        ttk.Label(row, text="Schedule", width=12).pack(side="left")
+        ttk.Label(row, textvariable=self.console_next_search_var, style="Sub.TLabel", wraplength=820).pack(side="left", fill="x", expand=True)
 
         body = ttk.Frame(self.console_tab)
         body.pack(fill="both", expand=True)
@@ -4433,6 +4438,27 @@ class WishlistApp:
             except Exception:
                 pass
         self._append_console("System", "Console cleared.")
+
+
+    def _on_site_search_schedule(self, seconds) -> None:
+        var = getattr(self, "console_next_search_var", None)
+        if var is None:
+            return
+        try:
+            if seconds is None:
+                var.set("Next site search: paused while another task runs")
+                return
+            seconds = max(0.0, float(seconds))
+            when = datetime.now() + timedelta(seconds=seconds)
+            if seconds <= 1:
+                text = "Next site search: now"
+            elif seconds < 90:
+                text = f"Next site search: {when.strftime('%H:%M:%S')} (in about {max(1, round(seconds))} sec)"
+            else:
+                text = f"Next site search: {when.strftime('%H:%M')} (in about {max(1, round(seconds / 60))} min)"
+            var.set(text)
+        except Exception:
+            pass
 
 
     def _set_discovery_status(self, message) -> None:
@@ -4500,11 +4526,14 @@ class WishlistApp:
         hosts = [str(item.get("host")) for item in added if isinstance(item, dict) and item.get("host")]
         if hosts:
             self._append_console("Site search", "New library source(s): " + ", ".join(hosts[:5]))
+        errors = report.get("errors")
+        if isinstance(errors, list) and errors:
+            self._append_console("Site search", "Candidate notes: " + "; ".join(str(item)[:140] for item in errors[:3]))
         checks = report.get("source_checks")
         if isinstance(checks, dict):
             if checks.get("error"):
                 self._append_console("Source check", str(checks.get("error"))[:300])
-            else:
+            elif not (checks.get("throttled") and not checks.get("sources_checked")):
                 self._append_console(
                     "Source check",
                     f"Checked {checks.get('sources_checked', 0)} source(s), {checks.get('pages_checked', 0)} listing(s); "
@@ -5497,7 +5526,9 @@ class WishlistApp:
             return
         kind = item[0]
         if kind == "console_log":
-            self._append_console(str(item[1]), str(item[2]))
+            category = str(item[1]) if len(item) > 1 and item[1] else "System"
+            message = str(item[2]) if len(item) > 2 and item[2] is not None else ""
+            self._append_console(category, message)
             return
         if kind == "tracking_progress":
             self.tracking_progress.update(item[1])

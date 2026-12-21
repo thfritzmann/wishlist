@@ -1,4 +1,5 @@
 """Offline better-price checks for newly discovered library sources."""
+from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 import tempfile
@@ -8,6 +9,7 @@ from unittest.mock import Mock, patch
 import notifications
 import price_history
 import price_tracking
+import site_catalog
 import source_price_checks
 
 
@@ -35,6 +37,8 @@ class SourcePriceCheckTests(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         self.path = Path(folder.name) / 'history.db'
         self.addCleanup(patch.stopall)
+        site_catalog.reset_catalog_cooldown()
+        self.addCleanup(site_catalog.reset_catalog_cooldown)
         patch.object(notifications, 'load_secret', return_value='').start()
 
     def watch(self, key, title, url, total, **extra):
@@ -305,6 +309,231 @@ class SourcePriceCheckTests(unittest.TestCase):
         source_price_checks.mark_source_checked('www.newshop.com', self.path)
         with patch.object(site_catalog, 'discovered_sites', return_value=discovered):
             self.assertEqual(source_price_checks.pending_sources(path=self.path, site_path=self.path), [])
+
+    def test_rate_limit_stops_batch_immediately_and_pauses_until_cooldown_ends(self):
+        for index in range(3):
+            self.watch(f'RL-{index}', f'Mint dental floss {index}',
+                       f'https://oldshop.com/products/rl-{index}', 150.0)
+        search = Mock(side_effect=site_catalog._SearchRefused('search provider refused the query (HTTP 429)'))
+        events = []
+        with patch.object(site_catalog, '_CATALOG_BACKOFF', 60.0):
+            summary = source_price_checks.check_new_sources(
+                [{'host': 'newshop.com', 'categories': ['personal care']}], path=self.path,
+                search_shop=search, fetcher=Mock(), sender=Mock(), progress=events.append)
+        self.assertEqual(search.call_count, 1)
+        self.assertTrue(summary['throttled'])
+        self.assertEqual(summary['retry_after'], 60)
+        self.assertEqual(summary['products_checked'], 1)
+        self.assertEqual(source_price_checks.checked_products('newshop.com', self.path), set())
+        self.assertEqual(source_price_checks.checked_sources(self.path), set())
+        messages = [event.get('message', '') for event in events]
+        self.assertTrue(any('rate-limited' in text for text in messages))
+        self.assertTrue(any('cooldown' in text for text in messages))
+
+        with patch.object(site_catalog, 'catalog_cooldown_remaining', return_value=42.0):
+            search2 = Mock()
+            again = source_price_checks.check_new_sources(
+                [{'host': 'newshop.com', 'categories': ['personal care']}], path=self.path,
+                search_shop=search2, fetcher=Mock(), sender=Mock(), progress=events.append)
+        search2.assert_not_called()
+        self.assertTrue(again['throttled'])
+        self.assertEqual(again['retry_after'], 42)
+        self.assertEqual(again['sources_checked'], 0)
+
+    def test_repeated_failures_exhaust_attempts_without_starving_other_products(self):
+        for index in range(4):
+            self.watch(f'FAIL-{index}', f'Mint dental floss option {index}',
+                       f'https://oldshop.com/products/fail-{index}', 150.0)
+        source = [{'host': 'newshop.com', 'categories': ['personal care']}]
+        search = Mock(side_effect=RuntimeError('catalog offline'))
+        counts = []
+        for _ in range(6):
+            summary = source_price_checks.check_new_sources(
+                source, path=self.path, search_shop=search, fetcher=Mock(),
+                sender=Mock(), progress=lambda event: None)
+            counts.append(summary['products_checked'])
+            if source_price_checks.checked_sources(self.path):
+                break
+        self.assertEqual(source_price_checks.checked_sources(self.path), {'newshop.com'})
+        self.assertEqual(source_price_checks.checked_products('newshop.com', self.path),
+                         {f'FAIL-{index}' for index in range(4)})
+        # Two attempts per product, with unattempted products checked first.
+        self.assertLessEqual(max(counts), source_price_checks.MAX_CONSECUTIVE_FAILURES)
+        self.assertEqual(sum(counts), 8)
+        self.assertEqual(search.call_count, 8)
+
+    def test_single_transient_failure_retries_on_the_next_pass_and_completes(self):
+        self.watch('TRANSIENT', 'Mint dental floss transient', 'https://oldshop.com/products/transient', 150.0)
+        calls = {'n': 0}
+        def flaky(host, query, limit):
+            calls['n'] += 1
+            if calls['n'] == 1:
+                raise RuntimeError('temporary network failure')
+            return []
+        source = [{'host': 'secondshop.com', 'categories': ['personal care']}]
+        first = source_price_checks.check_new_sources(
+            source, path=self.path, search_shop=flaky, fetcher=Mock(),
+            sender=Mock(), progress=lambda event: None)
+        self.assertEqual(first['products_checked'], 1)
+        self.assertEqual(source_price_checks.checked_sources(self.path), set())
+        self.assertEqual(source_price_checks.checked_products('secondshop.com', self.path), set())
+        second = source_price_checks.check_new_sources(
+            source, path=self.path, search_shop=flaky, fetcher=Mock(),
+            sender=Mock(), progress=lambda event: None)
+        self.assertEqual(second['products_checked'], 1)
+        self.assertIn('secondshop.com', source_price_checks.checked_sources(self.path))
+
+    def test_time_budget_pauses_and_resumes_on_next_pass(self):
+        for index in range(3):
+            self.watch(f'BUDGET-{index}', f'Mint dental floss budget {index}',
+                       f'https://oldshop.com/products/budget-{index}', 150.0)
+        clock = {'now': 0.0}
+        events = []
+        def search(host, query, limit):
+            clock['now'] += 30.0
+            return []
+        source = [{'host': 'newshop.com', 'categories': ['personal care']}]
+        summary = source_price_checks.check_new_sources(
+            source, path=self.path, search_shop=search, fetcher=Mock(), sender=Mock(),
+            progress=events.append, clock=lambda: clock['now'], time_budget=45)
+        self.assertEqual(summary['products_checked'], 2)
+        self.assertEqual(len(source_price_checks.checked_products('newshop.com', self.path)), 2)
+        self.assertEqual(source_price_checks.checked_sources(self.path), set())
+        self.assertTrue(any('time budget' in event.get('message', '') for event in events))
+        resumed = source_price_checks.check_new_sources(
+            source, path=self.path, search_shop=search, fetcher=Mock(), sender=Mock(),
+            progress=events.append, clock=lambda: clock['now'], time_budget=45)
+        self.assertEqual(resumed['products_checked'], 1)
+        self.assertEqual(source_price_checks.checked_sources(self.path), {'newshop.com'})
+
+    def test_malformed_inputs_fetches_and_callback_failures_are_tolerated(self):
+        empty = source_price_checks.check_new_sources(None, path=self.path)
+        self.assertEqual(empty['sources_checked'], 0)
+        junk = source_price_checks.check_new_sources(
+            [None, 'x', {}, {'host': ''}, {'host': 'not a host'}, {'host': 'bad..host'}],
+            path=self.path, progress=lambda event: None)
+        self.assertEqual((junk['sources_checked'], junk['products_checked']), (0, 0))
+
+        self.watch('WEIRD', ('Mint dental floss \u2603 ' * 50), 'https://oldshop.com/products/weird', 150.0)
+        def raising_progress(event):
+            raise RuntimeError('progress callback failed')
+        def search(host, query, limit):
+            return [None, 5, {}, {'url': 'http://insecure.com/p'}, {'url': 'https://newshop.com/'},
+                    {'url': 'https://other.com/products/x', 'title': 'x'},
+                    {'url': 'https://newshop.com/products/a', 'title': 'Mint dental floss'},
+                    {'url': 'https://newshop.com/products/b', 'title': 'Mint dental floss'}]
+        pages = iter(['not-a-dict'])
+        def fetcher(url, zipcode):
+            try:
+                return next(pages)
+            except StopIteration:
+                raise RuntimeError('headless browser failed')
+        summary = source_price_checks.check_new_sources(
+            [{'host': 'newshop.com', 'categories': ['personal care', None, 5]}],
+            path=self.path, settings=None, search_shop=search, fetcher=fetcher,
+            sender=Mock(), progress=raising_progress, now=datetime(2026, 12, 20, 12, 0))
+        self.assertEqual(summary['products_checked'], 1)
+        self.assertEqual(summary['pages_checked'], 2)
+        self.assertEqual(summary['better_prices'], 0)
+        self.assertEqual(source_price_checks.checked_sources(self.path), {'newshop.com'})
+
+        unavailable = source_price_checks.check_new_sources(
+            [{'host': 'secondshop.com', 'categories': ['personal care']}],
+            path=self.path.parent, search_shop=Mock(), fetcher=Mock())
+        self.assertIn('History is unavailable', unavailable['errors'][0])
+        self.assertEqual(unavailable['products_checked'], 0)
+
+    def test_telegram_send_failure_is_reported_but_the_offer_is_kept(self):
+        self.watch('OLD-TG', 'Mint dental floss', 'https://oldshop.com/products/floss-tg', 150.0,
+                   identifiers={'gtin': '0123456789012'})
+        url = 'https://newshop.com/products/mint-floss-tg'
+        sender = Mock(side_effect=RuntimeError('telegram is down'))
+        with patch.object(notifications, 'load_secret', return_value='token-xyz'):
+            summary = source_price_checks.check_new_sources(
+                [{'host': 'newshop.com', 'categories': ['personal care']}], path=self.path,
+                settings={'telegram_chat_id': '9250414461', 'telegram_notify': True},
+                search_shop=lambda host, query, limit: [{'url': url, 'title': 'Mint dental floss'}],
+                fetcher=lambda target, zipcode: _page(target, 'Mint dental floss', 100.0,
+                                                      identifiers={'gtin': '0123456789012'}),
+                sender=sender, progress=lambda event: None)
+        self.assertEqual((summary['better_prices'], summary['history_added'], summary['alerts_sent']), (1, 1, 0))
+        self.assertTrue(any('Telegram alert failed' in item for item in summary['errors']))
+        sender.assert_called_once()
+        self.assertEqual(self.tracked('OLD-TG')['status'], 'Best found: $100.00 at newshop.com')
+        self.assertEqual(price_tracking.best_offer('OLD-TG', self.path)['total'], 100.0)
+        self.assertIn(url, {row['key'] for row in price_tracking.list_tracked(path=self.path)})
+
+    def test_best_offers_lower_within_one_call_and_checked_sources_are_not_reprocessed(self):
+        self.watch('OLD-MULTI', 'Mint dental floss', 'https://oldshop.com/products/multi', 150.0,
+                   identifiers={'gtin': '0123456789012'})
+        prices = {'shop-a.com': 100.0, 'shop-b.com': 120.0, 'shop-c.com': 80.0}
+        findings = []
+        def search(host, query, limit):
+            return [{'url': f'https://{host}/products/mint', 'title': 'Mint dental floss'}]
+        def fetcher(url, zipcode):
+            host = url.split('/')[2]
+            return _page(url, 'Mint dental floss', prices[host], identifiers={'gtin': '0123456789012'})
+        summary = source_price_checks.check_new_sources(
+            [{'host': host, 'categories': ['personal care']} for host in prices],
+            path=self.path, search_shop=search, fetcher=fetcher, sender=Mock(),
+            progress=lambda event: None)
+        findings.extend(summary['findings'])
+        self.assertEqual([finding['new_total'] for finding in findings], [100.0, 80.0])
+        self.assertEqual(price_tracking.best_offer('OLD-MULTI', self.path)['total'], 80.0)
+        search_again = Mock()
+        repeat = source_price_checks.check_new_sources(
+            [{'host': 'shop-a.com', 'categories': ['personal care']}], path=self.path,
+            search_shop=search_again, fetcher=Mock(), sender=Mock(), progress=lambda event: None)
+        search_again.assert_not_called()
+        self.assertEqual((repeat['sources_checked'], repeat['products_checked']), (0, 0))
+
+    def test_old_progress_schema_is_migrated_and_treated_as_completed(self):
+        with closing(price_history.connect(self.path)) as db:
+            db.execute('DROP TABLE source_check_progress')
+            db.execute('CREATE TABLE source_check_progress (host TEXT NOT NULL, product_key TEXT NOT NULL, '
+                       'checked_utc TEXT NOT NULL, PRIMARY KEY(host, product_key))')
+            db.execute("INSERT INTO source_check_progress VALUES('newshop.com','OLD-1','2026-12-20T00:00:00+00:00')")
+            db.commit()
+        self.assertEqual(source_price_checks.checked_products('newshop.com', self.path), {'OLD-1'})
+        with closing(price_history.connect(self.path)) as db:
+            columns = {row[1] for row in db.execute('PRAGMA table_info(source_check_progress)')}
+        self.assertTrue({'attempts', 'done'} <= columns)
+
+    def test_watchlist_stress_bounded_batches_and_eventual_completion(self):
+        points = []
+        for index in range(36):
+            points.append({
+                'product_key': f'STRESS-{index}',
+                'url': f'https://oldshop.com/products/stress-{index}',
+                'title': f'Celadon Incense Burner {index}',
+                'section': 'Stress', 'kind': price_history.KIND_ORIGINAL, 'vendor': 'oldshop.com',
+                'item_price': 50.0, 'delivered_total': 50.0, 'quantity': 1, 'zipcode': '10001',
+                'tax_rate': 0, 'shipping': None, 'currency': 'USD', 'verification_state': 'merchant',
+                'identifiers': '', 'variants': {}, 'brand': '',
+            })
+        price_history.record_run(points, provider='fixture', source_name='fixture', path=self.path)
+        sources = [{'host': f'shop{index}.com', 'categories': ['personal care']} for index in range(4)]
+        hosts = {source['host'] for source in sources}
+        calls = []
+        def search(host, query, limit):
+            calls.append((host, query))
+            return []
+        passes = 0
+        while passes < 60:
+            summary = source_price_checks.check_new_sources(
+                sources, path=self.path, search_shop=search, fetcher=Mock(),
+                sender=Mock(), progress=lambda event: None)
+            passes += 1
+            self.assertLessEqual(summary['products_checked'],
+                                 source_price_checks.MAX_SOURCES * source_price_checks.MAX_PRODUCTS_PER_SOURCE)
+            self.assertLessEqual(summary['sources_checked'], source_price_checks.MAX_SOURCES)
+            if source_price_checks.checked_sources(self.path) == hosts:
+                break
+        self.assertEqual(source_price_checks.checked_sources(self.path), hosts)
+        self.assertEqual(len(calls), 36 * len(sources))
+        for host in hosts:
+            self.assertEqual(len(source_price_checks.checked_products(host, self.path)), 36)
+        self.assertLessEqual(passes, 60)
 
 
 if __name__ == '__main__':

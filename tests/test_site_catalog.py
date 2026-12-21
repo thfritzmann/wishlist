@@ -32,6 +32,11 @@ class Fixtures(unittest.TestCase):
         patch.object(catalog.socket,'getaddrinfo',side_effect=AssertionError('real DNS forbidden')).start()
         patch.object(catalog.socket,'socket',side_effect=AssertionError('real network forbidden')).start()
         patch.object(catalog,'_duckduckgo_blocked',return_value=False).start()
+        patch.object(catalog,'_CATALOG_MIN_INTERVAL',0).start()
+        catalog.reset_catalog_cooldown()
+        catalog.clear_dns_cache()
+        self.addCleanup(catalog.reset_catalog_cooldown)
+        self.addCleanup(catalog.clear_dns_cache)
         self.note_ddg_blocked=Mock()
         patch.object(catalog,'_note_duckduckgo_blocked',self.note_ddg_blocked).start()
     def discover(self,reply=None,**kw):
@@ -474,9 +479,11 @@ class CatalogProviderTests(Fixtures):
         self.assertEqual(json.loads(connection.request.call_args.kwargs['body']),{'x':1})
         with self.assertRaises(catalog.CatalogError):transport.post_json('https://evil-merchant.com/api/ucp/mcp',{})
         for status,expected in ((429,catalog._SearchRefused),(503,catalog._SearchRefused),(500,catalog.CatalogError),(302,catalog.CatalogError)):
+            catalog.reset_catalog_cooldown()
             connection.sock=Mock();response.status=status
             with patch.object(catalog,'_resolve',return_value=PUBLIC),patch.object(catalog,'_PinnedHTTPSConnection',return_value=connection),patch.object(transport.budget,'rate'):
                 with self.assertRaises(expected):transport.post_json(catalog._CATALOG_ENDPOINT,{})
+        catalog.reset_catalog_cooldown()
         connection.sock=Mock();response.status=200
         response.getheader.side_effect=lambda name,default=None:{'Content-Type':'text/html'}.get(name,default)
         with patch.object(catalog,'_resolve',return_value=PUBLIC),patch.object(catalog,'_PinnedHTTPSConnection',return_value=connection),patch.object(transport.budget,'rate'):
@@ -513,6 +520,119 @@ class CatalogProviderTests(Fixtures):
         self.assertEqual(len(clamped),1)
         self.assertEqual(empty,[])
         self.assertEqual(post.call_args.args[1]['params']['arguments']['catalog']['pagination']['limit'],4)
+
+
+    def test_catalog_cooldown_blocks_requests_and_backs_off_exponentially(self):
+        headers=Message();headers['Content-Type']='application/json'
+        response=Mock(status=429,headers=headers)
+        connection=Mock();connection.sock=Mock();connection.getresponse.return_value=response
+        transport=catalog._Transport(self.budget())
+        catalog.reset_catalog_cooldown()
+        with patch.object(catalog,'_resolve',return_value=PUBLIC),patch.object(catalog,'_PinnedHTTPSConnection',return_value=connection),patch.object(transport.budget,'rate'):
+            with self.assertRaises(catalog._SearchRefused):transport.post_json(catalog._CATALOG_ENDPOINT,{})
+        self.assertGreater(catalog.catalog_cooldown_remaining(),0)
+        with patch.object(catalog,'_resolve',return_value=PUBLIC),patch.object(catalog,'_PinnedHTTPSConnection',return_value=connection) as pinned:
+            with self.assertRaisesRegex(catalog._SearchRefused,'cooling down'):
+                transport.post_json(catalog._CATALOG_ENDPOINT,{})
+        pinned.assert_not_called()
+        catalog.reset_catalog_cooldown()
+        with patch.object(catalog.time,'monotonic',return_value=1000.0):
+            for seconds in (60,120,240,480,900,900):
+                catalog._note_catalog_refused()
+                self.assertEqual(catalog._CATALOG_BACKOFF,seconds)
+                self.assertAlmostEqual(catalog._CATALOG_COOLDOWN_UNTIL,1000.0+seconds)
+        self.assertTrue(catalog.is_rate_limit_error(catalog._SearchRefused('search provider refused the query (HTTP 429)')))
+        self.assertTrue(catalog.is_rate_limit_error(catalog.CatalogError(
+            'catalog is cooling down after rate limiting (5s remaining)')))
+        self.assertFalse(catalog.is_rate_limit_error(catalog.CatalogError('DNS resolver is still busy')))
+        catalog.reset_catalog_cooldown()
+
+    def test_catalog_requests_are_spaced_across_transports(self):
+        headers=Message();headers['Content-Type']='application/json'
+        response=Mock(status=200,headers=headers)
+        payload=b'{"result":{"structuredContent":{"ucp":{"status":"success"},"products":[]}}}'
+        response.getheader.side_effect=lambda name,default=None:{'Content-Type':'application/json'}.get(name,default)
+        connection=Mock();connection.getresponse.return_value=response
+        catalog.reset_catalog_cooldown()
+        with patch.object(catalog,'_CATALOG_MIN_INTERVAL',0.05), \
+             patch.object(catalog,'_resolve',return_value=PUBLIC), \
+             patch.object(catalog,'_PinnedHTTPSConnection',return_value=connection):
+            start=time.monotonic()
+            for _ in range(2):
+                connection.sock=Mock();response.read1.side_effect=[payload,b'']
+                transport=catalog._Transport(self.budget())
+                transport.post_json(catalog._CATALOG_ENDPOINT,{})
+            elapsed=time.monotonic()-start
+        self.assertGreaterEqual(elapsed,0.04)
+        catalog.reset_catalog_cooldown()
+
+    def test_catalog_dns_is_cached_and_busy_slot_waits_briefly(self):
+        catalog.clear_dns_cache()
+        with patch.object(catalog.socket,'getaddrinfo',return_value=PUBLIC) as dns:
+            with patch.object(catalog,'_DNS_CACHE_TTL',300.0):
+                catalog._resolve(catalog._CATALOG_HOST,self.budget())
+                catalog._resolve(catalog._CATALOG_HOST,self.budget())
+            self.assertEqual(dns.call_count,1)
+            catalog.clear_dns_cache()
+            with patch.object(catalog,'_DNS_CACHE_TTL',0.0):
+                catalog._resolve(catalog._CATALOG_HOST,self.budget())
+                catalog._resolve(catalog._CATALOG_HOST,self.budget())
+            self.assertEqual(dns.call_count,3)
+        catalog.clear_dns_cache()
+        self.assertTrue(catalog._DNS_SLOT.acquire(blocking=False))
+        def release():
+            time.sleep(0.08)
+            catalog._DNS_SLOT.release()
+        releaser=threading.Thread(target=release,daemon=True);releaser.start()
+        try:
+            with patch.object(catalog.socket,'getaddrinfo',return_value=PUBLIC):
+                addresses=catalog._resolve(catalog._CATALOG_HOST,self.budget())
+            self.assertTrue(addresses)
+        finally:
+            releaser.join(1)
+            if catalog._DNS_SLOT.acquire(blocking=False):
+                catalog._DNS_SLOT.release()
+        self.assertTrue(catalog._DNS_SLOT.acquire(blocking=False))
+        try:
+            with patch.object(catalog,'_DNS_SLOT_WAIT',0.05):
+                with self.assertRaisesRegex(catalog.CatalogError,'busy'):
+                    catalog._resolve('merchant-alpha.com',self.budget())
+        finally:
+            catalog._DNS_SLOT.release()
+
+    def test_shop_search_retries_transient_dns_busy_but_not_rate_limit_or_cancellation(self):
+        reply=self.reply([{'title':'Mint floss','variants':[{'url':'https://merchant-a.com/products/floss'}]}])
+        with patch.object(catalog,'_Transport') as transport_cls:
+            transport_cls.return_value.post_json.side_effect=[
+                catalog.CatalogError('DNS resolver is still busy'),reply]
+            with patch.object(catalog.time,'sleep') as sleep:
+                results=catalog.search_shop_products('merchant-a.com','floss')
+            self.assertEqual([item['url'] for item in results],['https://merchant-a.com/products/floss'])
+            self.assertEqual(transport_cls.return_value.post_json.call_count,2)
+            sleep.assert_called_once_with(catalog._TRANSIENT_RETRY_DELAY)
+            transport_cls.return_value.post_json.reset_mock()
+            transport_cls.return_value.post_json.side_effect=catalog._SearchRefused(
+                'search provider refused the query (HTTP 429)')
+            with self.assertRaises(catalog._SearchRefused):
+                catalog.search_shop_products('merchant-a.com','floss')
+            self.assertEqual(transport_cls.return_value.post_json.call_count,1)
+            transport_cls.return_value.post_json.reset_mock()
+            with self.assertRaises(catalog._Cancelled):
+                catalog.search_shop_products('merchant-a.com','floss',cancelled=lambda:True)
+            transport_cls.return_value.post_json.assert_not_called()
+
+    def test_discover_once_stress_skips_invalid_candidates_and_caps_work(self):
+        search=Mock(return_value=[None,'bad']+
+                    [{'url':'https://merchant-%d.com/products/floss'%i} for i in range(120)])
+        fetch=Mock(side_effect=lambda url,**kwargs:product(url))
+        started=time.monotonic()
+        report=self.discover(search=search,fetch=fetch,max_candidates=3,max_new=3,max_seconds=30)
+        self.assertLess(time.monotonic()-started,2.0)
+        self.assertEqual((report['status'],report['added'],report['checked'],report['candidates']),
+                         ('completed',3,3,3))
+        self.assertEqual(fetch.call_count,3)
+        self.assertEqual(len(report['added_sites']),3)
+        self.assertEqual(search.call_args.args[1],3)
 
 
 class SharedCooldownTests(unittest.TestCase):

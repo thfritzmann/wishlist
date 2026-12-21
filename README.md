@@ -14,7 +14,7 @@ Wishlist Researcher is a desktop app for Windows and Linux with an optional [iPh
 - Checks hourly while open and sends verified price-drop alerts promptly, showing original and new prices on separate lines with the product link. Daily summaries include price changes and shopping-site counts.
 - Discovers categorized shopping sites only while open and idle, with bounded checks and foreground priority. A screened commerce page is a research lead, not a guarantee of merchant safety or delivery eligibility.
 - When a new library source is discovered, automatically checks it for cheaper verified prices among tracked History products, adds cheaper offers to History, and sends a Telegram alert when notifications are configured.
-- Includes a **Console** tab that continuously updates with current site-search and History activity and a timestamped event log.
+- Includes a **Console** tab that continuously updates with current site-search and History activity, a timestamped event log, and a Schedule row showing when the next idle site search will run. Catalog requests are paced and back off automatically when the provider rate-limits, so site discovery and new-source checks keep making progress.
 - Shows real research and History progress, including unavailable attempts, without inventing progress percentages during model waits.
 - Keeps the existing item-price, tax, shipping, delivered-total and section-total format. Each source product can have up to ten similar offers; pack prices are compared as quoted, without inventing per-unit prices.
 - Sorts products within each section from the cheapest verified delivered total to the most expensive.

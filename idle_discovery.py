@@ -9,13 +9,15 @@ import time
 class IdleDiscovery:
     def __init__(self, root, bus, *, busy, snapshot, enabled, status,
                  discover=None, thread_factory=None, clock=time.monotonic,
-                 check_sources=None, check_snapshot=None, on_complete=None):
+                 check_sources=None, check_snapshot=None, on_complete=None, on_schedule=None):
         self.root, self.bus = root, bus
         self.busy, self.snapshot, self.enabled, self.status = busy, snapshot, enabled, status
         self.discover = discover
         self.check_sources = check_sources
         self.check_snapshot = check_snapshot
         self.on_complete = on_complete
+        self.on_schedule = on_schedule
+        self.source_check_after = 0.0
         self.thread_factory = thread_factory or threading.Thread
         self.clock = clock
         self.running = self.closed = False
@@ -29,6 +31,15 @@ class IdleDiscovery:
 
     def start(self):
         self._schedule(45000)
+        self._announce_schedule(max(0.0, self.next_run - self.clock()))
+
+    def _announce_schedule(self, seconds):
+        if self.on_schedule is None:
+            return
+        try:
+            self.on_schedule(seconds)
+        except Exception:
+            pass
 
     def _schedule(self, milliseconds):
         if self.closed:
@@ -50,6 +61,7 @@ class IdleDiscovery:
         self.pending[key] = (priority, self.sequence, callback)
         self.cancel.set()
         self.status('Pausing site discovery for your current task…')
+        self._announce_schedule(None)
         self._schedule(100)
         return True
 
@@ -62,6 +74,7 @@ class IdleDiscovery:
         else:
             self.next_run = self.clock() + 30
             self.status('Site discovery will resume when the app is idle.')
+            self._announce_schedule(max(0.0, self.next_run - self.clock()))
         self._schedule(100 if self.pending else 30000)
 
     def _tick(self):
@@ -107,6 +120,7 @@ class IdleDiscovery:
         self.cancel = threading.Event()
         self.token += 1
         token, cancelled = self.token, self.cancel
+        check_allowed = self.clock() >= self.source_check_after
         self.status('Looking for categorized shopping sites…')
 
         def worker():
@@ -122,7 +136,7 @@ class IdleDiscovery:
                                       progress=lambda event: self.bus.put(('discovery_progress', token, event)))
                     if not isinstance(report, dict):
                         report = {'status': 'error'}
-                    if (self.check_sources is not None and not cancelled.is_set()
+                    if (self.check_sources is not None and check_allowed and not cancelled.is_set()
                             and report.get('status') != 'cancelled'):
                         added_sites = report.get('added_sites')
                         if not isinstance(added_sites, list):
@@ -170,6 +184,10 @@ class IdleDiscovery:
         self.running = False
         self.next_run = self.clock() + 300
         report = item[2] if isinstance(item[2], dict) else {}
+        checks = report.get('source_checks') if isinstance(report.get('source_checks'), dict) else {}
+        retry_after = checks.get('retry_after')
+        if checks.get('throttled') and isinstance(retry_after, (int, float)) and retry_after > 0:
+            self.source_check_after = self.clock() + float(retry_after)
         if self.cancel.is_set() or report.get('status') == 'cancelled':
             self.status('Site discovery paused for your current task.' if self.enabled() else 'Site discovery is off.')
         elif report.get('status') == 'rate_limited':
@@ -178,7 +196,6 @@ class IdleDiscovery:
             self.next_run = self.clock() + 1800
             self.status('The search provider is rate-limiting site discovery; it will retry later.')
         elif report.get('status') in {'error', 'budget_exhausted'} and not report.get('added'):
-            checks = report.get('source_checks') if isinstance(report.get('source_checks'), dict) else {}
             history_added = checks.get('history_added')
             if type(history_added) is int and history_added > 0:
                 self.status(f'Found {history_added} better price(s) at new sources and updated History.')
@@ -187,19 +204,22 @@ class IdleDiscovery:
         else:
             count = report.get('added')
             count = count if type(count) is int and 0 <= count <= 3 else 0
-            checks = report.get('source_checks') if isinstance(report.get('source_checks'), dict) else {}
             history_added = checks.get('history_added')
             if type(history_added) is int and history_added > 0:
                 self.status(f'Added {count} screened shopping site(s). Found {history_added} better price(s) and updated History.')
             else:
                 self.status(f'Added {count} screened shopping site(s). Delivery and merchant safety remain unverified.')
-        if (self.on_complete is not None and not self.cancel.is_set()
-                and report.get('status') != 'cancelled'):
+        if (checks.get('throttled') and not self.cancel.is_set()
+                and report.get('status') not in {'rate_limited', 'cancelled'}):
+            self.status('Site discovery continues; new-source price checks are paused for catalog rate limiting.')
+        if self.on_complete is not None and not self.cancel.is_set() and report.get('status') != 'cancelled':
             try:
                 self.on_complete(report)
             except Exception:
                 pass
-        self._schedule(0 if self.pending else 30000)
+        delay = 0 if self.pending else 30000
+        self._schedule(delay)
+        self._announce_schedule(max(0.0, self.next_run - self.clock()))
         return True
 
     def close(self):

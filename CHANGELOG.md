@@ -4,12 +4,22 @@ This is the active version-history document for Wishlist Researcher. It records
 each released version, the user-visible changes, and the research pipeline used
 by that version.
 
-- Current version: **2.5.0**
+- Current version: **2.5.1**
 - Current pipeline: [research_pipeline.md](research_pipeline.md)
 - Pipeline snapshots: [docs/pipelines](docs/pipelines)
 - Improvement recommendations: [RECOMMENDATIONS.md](RECOMMENDATIONS.md)
 
 ## Version history
+
+### v2.5.1 — 2026-12-20
+
+- Fix new-source price checks that stalled after a few instant "Catalog search unavailable" failures. Catalog requests are now paced and shared between site discovery and source checks, with automatic exponential backoff on provider rate limits (HTTP 429/503), DNS caching and a bounded wait for the resolver. Transient failures retry once instead of being reported immediately.
+- Make source checks keep making progress on larger watchlists: failed products are retried at most twice and then marked done so the first three products no longer starve the rest, each idle pass works within a 60-second budget, and the next idle pass resumes where the last one stopped. A provider rate limit pauses the whole pass instead of repeating a request for every product.
+- Keep site discovery running while source checks are paused or slow, and show the next site-search time in a new **Console** → **Schedule** row so it is clear when the next idle search will run.
+- Surface candidate-page rejection reasons in the Console as "Candidate notes" so discovery results are visible without opening the catalog.
+- Complete a new best offer and its History status in one database write, and load recorded best offers in a single query for faster source checks.
+
+**Pipeline snapshot:** [docs/pipelines/v2.5.1.md](docs/pipelines/v2.5.1.md)
 
 ### v2.5.0 — 2026-12-20
 

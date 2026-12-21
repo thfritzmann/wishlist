@@ -37,6 +37,23 @@ _CATALOG_ENDPOINT = 'https://catalog.shopify.com/api/ucp/mcp'
 # Shopify's documented keyless example agent profile; the Global Catalog asks
 # for a profile URL, not an API key or account.
 _CATALOG_PROFILE = 'https://shopify.dev/ucp/agent-profiles/examples/2026-08-25/valid-with-capabilities.json'
+# Shared catalog pacing/cooldown state. Discovery and new-source checks both use
+# the same keyless endpoint, so a 429 in one must pause the other instead of
+# letting a burst of retries extend the throttling.
+_CATALOG_LOCK = threading.Lock()
+_CATALOG_LAST_REQUEST = 0.0
+_CATALOG_MIN_INTERVAL = 1.0
+_CATALOG_COOLDOWN_UNTIL = 0.0
+_CATALOG_BACKOFF = 0.0
+_CATALOG_BACKOFF_BASE = 60.0
+_CATALOG_MAX_BACKOFF = 900.0
+# One bounded DNS thread at a time protects the process from resolver-thread
+# amplification; a small wait plus a short cache for the fixed provider host
+# keeps discovery and follow-up checks from failing on a briefly busy slot.
+_DNS_CACHE = {}
+_DNS_CACHE_TTL = 300.0
+_DNS_SLOT_WAIT = 1.0
+_TRANSIENT_RETRY_DELAY = 0.5
 
 
 class CatalogError(ValueError):
@@ -57,6 +74,70 @@ class _SearchRefused(CatalogError):
 
 class _PageRefused(CatalogError):
     """A merchant page refused the plain request; the browser may still render it."""
+
+
+def reset_catalog_cooldown():
+    """Clear shared catalog pacing/cooldown state (primarily for tests)."""
+    global _CATALOG_LAST_REQUEST, _CATALOG_COOLDOWN_UNTIL, _CATALOG_BACKOFF
+    with _CATALOG_LOCK:
+        _CATALOG_LAST_REQUEST = 0.0
+        _CATALOG_COOLDOWN_UNTIL = 0.0
+        _CATALOG_BACKOFF = 0.0
+
+
+def clear_dns_cache():
+    with _CATALOG_LOCK:
+        _DNS_CACHE.clear()
+
+
+def catalog_cooldown_remaining():
+    """Seconds until the shared Shopify Catalog cooldown allows another query."""
+    with _CATALOG_LOCK:
+        return max(0.0, _CATALOG_COOLDOWN_UNTIL - time.monotonic())
+
+
+def is_rate_limit_error(exc):
+    """True when an exception means the catalog/search provider asked us to pause."""
+    if isinstance(exc, _SearchRefused):
+        return True
+    text = str(exc or '').lower()
+    return ('refused the query' in text or 'cooling down' in text or 'rate limit' in text
+            or 'http 429' in text or 'http 503' in text)
+
+
+def _note_catalog_refused():
+    global _CATALOG_COOLDOWN_UNTIL, _CATALOG_BACKOFF
+    with _CATALOG_LOCK:
+        now = time.monotonic()
+        next_backoff = _CATALOG_BACKOFF_BASE if _CATALOG_BACKOFF <= 0 else _CATALOG_BACKOFF * 2
+        _CATALOG_BACKOFF = min(_CATALOG_MAX_BACKOFF, next_backoff)
+        _CATALOG_COOLDOWN_UNTIL = max(_CATALOG_COOLDOWN_UNTIL, now + _CATALOG_BACKOFF)
+
+
+def _note_catalog_success():
+    global _CATALOG_BACKOFF
+    with _CATALOG_LOCK:
+        _CATALOG_BACKOFF = 0.0
+
+
+def _catalog_pace(budget):
+    """Serialize catalog requests, space them out, and honor a shared cooldown."""
+    global _CATALOG_LAST_REQUEST
+    while True:
+        budget.check()
+        with _CATALOG_LOCK:
+            now = time.monotonic()
+            if _CATALOG_COOLDOWN_UNTIL > now:
+                remaining = _CATALOG_COOLDOWN_UNTIL - now
+                raise _SearchRefused(
+                    f'catalog is cooling down after rate limiting ({max(1, int(remaining + 0.999))}s remaining)')
+            ready = _CATALOG_LAST_REQUEST + max(0.0, float(_CATALOG_MIN_INTERVAL))
+            if now >= ready:
+                _CATALOG_LAST_REQUEST = now
+                return
+            wait = ready - now
+        budget.check()
+        time.sleep(min(0.1, wait))
 
 
 def _clean(value, limit=160):
@@ -176,8 +257,17 @@ class _Budget:
 
 def _resolve(host, budget):
     budget.check()
-    if not _DNS_SLOT.acquire(blocking=False):
-        raise CatalogError('DNS resolver is still busy')
+    if host == _CATALOG_HOST:
+        with _CATALOG_LOCK:
+            cached = _DNS_CACHE.get(host)
+            if cached and cached[0] > time.monotonic():
+                return list(cached[1])
+    wait_until = min(budget.deadline, time.monotonic() + max(0.0, float(_DNS_SLOT_WAIT)))
+    while not _DNS_SLOT.acquire(blocking=False):
+        budget.check()
+        if time.monotonic() >= wait_until:
+            raise CatalogError('DNS resolver is still busy')
+        time.sleep(0.05)
     result = queue.Queue(maxsize=1)
     def resolve():
         try:
@@ -210,6 +300,9 @@ def _resolve(host, budget):
         address = (family, kind, protocol, sockaddr)
         if address not in addresses:
             addresses.append(address)
+    if host == _CATALOG_HOST:
+        with _CATALOG_LOCK:
+            _DNS_CACHE[host] = (time.monotonic() + max(0.0, float(_DNS_CACHE_TTL)), list(addresses))
     return addresses
 
 
@@ -451,6 +544,7 @@ class _Transport:
         url, host = _url(url)
         self.budget.host(host, search=True)
         self.budget.rate(host)
+        _catalog_pace(self.budget)
         self.budget.check()
         end = min(self.budget.deadline, time.monotonic() + 10)
         addresses = _resolve(host, self.budget)
@@ -472,6 +566,7 @@ class _Transport:
                 raise CatalogError('search provider redirect is not permitted')
             if response.status != 200:
                 if response.status in (429, 503):
+                    _note_catalog_refused()
                     raise _SearchRefused(f'search provider refused the query (HTTP {response.status})')
                 raise CatalogError(f'search provider request failed (HTTP {response.status})')
             content_type = response.getheader('Content-Type', '').split(';', 1)[0].lower().strip()
@@ -497,9 +592,11 @@ class _Transport:
             except LookupError:
                 raise CatalogError('unsupported provider character encoding') from None
             try:
-                return json.loads(text)
+                reply = json.loads(text)
             except ValueError:
                 raise CatalogError('provider returned invalid JSON') from None
+            _note_catalog_success()
+            return reply
         except _Expired:
             self.budget.check()
             raise CatalogError('provider request deadline exceeded') from None
@@ -880,10 +977,27 @@ def search_shop_products(host, keyword, *, limit=2, timeout=20, cancelled=lambda
     if not isinstance(keyword, str) or not keyword.strip():
         return []
     limit = max(1, min(5, int(limit)))
-    budget = _Budget(cancelled, max(5, min(60, float(timeout))))
-    transport = _Transport(budget)
     payload = _catalog_request(keyword.strip()[:150], max(4, limit * 2), shops=[host])
-    reply = transport.post_json(_CATALOG_ENDPOINT, payload)
+    reply = None
+    for attempt in range(2):
+        if cancelled():
+            raise _Cancelled('foreground work requested cancellation')
+        budget = _Budget(cancelled, max(5, min(60, float(timeout))))
+        transport = _Transport(budget)
+        try:
+            reply = transport.post_json(_CATALOG_ENDPOINT, payload)
+            break
+        except _SearchRefused:
+            raise
+        except CatalogError as exc:
+            transient = any(marker in str(exc) for marker in (
+                'still busy', 'resolution timed out', 'secure provider request failed'))
+            if attempt == 0 and transient and not cancelled():
+                time.sleep(_TRANSIENT_RETRY_DELAY)
+                continue
+            raise
+    if not isinstance(reply, dict):
+        raise CatalogError('catalog provider returned an invalid response')
     products = _catalog_products(reply)
     found, seen = [], set()
     for product in products[:50]:

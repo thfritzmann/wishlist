@@ -165,6 +165,40 @@ class TrackingTests(unittest.TestCase):
         tracking.remove_tracked(['old'], self.path)
         self.assertEqual(tracking.list_tracked(path=self.path), [])
 
+    def test_record_best_offer_updates_status_without_touching_tracked_price(self):
+        self.enroll(item_price=100, delivered_total=100, verification_state='merchant')
+        self.assertIsNone(tracking.best_offer('camera', self.path))
+        self.assertEqual(tracking.best_offers(self.path), {})
+        tracking.record_best_offer('camera', total=88.5, host='newshop.com',
+                                   url='https://newshop.com/p/camera',
+                                   status='Best found: $88.50 at newshop.com',
+                                   path=self.path)
+        tracking.record_best_offer('other', total=12, host='b.example',
+                                   url='https://b.example/x', path=self.path)
+        row = tracking.list_tracked('camera', self.path)[0]
+        self.assertEqual(row['status'], 'Best found: $88.50 at newshop.com')
+        self.assertEqual(row['item_price'], 100)
+        self.assertEqual(row['baseline_total'], 100)
+        self.assertEqual(tracking.best_offer('camera', self.path),
+                         {'total': 88.5, 'host': 'newshop.com', 'url': 'https://newshop.com/p/camera'})
+        with closing(ph.connect(self.path)) as db, db:
+            db.execute("INSERT INTO tracking_state(key, value) VALUES('best_offer:bad', '{not json')")
+            db.execute("INSERT INTO tracking_state(key, value) VALUES('best_offer:list', '[1,2]')")
+        offers = tracking.best_offers(self.path)
+        self.assertEqual(offers, {
+            'camera': {'total': 88.5, 'host': 'newshop.com', 'url': 'https://newshop.com/p/camera'},
+            'other': {'total': 12.0, 'host': 'b.example', 'url': 'https://b.example/x'}})
+        tracking.record_best_offer('camera', total=70, host='newshop.com',
+                                   url='https://newshop.com/p/camera',
+                                   status='Best found: $70.00 at newshop.com', path=self.path)
+        self.assertEqual(tracking.best_offer('camera', self.path)['total'], 70.0)
+        self.assertEqual(tracking.list_tracked('camera', self.path)[0]['status'],
+                         'Best found: $70.00 at newshop.com')
+        tracking.record_best_offer('removed-product', total=5, host='x.example',
+                                   url='https://x.example/p', status='ignored', path=self.path)
+        self.assertEqual(tracking.list_tracked(path=self.path)[0]['status'],
+                         'Best found: $70.00 at newshop.com')
+
     def test_tracking_check_cli_does_not_mutate_fetch_or_send(self):
         args = headless.build_parser().parse_args(['--headless', '--track-history', '--check'])
         with patch.dict(os.environ, {'WISHLIST_HISTORY_DB': str(self.path)}), patch.object(tracking, 'run_daily', side_effect=AssertionError('no tracking on check')), patch('builtins.print'):

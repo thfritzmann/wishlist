@@ -521,6 +521,79 @@ class SimilarHistoryUITests(unittest.TestCase):
         refresh.assert_not_called()
         self.assertIn("0 History update(s)", "\n".join(self.ui.console_lines))
 
+    def test_console_schedule_row_reports_next_search_time_and_edge_inputs(self):
+        var = self.ui.console_next_search_var
+        self.assertRegex(var.get(), r"^Next site search: \d\d:\d\d:\d\d \(in about 45 sec\)$")
+        self.ui.discovery.changed()
+        self.assertRegex(var.get(), r"^Next site search: \d\d:\d\d:\d\d \(in about 30 sec\)$")
+        self.ui._on_site_search_schedule(None)
+        self.assertIn("paused", var.get())
+        for zero in (0, 0.5, -20):
+            self.ui._on_site_search_schedule(zero)
+            self.assertEqual(var.get(), "Next site search: now")
+        self.ui._on_site_search_schedule(45)
+        self.assertRegex(var.get(), r"^Next site search: \d\d:\d\d:\d\d \(in about 45 sec\)$")
+        self.ui._on_site_search_schedule(300)
+        self.assertRegex(var.get(), r"^Next site search: \d\d:\d\d \(in about 5 min\)$")
+        before = var.get()
+        for bad in ("not-a-number", object(), ["45"], 1j):
+            self.ui._on_site_search_schedule(bad)
+            self.assertEqual(var.get(), before)
+        with patch.object(self.ui, "console_next_search_var", None):
+            self.ui._on_site_search_schedule(45)
+
+    def test_discovery_completion_surfaces_candidate_notes_and_skips_throttled_summary(self):
+        self.ui.discovery.running = True
+        self.ui.discovery.token = 11
+        report = {"status": "completed", "added": 0, "added_sites": [],
+                  "errors": ["page exceeds size limit: bigshop.com",
+                             "conflicting structured product identifiers: www.shop.com"],
+                  "source_checks": {"throttled": True, "retry_after": 120, "sources_checked": 0,
+                                    "pages_checked": 0, "better_prices": 0, "history_added": 0,
+                                    "alerts_sent": 0}}
+        with patch.object(self.ui, "refresh_history") as refresh:
+            self.ui._handle_queue_event(("discovery_done", 11, report))
+        refresh.assert_not_called()
+        joined = "\n".join(self.ui.console_lines)
+        self.assertIn("Candidate notes: page exceeds size limit: bigshop.com; "
+                      "conflicting structured product identifiers: www.shop.com", joined)
+        self.assertNotIn("Checked 0 source(s)", joined)
+        self.assertGreater(self.ui.discovery.source_check_after, self.ui.discovery.clock())
+        self.assertEqual(self.ui.discovery_status_var.get(),
+                         "Site discovery continues; new-source price checks are paused for catalog rate limiting.")
+
+    def test_console_survives_malformed_events_and_burst_logging(self):
+        before = len(self.ui.console_lines)
+        for item in (("console_log",), ("console_log", None), ("console_log", None, None),
+                     ("console_log", "Site search", ""), ("console_log", "History", None)):
+            self.ui._handle_queue_event(item)
+        self.assertEqual(len(self.ui.console_lines), before)
+        for index in range(10000):
+            self.ui._append_console("Source check", f"burst {index}")
+        self.assertEqual(len(self.ui.console_lines), 500)
+        self.assertTrue(self.ui.console_lines[0].endswith("burst 9500"))
+        self.assertTrue(self.ui.console_lines[-1].endswith("burst 9999"))
+        self.ui._append_console("Source check", "x" * 2000)
+        self.assertLessEqual(len(self.ui.console_lines[-1]), len("[00:00:00] [Source check] ") + 500)
+        self.ui._append_console("System", "   ")
+        self.assertTrue(self.ui.console_lines[-1].endswith("x" * 10))
+
+    def test_console_ignores_widget_failures_and_missing_widgets(self):
+        broken = Mock()
+        broken.configure.side_effect = RuntimeError("widget destroyed")
+        with patch.object(self.ui, "console_text", broken):
+            self.ui._append_console("System", "still recorded")
+        self.assertIn("still recorded", self.ui.console_lines[-1])
+        with patch.object(self.ui, "console_text", None):
+            self.ui._append_console("System", "no widget")
+            self.assertIn("no widget", self.ui.console_lines[-1])
+            self.ui.clear_console()
+            self.assertEqual(len(self.ui.console_lines), 1)
+        with patch.object(self.ui, "console_lines", None):
+            self.ui._append_console("System", "no buffer")
+            self.ui.clear_console()
+        self.assertTrue(isinstance(self.ui.console_lines, list))
+
 
 if __name__ == "__main__":
     unittest.main()

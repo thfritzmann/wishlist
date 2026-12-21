@@ -220,6 +220,82 @@ class IdleDiscoveryTests(unittest.TestCase):
         self.finish()
         self.assertFalse(any('Checking new source' in text for text in self.statuses))
         self.assertNotIn('source_checks', completed[0])
+    def test_schedule_callback_reports_next_run_intervals(self):
+        schedules = []
+        self.controller.on_schedule = schedules.append
+        self.controller.start()
+        self.assertEqual(schedules[-1], 45)
+        self.controller.changed()
+        self.assertEqual(schedules[-1], 30)
+        self.begin()
+        self.finish()
+        self.assertEqual(schedules[-1], 300)
+        self.controller.running = True
+        self.controller.token += 1
+        self.controller.handle_event(('discovery_done', self.controller.token, {'status': 'rate_limited'}))
+        self.assertEqual(schedules[-1], 1800)
+        self.controller.running = True
+        self.controller.token += 1
+        self.assertTrue(self.controller.defer('research', lambda: None))
+        self.assertIsNone(schedules[-1])
+    def test_throttled_source_check_pauses_checks_but_site_discovery_continues(self):
+        source_calls = []
+        def check_sources(added, *, cancelled, progress, settings):
+            source_calls.append(list(added))
+            return {'sources_checked': 0, 'throttled': True, 'retry_after': 600}
+        def discover(**kwargs):
+            return {'status': 'completed', 'added': 1,
+                    'added_sites': [{'host': 'newsite.com', 'categories': ['home']}]}
+        self.controller = IdleDiscovery(self.root, self.bus, busy=lambda: self.busy,
+            snapshot=lambda: {'base_url': 'http://localhost:1235/v1'}, enabled=lambda: self.enabled,
+            status=self.statuses.append, discover=discover, thread_factory=DeferredThread,
+            clock=lambda: self.now, check_sources=check_sources)
+        self.begin()
+        self.finish()
+        self.assertEqual(len(source_calls), 1)
+        self.assertIn('paused for catalog rate limiting', self.statuses[-1])
+        self.assertEqual(self.controller.source_check_after, self.now + 600)
+        self.now += 300
+        self.root.fire()
+        DeferredThread.jobs.pop()()
+        while not self.bus.empty():
+            self.controller.handle_event(self.bus.get_nowait())
+        self.assertEqual(len(source_calls), 1)
+        self.now += 400
+        self.root.fire()
+        DeferredThread.jobs.pop()()
+        while not self.bus.empty():
+            self.controller.handle_event(self.bus.get_nowait())
+        self.assertEqual(len(source_calls), 2)
+    def test_source_check_exception_does_not_stop_site_discovery(self):
+        def check_sources(added, *, cancelled, progress, settings):
+            raise RuntimeError('source check crashed')
+        completed = []
+        def discover(**kwargs):
+            return {'status': 'completed', 'added': 0}
+        self.controller = IdleDiscovery(self.root, self.bus, busy=lambda: self.busy,
+            snapshot=lambda: {'base_url': 'http://localhost:1235/v1'}, enabled=lambda: self.enabled,
+            status=self.statuses.append, discover=discover, thread_factory=DeferredThread,
+            clock=lambda: self.now, check_sources=check_sources, on_complete=completed.append)
+        self.begin()
+        self.finish()
+        self.assertEqual(completed[0]['source_checks'], {'error': 'New-source price check failed.'})
+        self.assertIn('Added 0 screened shopping site(s)', self.statuses[-1])
+        self.now += 300
+        self.root.fire()
+        self.assertEqual(len(DeferredThread.jobs), 1)
+    def test_many_idle_cycles_keep_single_worker_and_single_timer(self):
+        self.controller.check_sources = lambda added, *, cancelled, progress, settings: {}
+        for _ in range(40):
+            self.begin()
+            self.assertTrue(self.controller.running)
+            self.assertEqual(len(DeferredThread.jobs), 1)
+            self.finish()
+            self.assertFalse(self.controller.running)
+            self.assertEqual(len(self.root.timers), 1)
+            self.now += 300
+        self.assertEqual(len(self.root.timers), 1)
+        self.assertFalse(self.controller.running)
     def test_start_failure_does_not_block_foreground_or_duplicate_timers(self):
         def failing_factory(**kwargs):
             raise RuntimeError('private failure')

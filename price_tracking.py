@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import sqlite3
 import sys
 import time
 import uuid
@@ -35,8 +36,16 @@ def ensure_schema(db):
       host TEXT PRIMARY KEY, checked_utc TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS source_check_progress (
       host TEXT NOT NULL, product_key TEXT NOT NULL, checked_utc TEXT NOT NULL,
+      attempts INTEGER DEFAULT 1, done INTEGER DEFAULT 1,
       PRIMARY KEY(host, product_key));
     """)
+    columns = {str(row[1]) for row in db.execute("PRAGMA table_info(source_check_progress)")}
+    for name, definition in (('attempts', 'INTEGER DEFAULT 1'), ('done', 'INTEGER DEFAULT 1')):
+        if name not in columns:
+            try:
+                db.execute(f"ALTER TABLE source_check_progress ADD COLUMN {name} {definition}")
+            except sqlite3.OperationalError:
+                pass  # Another connection added the column first.
     # One migration only; never reconstruct removed products from old observations.
     if db.execute("SELECT 1 FROM tracking_state WHERE key='migrated'").fetchone():
         return
@@ -145,10 +154,28 @@ def best_offer(product_key, path=None):
     return value if isinstance(value, dict) else None
 
 
-def record_best_offer(product_key, *, total, host, url, path=None):
+def best_offers(path=None):
+    """Load every recorded best new-source offer in one query."""
+    output = {}
+    with closing(history.connect(path)) as db:
+        rows = db.execute("SELECT key, value FROM tracking_state WHERE key LIKE 'best_offer:%'").fetchall()
+    for key, raw in rows:
+        try:
+            value = json.loads(raw)
+        except (TypeError, ValueError):
+            continue
+        if isinstance(value, dict):
+            output[str(key)[len('best_offer:'):]] = value
+    return output
+
+
+def record_best_offer(product_key, *, total, host, url, status=None, path=None):
     with closing(history.connect(path)) as db:
         _put(db, 'best_offer:' + str(product_key),
              dict(total=float(total), host=str(host)[:253], url=str(url)[:4096]))
+        if status is not None:
+            db.execute('UPDATE watched_products SET status=? WHERE product_key=? AND removed=0',
+                       (str(status or '')[:240], str(product_key)))
         db.commit()
 
 
