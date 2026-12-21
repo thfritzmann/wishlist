@@ -32,6 +32,23 @@ class WindowGeometryTests(unittest.TestCase):
                 if screen[1] >= 900:
                     self.assertLessEqual(y + height, screen[1] - 60)  # clear of the taskbar
 
+    def test_geometry_never_exceeds_a_small_remote_session_screen(self):
+        for screen in ((1024, 768), (800, 600), (640, 480)):
+            with self.subTest(screen=screen):
+                width, height, x, y = self.geometry(screen)
+                self.assertLessEqual(width, screen[0])
+                self.assertLessEqual(height, screen[1])
+                self.assertGreaterEqual(x, 0)
+                self.assertGreaterEqual(y, 0)
+                self.assertLessEqual(x + width, screen[0])
+                self.assertLessEqual(y + height, screen[1])
+
+    def test_parse_window_geometry_reads_size_and_position_and_rejects_bad_input(self):
+        self.assertEqual(app.parse_window_geometry("1024x768+12+34"), (1024, 768, 12, 34))
+        self.assertEqual(app.parse_window_geometry("800x600+-5+-7"), (800, 600, -5, -7))
+        for bad in (None, "", "maximized", "1024x768", "1024x768+12"):
+            self.assertIsNone(app.parse_window_geometry(bad))
+
 
 class NativeIconTests(unittest.TestCase):
     @unittest.skipUnless(os.name == "nt", "wm iconbitmap is the Windows window-icon path")
@@ -123,9 +140,133 @@ class BottomAnchoredControlsTests(unittest.TestCase):
     def test_footer_and_research_actions_are_anchored_before_the_expanding_widgets(self):
         notebook_pack = SOURCE.index('self.notebook.pack(fill="both", expand=True)')
         self.assertLess(SOURCE.index('footer.pack(side="bottom"'), notebook_pack)
-        panes = SOURCE.index("panes = ttk.Panedwindow(self.research_tab")
+        panes = SOURCE.index("panes = ttk.Panedwindow(body")
         self.assertLess(SOURCE.index('actions.pack(side="bottom"'), panes)
         self.assertLess(SOURCE.index('self.research_progress.pack(side="bottom"'), panes)
+
+    def test_research_tab_is_scrollable_and_settings_can_collapse(self):
+        self.assertIn("self.research_canvas = tk.Canvas(holder", SOURCE)
+        self.assertIn("create_window((0, 0), window=body, anchor=\"nw\")", SOURCE)
+        self.assertIn("self.research_scrollbar.pack(side=\"right\", fill=\"y\")", SOURCE)
+        self.assertIn("self.settings_toggle_button = ttk.Button(settings_header", SOURCE)
+        self.assertIn("self.root.after(4000, self._watch_screen_size)", SOURCE)
+        self.assertIn("self.finalize_actions = ttk.Frame(actions)", SOURCE)
+
+
+class RemoteResolutionFitTests(unittest.TestCase):
+    class FakeRoot:
+        def __init__(self, screen=(1024, 768), window=(1280, 980, 100, 40), state="normal"):
+            self.screen = screen
+            self.window = list(window)
+            self.mode = state
+            self.geometry_calls = []
+            self.minsize_calls = []
+            self.timers = []
+
+        def winfo_screenwidth(self):
+            return self.screen[0]
+
+        def winfo_screenheight(self):
+            return self.screen[1]
+
+        def state(self):
+            return self.mode
+
+        def winfo_width(self):
+            return self.window[0]
+
+        def winfo_height(self):
+            return self.window[1]
+
+        def winfo_x(self):
+            return self.window[2]
+
+        def winfo_y(self):
+            return self.window[3]
+
+        def geometry(self, value):
+            self.geometry_calls.append(value)
+            w, h, x, y = app.parse_window_geometry(value)
+            self.window = [w, h, x, y]
+
+        def minsize(self, width, height):
+            self.minsize_calls.append((width, height))
+
+        def after(self, delay, callback):
+            self.timers.append((delay, callback))
+
+    def make_ui(self, root, initial_screen=(1920, 1080)):
+        ui = object.__new__(app.WishlistApp)
+        ui.root = root
+        ui._screen_size = initial_screen
+        return ui
+
+    def test_fit_window_clamps_size_and_position_inside_a_smaller_remote_screen(self):
+        root = self.FakeRoot(screen=(1024, 768), window=(1280, 980, 100, 40))
+        ui = self.make_ui(root)
+        ui._fit_window_to_screen()
+        self.assertEqual(root.window, [1024, 768, 0, 0])
+        self.assertEqual(root.minsize_calls[-1], (860, 620))
+
+    def test_fit_window_moves_an_offscreen_window_back_into_view(self):
+        root = self.FakeRoot(screen=(1024, 768), window=(900, 700, 400, 300))
+        ui = self.make_ui(root)
+        ui._fit_window_to_screen()
+        self.assertEqual(root.window, [900, 700, 124, 68])
+
+    def test_fit_window_limits_minsize_to_a_tiny_remote_screen(self):
+        root = self.FakeRoot(screen=(640, 480), window=(640, 480, 0, 0))
+        ui = self.make_ui(root)
+        ui._fit_window_to_screen()
+        self.assertEqual(root.minsize_calls[-1], (640, 480))
+
+    def test_fit_window_leaves_maximized_or_minimized_windows_to_windows(self):
+        for mode in ("zoomed", "iconic", "withdrawn"):
+            with self.subTest(mode=mode):
+                root = self.FakeRoot(screen=(1024, 768), window=(1280, 980, 100, 40), state=mode)
+                ui = self.make_ui(root)
+                ui._fit_window_to_screen()
+                self.assertEqual(root.geometry_calls, [])
+
+    def test_fit_window_ignores_bad_screen_measurements(self):
+        class Broken(self.FakeRoot):
+            def winfo_screenwidth(self):
+                raise RuntimeError("no display")
+        ui = self.make_ui(Broken())
+        ui._fit_window_to_screen()
+        ui._watch_screen_size()
+        self.assertEqual(ui.root.geometry_calls, [])
+
+    def test_watch_screen_size_refits_and_collapses_settings_after_resolution_drop(self):
+        root = self.FakeRoot(screen=(1024, 768), window=(1280, 980, 100, 40))
+        ui = self.make_ui(root, initial_screen=(1920, 1080))
+        callbacks = []
+        ui._set_research_settings_collapsed = callbacks.append
+        ui._watch_screen_size()
+        self.assertEqual(root.window, [1024, 768, 0, 0])
+        self.assertEqual(callbacks, [True])
+        self.assertEqual(root.timers[-1][0], 4000)
+        self.assertEqual(root.timers[-1][1], ui._watch_screen_size)
+        ui._watch_screen_size()
+        self.assertEqual(callbacks, [True])
+        self.assertEqual(len(root.geometry_calls), 1)
+
+    def test_watch_screen_size_keeps_settings_open_on_tall_screens_and_stops_after_close(self):
+        root = self.FakeRoot(screen=(1920, 1080), window=(1280, 980, 100, 40))
+        ui = self.make_ui(root, initial_screen=(1024, 768))
+        callbacks = []
+        ui._set_research_settings_collapsed = callbacks.append
+        ui._watch_screen_size()
+        self.assertEqual(callbacks, [])
+        self.assertEqual(root.geometry_calls, [])
+        root.screen = (1024, 768)
+        ui._watch_screen_size()
+        self.assertEqual(callbacks, [True])
+        self.assertEqual(root.window, [1024, 768, 0, 0])
+        root.timers.clear()
+        ui._queue_shutdown = True
+        ui._watch_screen_size()
+        self.assertEqual(root.timers, [])
 
 
 if __name__ == "__main__":

@@ -4,12 +4,20 @@ This is the active version-history document for Wishlist Researcher. It records
 each released version, the user-visible changes, and the research pipeline used
 by that version.
 
-- Current version: **2.5.1**
+- Current version: **2.5.2**
 - Current pipeline: [research_pipeline.md](research_pipeline.md)
 - Pipeline snapshots: [docs/pipelines](docs/pipelines)
 - Improvement recommendations: [RECOMMENDATIONS.md](RECOMMENDATIONS.md)
 
 ## Version history
+
+### v2.5.2 — 2026-12-21
+
+- Fix Research-tab actions disappearing when the screen resolution is smaller, such as during a remote-desktop session. The Research tab now scrolls vertically, Research settings can be collapsed with a Show/Hide button (collapsed automatically when the window is short), and Export/Publish stay on the primary action row while the longer review action is shown only for web research notes.
+- Keep the window inside the display when the resolution changes while the app is running: the app checks the screen size every few seconds, clamps the window size and position back on-screen, and lowers its minimum size for small remote desktops. Small screens no longer get a default window larger than the display.
+- Reduce the Research text panes' minimum height so the action and progress rows fit without scrolling at 1024×768.
+
+**Pipeline snapshot:** [docs/pipelines/v2.5.2.md](docs/pipelines/v2.5.2.md)
 
 ### v2.5.1 — 2026-12-20
 

@@ -34,12 +34,24 @@ class Widget:
         self.text = ""
         self.tabs = []
         self.calls = []
+        self.manager = ""
+        self.pack_options = {}
 
     def __getattr__(self, name):
         return lambda *args, **kwargs: self.calls.append((name, args, kwargs))
 
     def configure(self, *args, **kwargs):
         self.options.update(kwargs)
+
+    def pack(self, *args, **kwargs):
+        self.manager = "pack"
+        self.pack_options = dict(kwargs)
+
+    def pack_forget(self):
+        self.manager = ""
+
+    def winfo_manager(self):
+        return self.manager
 
     def add(self, child, **kwargs):
         if "text" in kwargs:
@@ -102,6 +114,7 @@ class SimilarHistoryUITests(unittest.TestCase):
         for name in ("StringVar", "BooleanVar"):
             self.stack.enter_context(patch.object(app.tk, name, Value))
         self.stack.enter_context(patch.object(app.tk, "Text", Widget))
+        self.stack.enter_context(patch.object(app.tk, "Canvas", Widget))
         self.stack.enter_context(patch.object(app.chart, "PriceChart", Widget))
         self.stack.enter_context(patch.object(app, "load_settings", return_value={"pipeline": "legacy custom pipeline"}))
         self.save = self.stack.enter_context(patch.object(app, "save_settings"))
@@ -593,6 +606,86 @@ class SimilarHistoryUITests(unittest.TestCase):
             self.ui._append_console("System", "no buffer")
             self.ui.clear_console()
         self.assertTrue(isinstance(self.ui.console_lines, list))
+
+    def test_research_settings_toggle_collapses_and_restores_the_card(self):
+        self.assertTrue(self.ui._research_settings_collapsed)
+        self.assertEqual(self.ui.settings_toggle_button.options.get("text"), "Show research settings")
+        self.assertEqual(self.ui.research_settings_card.winfo_manager(), "")
+        self.ui.toggle_research_settings()
+        self.assertFalse(self.ui._research_settings_collapsed)
+        self.assertEqual(self.ui.settings_toggle_button.options.get("text"), "Hide research settings")
+        self.assertEqual(self.ui.research_settings_card.winfo_manager(), "pack")
+        self.assertIs(self.ui.research_settings_card.pack_options.get("after"), self.ui.research_settings_header)
+        self.ui.toggle_research_settings()
+        self.assertTrue(self.ui._research_settings_collapsed)
+        self.assertEqual(self.ui.research_settings_card.winfo_manager(), "")
+
+    def test_finalize_review_row_is_only_shown_for_web_research_notes(self):
+        self.assertFalse(self.ui.finalize_actions.winfo_manager())
+        self.ui._set_output_mode("web_research")
+        self.assertEqual(self.ui.finalize_actions.winfo_manager(), "pack")
+        self.assertEqual(self.ui.export_button.options.get("text"), "Export research notes")
+        self.assertIs(self.ui.finalize_actions.pack_options.get("after"), self.ui.primary_actions)
+        self.ui._set_output_mode("markdown")
+        self.assertFalse(self.ui.finalize_actions.winfo_manager())
+        self.assertEqual(self.ui.export_button.options.get("text"), "Export updated Markdown")
+
+    def test_research_scroll_sync_and_wheel_handle_geometry_and_events(self):
+        class FakeCanvas:
+            def __init__(self):
+                self.width, self.height = 700, 400
+                self.items = {}
+                self.options = {}
+                self.scrolled = []
+                self.top = None
+
+            def winfo_width(self):
+                return self.width
+
+            def winfo_height(self):
+                return self.height
+
+            def itemconfigure(self, window, **kwargs):
+                self.items.setdefault(window, {}).update(kwargs)
+
+            def configure(self, **kwargs):
+                self.options.update(kwargs)
+
+            def yview_scroll(self, step, unit):
+                self.scrolled.append((step, unit))
+
+            def yview_moveto(self, position):
+                self.top = position
+
+        class FakeBody:
+            def __init__(self, needed):
+                self.needed = needed
+
+            def winfo_reqheight(self):
+                return self.needed
+
+        canvas, body = FakeCanvas(), FakeBody(650)
+        with patch.object(self.ui, "research_canvas", canvas), patch.object(self.ui, "research_body", body), \
+             patch.object(self.ui, "_research_window", "win1"):
+            self.ui._sync_research_scroll()
+            self.assertEqual(canvas.items["win1"], {"width": 700, "height": 650})
+            self.assertEqual(canvas.options["scrollregion"], (0, 0, 700, 650))
+            self.ui._sync_research_scroll()
+        body.needed = 120
+        with patch.object(self.ui, "research_canvas", canvas), patch.object(self.ui, "research_body", body), \
+             patch.object(self.ui, "_research_window", "win1"):
+            self.ui._sync_research_scroll()
+            self.assertEqual(canvas.items["win1"], {"width": 700, "height": 400})
+            self.assertEqual(canvas.options["scrollregion"], (0, 0, 700, 400))
+            self.assertEqual(canvas.top, 0.0)
+        for event, step in ((Mock(num=4, delta=0), -1), (Mock(num=5, delta=0), 1),
+                            (Mock(num=None, delta=120), -1), (Mock(num=None, delta=-120), 1)):
+            with patch.object(self.ui, "research_canvas", canvas):
+                self.ui._on_research_wheel(event)
+            self.assertEqual(canvas.scrolled[-1], (step, "units"))
+        with patch.object(self.ui, "research_canvas", None):
+            self.ui._on_research_wheel(Mock(num=4))
+            self.ui._sync_research_scroll()
 
 
 if __name__ == "__main__":

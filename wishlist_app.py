@@ -813,12 +813,20 @@ def configure_windows_identity() -> None:
 
 def initial_window_geometry(screen_width: int, screen_height: int) -> str:
     """Default window geometry: roomy enough for the research panes and above the taskbar."""
-    screen_width, screen_height = int(screen_width), int(screen_height)
-    width = min(1280, max(920, screen_width - 160))
-    height = min(980, max(720, screen_height - 170))
+    screen_width, screen_height = max(1, int(screen_width)), max(1, int(screen_height))
+    width = min(1280, max(920, screen_width - 160), screen_width)
+    height = min(980, max(720, screen_height - 170), screen_height)
     x = max(0, (screen_width - width) // 2)
     y = max(0, (screen_height - height) // 3)
     return f"{width}x{height}+{x}+{y}"
+
+
+def parse_window_geometry(geometry: str) -> tuple[int, int, int, int] | None:
+    """Return ``(width, height, x, y)`` from a Tk geometry string."""
+    match = re.fullmatch(r"(\d+)x(\d+)\+(-?\d+)\+(-?\d+)", str(geometry or ""))
+    if not match:
+        return None
+    return tuple(int(part) for part in match.groups())
 
 
 def config_path() -> Path:
@@ -3853,8 +3861,12 @@ class WishlistApp:
             screen_width, screen_height = int(self.root.winfo_screenwidth()), int(self.root.winfo_screenheight())
         except (TypeError, ValueError, tk.TclError):
             screen_width, screen_height = 1280, 800
-        self.root.geometry(initial_window_geometry(screen_width, screen_height))
-        self.root.minsize(860, 620)
+        geometry = initial_window_geometry(screen_width, screen_height)
+        self.root.geometry(geometry)
+        parsed_geometry = parse_window_geometry(geometry)
+        self._research_settings_collapsed = bool(parsed_geometry and parsed_geometry[1] < 860)
+        self._screen_size = (screen_width, screen_height)
+        self.root.minsize(min(860, max(320, screen_width)), min(620, max(240, screen_height)))
         self.root.configure(bg="#f4f6f8")
         self.settings = load_settings()
         self.current_release: dict | None = None
@@ -3957,6 +3969,8 @@ class WishlistApp:
         self.root.after(60000, self._daily_tracking_tick)
         # Offset these polls so the daily worker cannot win every minute.
         self.root.after(30000, self._hourly_tracking_tick)
+        # Remote sessions (RDP) can change the display resolution while the app runs.
+        self.root.after(4000, self._watch_screen_size)
 
     def _configure_style(self) -> None:
         style = ttk.Style()
@@ -4047,7 +4061,30 @@ class WishlistApp:
         self.notebook.pack(fill="both", expand=True)
 
     def _build_research_tab(self) -> None:
-        settings = ttk.LabelFrame(self.research_tab, text="Research settings", padding=10)
+        holder = ttk.Frame(self.research_tab)
+        holder.pack(fill="both", expand=True)
+        self.research_canvas = tk.Canvas(holder, highlightthickness=0, background="#f0f4f8")
+        self.research_scrollbar = ttk.Scrollbar(holder, orient="vertical", command=self.research_canvas.yview)
+        self.research_canvas.configure(yscrollcommand=self.research_scrollbar.set)
+        self.research_canvas.pack(side="left", fill="both", expand=True)
+        self.research_scrollbar.pack(side="right", fill="y")
+        body = ttk.Frame(self.research_canvas)
+        self.research_body = body
+        self._research_window = self.research_canvas.create_window((0, 0), window=body, anchor="nw")
+        body.bind("<Configure>", lambda _event: self._sync_research_scroll())
+        self.research_canvas.bind("<Configure>", lambda _event: self._sync_research_scroll())
+        for sequence in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+            self.research_canvas.bind(sequence, self._on_research_wheel)
+            body.bind(sequence, self._on_research_wheel)
+
+        settings_header = ttk.Frame(body)
+        settings_header.pack(fill="x", pady=(0, 6))
+        self.research_settings_header = settings_header
+        self.settings_toggle_button = ttk.Button(settings_header, text="Hide research settings", command=self.toggle_research_settings)
+        self.settings_toggle_button.pack(side="left")
+        ttk.Label(settings_header, text="Research method, API key, model, delivery location and discovery options", style="Sub.TLabel").pack(side="left", padx=(10, 0))
+        settings = ttk.LabelFrame(body, text="Research settings", padding=10)
+        self.research_settings_card = settings
         settings.pack(fill="x", pady=(0, 10))
         self.api_key_var = tk.StringVar(value=self._provider_api_keys.get(self._active_provider, ""))
         self.model_var = tk.StringVar(value=self._provider_models.get(self._active_provider, ""))
@@ -4130,8 +4167,8 @@ class WishlistApp:
         ttk.Label(discovery, textvariable=self.discovery_status_var, style="Sub.TLabel",
                   wraplength=530).pack(side="left", padx=(10, 0))
 
-        ttk.Label(self.research_tab, text="For each input, find the same product elsewhere and up to 10 different alternatives, ranked by verified delivered estimates. Unverified matches and shortfalls are explained.", style="Sub.TLabel", wraplength=1000).pack(anchor="w", pady=(0, 8))
-        pathrow = ttk.Frame(self.research_tab)
+        ttk.Label(body, text="For each input, find the same product elsewhere and up to 10 different alternatives, ranked by verified delivered estimates. Unverified matches and shortfalls are explained.", style="Sub.TLabel", wraplength=720).pack(anchor="w", pady=(0, 8))
+        pathrow = ttk.Frame(body)
         pathrow.pack(fill="x", pady=(0, 8))
         ttk.Label(pathrow, text="Input links / Markdown").pack(side="left")
         self.path_var = tk.StringVar(value="No file selected; paste URLs or a product list below.")
@@ -4139,21 +4176,26 @@ class WishlistApp:
         ttk.Button(pathrow, text="Open link list", command=self.open_markdown).pack(side="right")
 
         # Bottom rows are packed first from the bottom so a short window never hides them.
-        self.research_progress = ProgressView(self.research_tab, "Ready to find similar products")
+        self.research_progress = ProgressView(body, "Ready to find similar products")
         self.research_progress.pack(side="bottom", fill="x", pady=(10, 0))
-        actions = ttk.Frame(self.research_tab)
+        actions = ttk.Frame(body)
         actions.pack(side="bottom", fill="x", pady=(10, 0))
-        self.research_button = ttk.Button(actions, text="Research wishlist", style="Accent.TButton", command=self.start_research)
+        self.primary_actions = ttk.Frame(actions)
+        self.primary_actions.pack(fill="x")
+        self.research_button = ttk.Button(self.primary_actions, text="Research wishlist", style="Accent.TButton", command=self.start_research)
         self.research_button.pack(side="left")
-        ttk.Button(actions, text="Clear output", command=self.clear_output).pack(side="left", padx=8)
-        self.finalize_button = ttk.Button(actions, text="Treat reviewed output as final", command=self.mark_output_final, state="disabled")
-        self.finalize_button.pack(side="right", padx=(8, 0))
-        self.export_button = ttk.Button(actions, text="Export updated Markdown", command=self.export_markdown)
+        ttk.Button(self.primary_actions, text="Clear output", command=self.clear_output).pack(side="left", padx=8)
+        self.export_button = ttk.Button(self.primary_actions, text="Export updated Markdown", command=self.export_markdown)
         self.export_button.pack(side="right")
-        self.joplin_publish_button = ttk.Button(actions, text="Publish to Joplin", command=self.publish_to_joplin)
+        self.joplin_publish_button = ttk.Button(self.primary_actions, text="Publish to Joplin", command=self.publish_to_joplin)
         self.joplin_publish_button.pack(side="right", padx=(8, 0))
+        # The long review action gets its own row (shown only for web research notes)
+        # so narrow or scaled displays never push Export and Publish off the edge.
+        self.finalize_actions = ttk.Frame(actions)
+        self.finalize_button = ttk.Button(self.finalize_actions, text="Treat reviewed output as final", command=self.mark_output_final, state="disabled")
+        self.finalize_button.pack(side="right")
 
-        panes = ttk.Panedwindow(self.research_tab, orient="horizontal")
+        panes = ttk.Panedwindow(body, orient="horizontal")
         panes.pack(fill="both", expand=True)
         left = ttk.Frame(panes)
         right = ttk.Frame(panes)
@@ -4164,11 +4206,131 @@ class WishlistApp:
         self.output_heading.pack(anchor="w", pady=(0, 5))
         self.input_text = self._text_area(left)
         self.output_text = self._text_area(right)
+        self._set_research_settings_collapsed(self._research_settings_collapsed)
+        self._sync_research_scroll()
+
+    def _sync_research_scroll(self) -> None:
+        """Keep the scrollable Research tab sized to the viewport and its content."""
+        canvas = getattr(self, "research_canvas", None)
+        body = getattr(self, "research_body", None)
+        window = getattr(self, "_research_window", None)
+        if canvas is None or body is None or window is None:
+            return
+        try:
+            width = max(1, int(canvas.winfo_width()))
+            height = max(1, int(canvas.winfo_height()))
+            needed = max(height, int(body.winfo_reqheight()))
+            geometry = (width, height, needed)
+            if geometry == getattr(self, "_research_scroll_geometry", None):
+                return
+            self._research_scroll_geometry = geometry
+            canvas.itemconfigure(window, width=width, height=needed)
+            canvas.configure(scrollregion=(0, 0, width, needed))
+            if needed <= height:
+                canvas.yview_moveto(0.0)
+        except Exception:
+            pass
+
+    def _on_research_wheel(self, event) -> None:
+        canvas = getattr(self, "research_canvas", None)
+        if canvas is None:
+            return
+        try:
+            number = getattr(event, "num", None)
+            if number == 4:
+                step = -1
+            elif number == 5:
+                step = 1
+            else:
+                step = -1 if int(getattr(event, "delta", 0) or 0) > 0 else 1
+            canvas.yview_scroll(step, "units")
+        except Exception:
+            pass
+
+    def toggle_research_settings(self) -> None:
+        self._set_research_settings_collapsed(not getattr(self, "_research_settings_collapsed", False))
+
+    def _set_research_settings_collapsed(self, collapsed: bool) -> None:
+        self._research_settings_collapsed = bool(collapsed)
+        card = getattr(self, "research_settings_card", None)
+        header = getattr(self, "research_settings_header", None)
+        if card is not None:
+            try:
+                if self._research_settings_collapsed:
+                    card.pack_forget()
+                elif not card.winfo_manager():
+                    card.pack(fill="x", pady=(0, 10), after=header)
+            except Exception:
+                pass
+        button = getattr(self, "settings_toggle_button", None)
+        if button is not None:
+            try:
+                button.configure(text="Show research settings" if self._research_settings_collapsed else "Hide research settings")
+            except Exception:
+                pass
+        self._refresh_research_layout()
+
+    def _refresh_research_layout(self) -> None:
+        body = getattr(self, "research_body", None)
+        if body is not None:
+            try:
+                body.update_idletasks()
+            except Exception:
+                pass
+        self._sync_research_scroll()
+
+    def _fit_window_to_screen(self, size=None) -> None:
+        """Bring the window back inside the display after a resolution change (for example RDP)."""
+        try:
+            screen_width, screen_height = size or (self.root.winfo_screenwidth(), self.root.winfo_screenheight())
+            screen_width, screen_height = int(screen_width), int(screen_height)
+        except Exception:
+            return
+        if screen_width < 1 or screen_height < 1:
+            return
+        try:
+            self.root.minsize(min(860, screen_width), min(620, screen_height))
+        except Exception:
+            pass
+        try:
+            if str(self.root.state()).lower() in {"zoomed", "iconic", "withdrawn"}:
+                return
+            width, height = int(self.root.winfo_width()), int(self.root.winfo_height())
+            x, y = int(self.root.winfo_x()), int(self.root.winfo_y())
+        except Exception:
+            return
+        if width <= 1 or height <= 1:
+            return
+        new_width, new_height = min(width, screen_width), min(height, screen_height)
+        new_x = min(max(0, x), max(0, screen_width - new_width))
+        new_y = min(max(0, y), max(0, screen_height - new_height))
+        if (new_width, new_height, new_x, new_y) != (width, height, x, y):
+            try:
+                self.root.geometry(f"{new_width}x{new_height}+{new_x}+{new_y}")
+            except Exception:
+                pass
+
+    def _watch_screen_size(self) -> None:
+        if getattr(self, "_queue_shutdown", False):
+            return
+        try:
+            size = (int(self.root.winfo_screenwidth()), int(self.root.winfo_screenheight()))
+        except Exception:
+            size = None
+        if size and size != getattr(self, "_screen_size", None):
+            self._screen_size = size
+            self._fit_window_to_screen(size)
+            if size[1] < 860:
+                self._set_research_settings_collapsed(True)
+        try:
+            self.root.after(4000, self._watch_screen_size)
+        except Exception:
+            pass
 
     def _text_area(self, parent: ttk.Frame) -> tk.Text:
         frame = ttk.Frame(parent, style="Card.TFrame")
         frame.pack(fill="both", expand=True)
-        widget = tk.Text(frame, wrap="word", undo=True, height=10, font=("Consolas", 10), relief="flat", padx=14, pady=12,
+        widget = tk.Text(frame, wrap="word", undo=True, height=8, font=("Consolas", 10), relief="flat", padx=14, pady=12,
                          background="#ffffff", foreground="#182b44", insertbackground="#176cba",
                          selectbackground="#d9eafa", selectforeground="#182b44", highlightthickness=1,
                          highlightbackground="#d4dfeb", highlightcolor="#176cba")
@@ -5376,10 +5538,26 @@ class WishlistApp:
             self.output_heading.configure(text="Web research leads · verify before use")
             self.export_button.configure(text="Export research notes")
             self.finalize_button.configure(state="normal")
+            actions = getattr(self, "finalize_actions", None)
+            primary = getattr(self, "primary_actions", None)
+            if actions is not None:
+                try:
+                    if not actions.winfo_manager():
+                        actions.pack(fill="x", pady=(6, 0), after=primary)
+                except Exception:
+                    pass
         else:
             self.output_heading.configure(text="Updated Markdown")
             self.export_button.configure(text="Export updated Markdown")
             self.finalize_button.configure(state="disabled")
+            actions = getattr(self, "finalize_actions", None)
+            if actions is not None:
+                try:
+                    if actions.winfo_manager():
+                        actions.pack_forget()
+                except Exception:
+                    pass
+        self._refresh_research_layout()
 
     def clear_output(self) -> None:
         self.output_text.delete("1.0", "end")
