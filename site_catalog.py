@@ -30,7 +30,13 @@ import marketplace_library as library
 _USER_AGENT = 'WishlistResearcher-SiteCatalog/2.3'
 _DNS_SLOT = threading.BoundedSemaphore(1)
 _QUERY_CURSOR = itertools.count()
-_SEARCH_HOSTS = frozenset({'duckduckgo.com', 'www.duckduckgo.com', 'html.duckduckgo.com'})
+_DDG_HOSTS = frozenset({'duckduckgo.com', 'www.duckduckgo.com', 'html.duckduckgo.com'})
+_CATALOG_HOST = 'catalog.shopify.com'
+_SEARCH_HOSTS = _DDG_HOSTS | {_CATALOG_HOST}
+_CATALOG_ENDPOINT = 'https://catalog.shopify.com/api/ucp/mcp'
+# Shopify's documented keyless example agent profile; the Global Catalog asks
+# for a profile URL, not an API key or account.
+_CATALOG_PROFILE = 'https://shopify.dev/ucp/agent-profiles/examples/2026-08-25/valid-with-capabilities.json'
 
 
 class CatalogError(ValueError):
@@ -326,7 +332,7 @@ class _Transport:
             headers = {'Host': host, 'User-Agent': _USER_AGENT,
                        'Accept': 'text/plain' if robots else 'text/html,application/xhtml+xml',
                        'Accept-Encoding': 'identity', 'Connection': 'close'}
-            if not robots and host in _SEARCH_HOSTS:
+            if not robots and host in _DDG_HOSTS:
                 # The provider redirects or challenges bare requests; the app's own
                 # web search sends the same referer.
                 headers['Referer'] = 'https://duckduckgo.com/'
@@ -439,6 +445,70 @@ class _Transport:
         if not isinstance(html, str) or not html:
             raise CatalogError('page rendering failed')
         return html, str(page.get('url') or url)
+
+    def post_json(self, url, payload, limit=2097152):
+        """POST bounded JSON to a fixed search provider; other hosts are refused."""
+        url, host = _url(url)
+        self.budget.host(host, search=True)
+        self.budget.rate(host)
+        self.budget.check()
+        end = min(self.budget.deadline, time.monotonic() + 10)
+        addresses = _resolve(host, self.budget)
+        connection = _PinnedHTTPSConnection(host, addresses[0], self.budget, end)
+        try:
+            self.budget.check()
+            parsed = urllib.parse.urlsplit(url)
+            path = parsed.path + ('?' + parsed.query if parsed.query else '')
+            body = json.dumps(payload, ensure_ascii=False).encode('utf-8')
+            headers = {'Host': host, 'User-Agent': _USER_AGENT,
+                       'Accept': 'application/json', 'Content-Type': 'application/json',
+                       'Accept-Encoding': 'identity', 'Connection': 'close'}
+            connection.request('POST', path, body=body, headers=headers)
+            self.budget.last_request[host] = time.monotonic()
+            network_socket = connection.sock
+            network_socket.settimeout(self.budget.timeout(deadline=end))
+            response = connection.getresponse()
+            if response.status in (301, 302, 303, 307, 308):
+                raise CatalogError('search provider redirect is not permitted')
+            if response.status != 200:
+                if response.status in (429, 503):
+                    raise _SearchRefused(f'search provider refused the query (HTTP {response.status})')
+                raise CatalogError(f'search provider request failed (HTTP {response.status})')
+            content_type = response.getheader('Content-Type', '').split(';', 1)[0].lower().strip()
+            if content_type != 'application/json' or response.getheader('Content-Encoding', 'identity').strip().lower() != 'identity' or response.getheader('Content-Disposition'):
+                raise CatalogError('response is not bounded JSON content')
+            length = response.getheader('Content-Length')
+            if length and (not length.isdigit() or int(length) > limit):
+                raise CatalogError('provider response exceeds size limit')
+            raw = bytearray()
+            while True:
+                self.budget.check()
+                network_socket.settimeout(self.budget.timeout(deadline=end))
+                chunk = response.read1(min(16384, limit + 1 - len(raw)))
+                if not chunk:
+                    break
+                raw.extend(chunk)
+                if len(raw) > limit:
+                    raise CatalogError('provider response exceeds size limit')
+            self.budget.check()
+            charset = response.headers.get_content_charset() or 'utf-8'
+            try:
+                text = bytes(raw).decode(charset, 'replace')
+            except LookupError:
+                raise CatalogError('unsupported provider character encoding') from None
+            try:
+                return json.loads(text)
+            except ValueError:
+                raise CatalogError('provider returned invalid JSON') from None
+        except _Expired:
+            self.budget.check()
+            raise CatalogError('provider request deadline exceeded') from None
+        except (_Cancelled, CatalogError, _SearchRefused):
+            raise
+        except Exception:
+            raise CatalogError('secure provider request failed') from None
+        finally:
+            connection.close()
 
     def fetch(self, url, *, cancelled=None, deadline=None):
         try:
@@ -649,7 +719,27 @@ def _search_challenged(html):
     return 'Unfortunately, bots use DuckDuckGo too' in html or 'anomaly.js' in html
 
 
+def _duckduckgo_blocked():
+    """True while the app's shared DuckDuckGo bot-challenge cooldown is active."""
+    try:
+        import web_research
+        return bool(web_research.duckduckgo_blocked())
+    except Exception:
+        return False
+
+
+def _note_duckduckgo_blocked(seconds=600):
+    """Share a DuckDuckGo bot-challenge cooldown with the app's web search."""
+    try:
+        import web_research
+        web_research.note_duckduckgo_blocked(seconds)
+    except Exception:
+        pass
+
+
 def _search(query, limit, transport):
+    if _duckduckgo_blocked():
+        raise _SearchRefused('search provider is cooling down after a bot challenge')
     url = 'https://duckduckgo.com/html/?' + urllib.parse.urlencode({'q': query, 'kl': 'us-en'})
     try:
         html = transport._follow(url, search=True)['html']
@@ -665,8 +755,10 @@ def _search(query, limit, transport):
         except (_Cancelled, _Expired):
             raise
         except CatalogError:
+            _note_duckduckgo_blocked()
             raise _SearchRefused('search provider refused the query') from None
         if _search_challenged(html):
+            _note_duckduckgo_blocked()
             raise _SearchRefused('search provider presented a bot challenge')
     parser = _SearchLinks()
     parser.feed(html)
@@ -675,7 +767,7 @@ def _search(query, limit, transport):
         try:
             transport.budget.check()
             parsed = urllib.parse.urlsplit(urllib.parse.urljoin('https://duckduckgo.com/', href))
-            if parsed.hostname in _SEARCH_HOSTS:
+            if parsed.hostname in _DDG_HOSTS:
                 values = urllib.parse.parse_qs(parsed.query, max_num_fields=20).get('uddg', [])
                 if len(values) != 1:
                     continue
@@ -695,6 +787,102 @@ def _search(query, limit, transport):
     return result
 
 
+def _catalog_search(keyword, limit, transport):
+    """Find product pages across Shopify merchants with the keyless Global Catalog."""
+    payload = {
+        'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call',
+        'params': {
+            'name': 'search_catalog',
+            'arguments': {
+                'meta': {'ucp-agent': {'profile': _CATALOG_PROFILE}},
+                'catalog': {
+                    'query': keyword,
+                    'view': 'compact',
+                    'filters': {'available': True, 'ships_to': {'country': 'US'}},
+                    'context': {'address_country': 'US', 'currency': 'USD'},
+                    'pagination': {'limit': max(10, min(20, int(limit) * 4))},
+                },
+            },
+        },
+    }
+    reply = transport.post_json(_CATALOG_ENDPOINT, payload)
+    result = reply.get('result') if isinstance(reply, dict) else None
+    if not isinstance(result, dict) or result.get('isError'):
+        raise CatalogError('catalog provider returned an error')
+    content = result.get('structuredContent')
+    if not isinstance(content, dict) or (content.get('ucp') or {}).get('status') != 'success':
+        raise CatalogError('catalog provider returned an invalid response')
+    products = content.get('products')
+    if not isinstance(products, list):
+        raise CatalogError('catalog provider returned an invalid response')
+    found, seen = [], set()
+    for product in products[:50]:
+        transport.budget.check()
+        if not isinstance(product, dict):
+            continue
+        title = _clean(product.get('title') or '')
+        variants = product.get('variants')
+        if not isinstance(variants, list):
+            continue
+        for variant in variants[:8]:
+            if not isinstance(variant, dict):
+                continue
+            raw = variant.get('url')
+            if not isinstance(raw, str) or not raw:
+                continue
+            try:
+                parsed = urllib.parse.urlsplit(raw)
+                if parsed.fragment:
+                    continue
+                clean = urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, parsed.path, '', ''))
+                url, host = _url(clean)
+                host = _canonical(host)
+            except CatalogError:
+                continue
+            seller = variant.get('seller') if isinstance(variant.get('seller'), dict) else {}
+            try:
+                seller_domain = _canonical(seller['domain']) if isinstance(seller.get('domain'), str) and seller['domain'] else ''
+            except CatalogError:
+                seller_domain = ''
+            if host in _SEARCH_HOSTS or host in transport.budget.blocked or host in seen or _listing_page(url):
+                continue
+            if seller_domain and seller_domain in transport.budget.blocked:
+                continue
+            seen.add(host)
+            found.append(dict(url=url, title=title, body=''))
+            if len(found) >= limit:
+                return found
+    return found
+
+
+def _find_candidates(keyword, query, limit, transport):
+    """Use the keyless Shopify Global Catalog first, then DuckDuckGo as a fallback."""
+    failures, refused, completed = [], False, False
+    for provider in (
+        lambda: _catalog_search(keyword, limit, transport),
+        lambda: _search(query, limit, transport),
+    ):
+        try:
+            results = provider()
+        except (_Cancelled, _Expired):
+            raise
+        except _SearchRefused as exc:
+            refused = True
+            failures.append(str(exc))
+            continue
+        except CatalogError as exc:
+            failures.append(str(exc))
+            continue
+        completed = True
+        if results:
+            return results
+    if completed:
+        return []
+    if refused:
+        raise _SearchRefused(failures[-1] if failures else 'search provider refused the query')
+    raise CatalogError(failures[-1] if failures else 'search provider unavailable')
+
+
 # Hosted storefronts host many independent small merchants whose product pages
 # carry the structured offer evidence the screener requires; general shopping
 # queries mostly return category pages from already-curated retailers.
@@ -709,7 +897,7 @@ def _query(merged):
     keywords = library.CATEGORY_KEYWORDS[category]
     keyword = keywords[(cursor // len(categories)) % len(keywords)]
     template = _QUERY_TEMPLATES[cursor % len(_QUERY_TEMPLATES)]
-    return category, template.format(keyword=keyword)
+    return category, keyword, template.format(keyword=keyword)
 
 
 def _db_path(path=None):
@@ -908,10 +1096,10 @@ def discover_once(*, path=None, model='', base_url='http://localhost:1235/v1', c
                 continue
         budget.blocked = blocked
         transport = _Transport(budget, render if render is not None else _browser_renderer())
-        category, query = _query(merged)
+        category, keyword, query = _query(merged)
         emit('searching')
         budget.check()
-        results = search(query, candidates) if search is not None else _search(query, candidates, transport)
+        results = search(query, candidates) if search is not None else _find_candidates(keyword, query, candidates, transport)
         seen = set()
         for index, item in enumerate(results):
             budget.check()

@@ -1104,6 +1104,17 @@ def _search_bing_rss(query: str, limit: int) -> list[dict[str, str]]:
     return _bing_rss_results(_decode(body, charset), query, limit)
 
 
+def duckduckgo_blocked() -> bool:
+    """True while a recent DuckDuckGo bot-challenge cooldown is active."""
+    return time.monotonic() < _DDG_BLOCKED_UNTIL
+
+
+def note_duckduckgo_blocked(seconds: float = 90) -> None:
+    """Share a bot-challenge cooldown with other search callers."""
+    global _DDG_BLOCKED_UNTIL
+    _DDG_BLOCKED_UNTIL = max(_DDG_BLOCKED_UNTIL, time.monotonic() + max(1.0, float(seconds)))
+
+
 def duckduckgo_search(query: str, limit: int = 4) -> list[dict[str, str]]:
     """Search the public web, falling back across providers when one is blocked.
 
@@ -1131,7 +1142,7 @@ def duckduckgo_search(query: str, limit: int = 4) -> list[dict[str, str]]:
         try:
             results = _search_duckduckgo(query, limit)
         except SearchBlocked:
-            _DDG_BLOCKED_UNTIL = time.monotonic() + 90
+            note_duckduckgo_blocked(90)
             errors.append("DuckDuckGo rate-limited the search")
         except (OSError, urllib.error.URLError, TimeoutError, ValueError) as exc:
             errors.append(f"DuckDuckGo: {str(exc)[:120]}")

@@ -4,12 +4,19 @@ This is the active version-history document for Wishlist Researcher. It records
 each released version, the user-visible changes, and the research pipeline used
 by that version.
 
-- Current version: **2.4.2**
+- Current version: **2.4.3**
 - Current pipeline: [research_pipeline.md](research_pipeline.md)
 - Pipeline snapshots: [docs/pipelines](docs/pipelines)
 - Improvement recommendations: [RECOMMENDATIONS.md](RECOMMENDATIONS.md)
 
 ## Version history
+
+### v2.4.3 — 2026-12-20
+
+- Fix "The search provider is rate-limiting site discovery": idle site discovery now finds product pages through Shopify's keyless Global Catalog first, so new shopping sites are discovered even when DuckDuckGo is challenging automated searches. DuckDuckGo remains a fallback.
+- Share DuckDuckGo's bot-challenge cooldown between web research and site discovery, and pause the DuckDuckGo fallback after a challenge instead of probing it on every idle cycle.
+
+**Pipeline snapshot:** [docs/pipelines/v2.4.3.md](docs/pipelines/v2.4.3.md)
 
 ### v2.4.2 — 2026-12-20
 

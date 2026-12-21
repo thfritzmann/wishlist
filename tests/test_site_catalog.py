@@ -31,6 +31,9 @@ class Fixtures(unittest.TestCase):
         patch.object(library,'load',return_value=[]).start()
         patch.object(catalog.socket,'getaddrinfo',side_effect=AssertionError('real DNS forbidden')).start()
         patch.object(catalog.socket,'socket',side_effect=AssertionError('real network forbidden')).start()
+        patch.object(catalog,'_duckduckgo_blocked',return_value=False).start()
+        self.note_ddg_blocked=Mock()
+        patch.object(catalog,'_note_duckduckgo_blocked',self.note_ddg_blocked).start()
     def discover(self,reply=None,**kw):
         return catalog.discover_once(path=self.path,
             search=kw.pop('search',lambda q,n:[{'url':URL}]),
@@ -150,7 +153,8 @@ class CatalogTests(Fixtures):
         self.assertFalse(self.path.parent.exists())
 
     def test_rate_limited_search_is_reported_separately_from_provider_errors(self):
-        with patch.object(catalog,'_search',side_effect=catalog._SearchRefused('search provider refused the query (HTTP 202)')):
+        with patch.object(catalog,'_catalog_search',side_effect=catalog.CatalogError('catalog provider unavailable')), \
+             patch.object(catalog,'_search',side_effect=catalog._SearchRefused('search provider refused the query (HTTP 202)')):
             report=catalog.discover_once(path=self.path)
         self.assertEqual(report['status'],'rate_limited')
         self.assertIn('refused the query',report['errors'][0])
@@ -163,9 +167,20 @@ class CatalogTests(Fixtures):
 
     def test_queries_rotate_hosted_storefronts_and_general_shopping_terms(self):
         with patch.object(catalog,'_QUERY_CURSOR',itertools.count()):
-            queries=[catalog._query({})[1] for _ in range(2)]
-        self.assertTrue(queries[0].startswith('site:myshopify.com '))
-        self.assertIn('USD add to cart',queries[1])
+            picks=[catalog._query({}) for _ in range(2)]
+        self.assertTrue(picks[0][0] and picks[0][1])
+        self.assertTrue(picks[0][2].startswith('site:myshopify.com '))
+        self.assertIn('USD add to cart',picks[1][2])
+
+    def test_discover_once_admits_a_catalog_candidate_without_using_duckduckgo(self):
+        lead=[{'url':URL,'title':'Mint floss','body':''}]
+        with patch.object(catalog,'_catalog_search',return_value=lead) as cat, \
+             patch.object(catalog,'_search',side_effect=AssertionError('DuckDuckGo should not be queried')):
+            report=catalog.discover_once(path=self.path,fetch=lambda url,**kwargs:product(url))
+        self.assertEqual((report['status'],report['added']),('completed',1))
+        self.assertTrue(isinstance(cat.call_args.args[0],str) and cat.call_args.args[0])
+        self.assertEqual(cat.call_args.args[1],3)
+        self.assertEqual(catalog.sources(self.path)[0].host,'merchant-alpha.com')
 
     def test_purchasable_pages_are_not_rejected_over_unrelated_sold_out_text(self):
         reply=product(cart='<button>Add to cart</button><p>This product sold out 12 times last year.</p><span>Sale Sold out</span>')
@@ -363,6 +378,116 @@ class TransportTests(Fixtures):
         response.read1.side_effect=[json.dumps({'output':[{'type':'tool_call'}]}).encode(),b'']
         with patch.object(catalog.http.client,'HTTPConnection',return_value=connection):
             with self.assertRaises(catalog.CatalogError):catalog._classify('x',['books'],'m','http://localhost:1235/v1',self.budget())
+
+class CatalogProviderTests(Fixtures):
+    def reply(self,products):
+        return {'jsonrpc':'2.0','id':1,'result':{'structuredContent':{'ucp':{'status':'success'},'products':products}}}
+
+    def test_catalog_search_uses_global_catalog_and_dedupes_merchant_hosts(self):
+        transport=catalog._Transport(self.budget())
+        transport.budget.blocked={'known.com','known-shop.myshopify.com'}
+        products=[{'title':'Mint floss','variants':[{'url':'https://merchant-a.com/products/floss?variant=1&_gsid=abc','seller':{'domain':'merchant-a.myshopify.com'}}]},
+                  {'title':'Same host','variants':[{'url':'https://www.merchant-a.com/products/other','seller':{'domain':'merchant-a.myshopify.com'}}]},
+                  {'title':'Known host','variants':[{'url':'https://known.com/products/x','seller':{'domain':'known.myshopify.com'}}]},
+                  {'title':'Known seller','variants':[{'url':'https://merchant-d.com/products/x','seller':{'domain':'known-shop.myshopify.com'}}]},
+                  {'title':'Listing page','variants':[{'url':'https://merchant-b.com/collections/all','seller':{'domain':'merchant-b.myshopify.com'}}]},
+                  {'title':'Second floss','variants':[{'url':'https://merchant-c.com/products/mint','seller':{'domain':'merchant-c.myshopify.com'}}]}]
+        with patch.object(transport,'post_json',return_value=self.reply(products)) as post:
+            results=catalog._catalog_search('floss',3,transport)
+        self.assertEqual([item['url'] for item in results],['https://merchant-a.com/products/floss','https://merchant-c.com/products/mint'])
+        self.assertEqual(results[0]['title'],'Mint floss')
+        arguments=post.call_args.args[1]['params']['arguments']
+        self.assertEqual(post.call_args.args[0],catalog._CATALOG_ENDPOINT)
+        self.assertEqual(post.call_args.args[1]['params']['name'],'search_catalog')
+        self.assertEqual(arguments['meta']['ucp-agent']['profile'],catalog._CATALOG_PROFILE)
+        self.assertEqual(arguments['catalog']['query'],'floss')
+        self.assertEqual(arguments['catalog']['filters'],{'available':True,'ships_to':{'country':'US'}})
+        self.assertEqual(arguments['catalog']['context'],{'address_country':'US','currency':'USD'})
+        with patch.object(transport,'post_json',return_value=self.reply(products)):
+            self.assertEqual(len(catalog._catalog_search('floss',1,transport)),1)
+
+    def test_catalog_search_rejects_error_and_malformed_provider_responses(self):
+        transport=catalog._Transport(self.budget())
+        bad=({}, {'result':{}}, {'result':{'isError':True}},
+             {'result':{'structuredContent':{'ucp':{'status':'error'},'products':[]}}},
+             {'result':{'structuredContent':{'ucp':{'status':'success'},'products':'x'}}})
+        for response in bad:
+            with self.subTest(response=response):
+                with patch.object(transport,'post_json',return_value=response):
+                    with self.assertRaises(catalog.CatalogError):catalog._catalog_search('floss',3,transport)
+
+    def test_catalog_is_primary_and_duckduckgo_is_only_a_fallback(self):
+        transport=catalog._Transport(self.budget())
+        lead=[{'url':URL,'title':'Floss','body':''}]
+        with patch.object(catalog,'_catalog_search',return_value=lead) as cat, patch.object(catalog,'_search') as ddg:
+            self.assertEqual(catalog._find_candidates('floss','buy floss',3,transport),lead)
+        cat.assert_called_once_with('floss',3,transport);ddg.assert_not_called()
+        for failure in (catalog.CatalogError('catalog unavailable'),catalog._SearchRefused('search provider refused the query (HTTP 429)')):
+            with patch.object(catalog,'_catalog_search',side_effect=failure), patch.object(catalog,'_search',return_value=lead) as ddg:
+                self.assertEqual(catalog._find_candidates('floss','buy floss',3,transport),lead)
+            ddg.assert_called_once_with('buy floss',3,transport)
+        with patch.object(catalog,'_catalog_search',side_effect=catalog.CatalogError('catalog unavailable')), \
+             patch.object(catalog,'_search',side_effect=catalog._SearchRefused('search provider presented a bot challenge')):
+            with self.assertRaises(catalog._SearchRefused):catalog._find_candidates('floss','buy floss',3,transport)
+        with patch.object(catalog,'_catalog_search',return_value=[]), patch.object(catalog,'_search',return_value=[]):
+            self.assertEqual(catalog._find_candidates('floss','buy floss',3,transport),[])
+
+    def test_duckduckgo_search_respects_and_notes_the_shared_cooldown(self):
+        transport=catalog._Transport(self.budget())
+        with patch.object(catalog,'_duckduckgo_blocked',return_value=True), patch.object(transport,'_follow') as follow:
+            with self.assertRaises(catalog._SearchRefused):catalog._search('buy floss',3,transport)
+        follow.assert_not_called()
+        challenged=catalog._Transport(self.budget(),render=Mock(return_value={'html':'anomaly.js','url':'https://duckduckgo.com/html/'}))
+        with patch.object(challenged,'_request',return_value={'status':202}):
+            with self.assertRaises(catalog._SearchRefused):catalog._search('buy floss',3,challenged)
+        self.note_ddg_blocked.assert_called_once()
+        plain=catalog._Transport(self.budget())
+        with patch.object(plain,'_request',return_value={'status':202}):
+            with self.assertRaises(catalog._SearchRefused):catalog._search('buy floss',3,plain)
+        self.assertEqual(self.note_ddg_blocked.call_count,2)
+
+    def test_catalog_post_json_uses_allowlisted_provider_and_bounded_json(self):
+        headers=Message();headers['Content-Type']='application/json'
+        response=Mock(status=200,headers=headers)
+        response.read1.side_effect=[b'{"result":{"structuredContent":{"ucp":{"status":"success"},"products":[]}}}',b'']
+        response.getheader.side_effect=lambda name,default=None:{'Content-Type':'application/json'}.get(name,default)
+        connection=Mock();connection.sock=Mock();connection.getresponse.return_value=response
+        transport=catalog._Transport(self.budget())
+        with patch.object(catalog,'_resolve',return_value=PUBLIC),patch.object(catalog,'_PinnedHTTPSConnection',return_value=connection),patch.object(transport.budget,'rate'):
+            reply=transport.post_json(catalog._CATALOG_ENDPOINT,{'x':1})
+        self.assertEqual(reply['result']['structuredContent']['products'],[])
+        self.assertEqual(connection.request.call_args.args[:2],('POST','/api/ucp/mcp'))
+        self.assertEqual(connection.request.call_args.kwargs['headers']['Content-Type'],'application/json')
+        self.assertEqual(json.loads(connection.request.call_args.kwargs['body']),{'x':1})
+        with self.assertRaises(catalog.CatalogError):transport.post_json('https://evil-merchant.com/api/ucp/mcp',{})
+        for status,expected in ((429,catalog._SearchRefused),(503,catalog._SearchRefused),(500,catalog.CatalogError),(302,catalog.CatalogError)):
+            connection.sock=Mock();response.status=status
+            with patch.object(catalog,'_resolve',return_value=PUBLIC),patch.object(catalog,'_PinnedHTTPSConnection',return_value=connection),patch.object(transport.budget,'rate'):
+                with self.assertRaises(expected):transport.post_json(catalog._CATALOG_ENDPOINT,{})
+        connection.sock=Mock();response.status=200
+        response.getheader.side_effect=lambda name,default=None:{'Content-Type':'text/html'}.get(name,default)
+        with patch.object(catalog,'_resolve',return_value=PUBLIC),patch.object(catalog,'_PinnedHTTPSConnection',return_value=connection),patch.object(transport.budget,'rate'):
+            with self.assertRaises(catalog.CatalogError):transport.post_json(catalog._CATALOG_ENDPOINT,{})
+        response.getheader.side_effect=lambda name,default=None:{'Content-Type':'application/json','Content-Length':'9999999'}.get(name,default)
+        with patch.object(catalog,'_resolve',return_value=PUBLIC),patch.object(catalog,'_PinnedHTTPSConnection',return_value=connection),patch.object(transport.budget,'rate'):
+            with self.assertRaisesRegex(catalog.CatalogError,'size limit'):transport.post_json(catalog._CATALOG_ENDPOINT,{})
+        response.getheader.side_effect=lambda name,default=None:{'Content-Type':'application/json'}.get(name,default)
+        response.read1.side_effect=[b'not json',b'']
+        with patch.object(catalog,'_resolve',return_value=PUBLIC),patch.object(catalog,'_PinnedHTTPSConnection',return_value=connection),patch.object(transport.budget,'rate'):
+            with self.assertRaisesRegex(catalog.CatalogError,'invalid JSON'):transport.post_json(catalog._CATALOG_ENDPOINT,{})
+
+
+class SharedCooldownTests(unittest.TestCase):
+    def test_site_catalog_and_web_research_share_the_duckduckgo_cooldown(self):
+        import web_research
+        with patch.object(web_research,'_DDG_BLOCKED_UNTIL',0.0):
+            self.assertFalse(catalog._duckduckgo_blocked())
+            web_research.note_duckduckgo_blocked(60)
+            self.assertTrue(web_research.duckduckgo_blocked())
+            self.assertTrue(catalog._duckduckgo_blocked())
+            catalog._note_duckduckgo_blocked(120)
+            self.assertGreaterEqual(web_research._DDG_BLOCKED_UNTIL,time.monotonic()+100)
+
 
 class DeadlineTests(unittest.TestCase):
     def fixture(self, chunks, cancelled=lambda: False):
