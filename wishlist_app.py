@@ -51,6 +51,10 @@ APP_VERSION = "2.2.0"
 ACCENT = "#176cba"
 APP_ICON_PNG = "assets/wishlist-48.png"
 APP_ICON_ICO = "assets/wishlist.ico"
+# Shared with the installer shortcuts (AppUserModelID in wishlist_researcher.iss) so
+# the window and its Start Menu/desktop shortcuts are one taskbar application.
+APP_USER_MODEL_ID = "WishlistResearcher.Desktop"
+SHELL_ICON_VERSION_KEY = "shell_icon_version"
 MODE_WEB = "Public web search (no API key)"
 MODE_LOCAL = "Local / OpenAI-compatible"
 MODE_OPENAI = "Automated research (OpenAI API)"
@@ -762,6 +766,47 @@ def apply_app_icon(root: tk.Tk) -> None:
             root._app_icon = tk.PhotoImage(file=str(logo_path))
             root.iconphoto(True, root._app_icon)
     except (tk.TclError, OSError, RuntimeError):
+        pass
+
+
+def configure_windows_identity() -> None:
+    """Give the window a stable taskbar identity and refresh a stale cached icon.
+
+    Windows groups taskbar buttons by AppUserModelID and keeps the first icon it
+    cached for that application. An update that replaces the executable in place
+    (the pre-artwork builds embedded PyInstaller's generic icon) therefore left the
+    old icon on the taskbar even though the new .exe and window had the right one.
+    The explicit AppUserModelID matches the installer shortcuts, and the
+    once-per-version SHChangeNotify call invalidates the shell icon cache after
+    the version changes.
+    """
+    if os.name != "nt":
+        return
+    try:
+        import ctypes
+
+        set_app_id = ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID
+        set_app_id.argtypes = [ctypes.c_wchar_p]
+        set_app_id.restype = ctypes.c_long
+        set_app_id(APP_USER_MODEL_ID)
+    except Exception:
+        pass
+    try:
+        settings = load_settings()
+        version = load_version()
+        if settings.get(SHELL_ICON_VERSION_KEY) == version:
+            return
+        import ctypes
+
+        notify = ctypes.windll.shell32.SHChangeNotify
+        notify.argtypes = [ctypes.c_long, ctypes.c_uint, ctypes.c_void_p, ctypes.c_void_p]
+        notify.restype = None
+        # SHCNE_ASSOCCHANGED asks the Shell to invalidate its icon cache;
+        # SHCNF_IDLIST | SHCNF_FLUSHNOWAIT is the documented combination for it.
+        notify(0x08000000, 0x0000 | 0x2000, None, None)
+        settings[SHELL_ICON_VERSION_KEY] = version
+        save_settings(settings)
+    except Exception:
         pass
 
 
@@ -5691,6 +5736,7 @@ def main() -> None:
 
         raise SystemExit(headless.main(sys.argv[1:]))
     create_app_mutex()
+    configure_windows_identity()
     root = tk.Tk()
     apply_app_icon(root)
     WishlistApp(root)

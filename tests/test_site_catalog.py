@@ -91,7 +91,7 @@ class CatalogTests(Fixtures):
             product(offer={'@type':'Offer','price':'0','priceCurrency':'USD'}),product(offer={'@type':'Offer','price':'2','priceCurrency':'EUR'}),
             product(offer={'@type':'Offer','price':'2','priceCurrency':'USD','availability':'OutOfStock'}),
             product(cart=''),product(cart='<script>add to cart</script>'),product(cart='<button hidden>Add to cart</button>'),
-            product(cart='<button disabled>Add to cart</button>'),product(canonical='https://other-merchant.com/p/1'),
+            product(cart='<button disabled>Add to cart</button>'),product(cart='<button>Sold out</button>'),product(canonical='https://other-merchant.com/p/1'),
             product(**{'@type':'ItemList'}),product('https://merchant-alpha.com/'),product('https://merchant-alpha.com/category/floss')]
         for reply in fixtures:
             with self.subTest(html=reply['html'][:70]):self.assertEqual(self.discover(reply=reply)['added'],0)
@@ -148,6 +148,28 @@ class CatalogTests(Fixtures):
         self.assertEqual(len(set(queries[:len(library.CATEGORY_KEYWORDS)])),len(library.CATEGORY_KEYWORDS))
         self.assertNotEqual(queries[0],queries[-1])
         self.assertFalse(self.path.parent.exists())
+
+    def test_rate_limited_search_is_reported_separately_from_provider_errors(self):
+        with patch.object(catalog,'_search',side_effect=catalog._SearchRefused('search provider refused the query (HTTP 202)')):
+            report=catalog.discover_once(path=self.path)
+        self.assertEqual(report['status'],'rate_limited')
+        self.assertIn('refused the query',report['errors'][0])
+        self.assertFalse(self.path.exists())
+
+    def test_large_real_world_product_pages_are_still_screened(self):
+        reply=product();reply['html']=reply['html']+' '*1100000
+        self.assertGreater(len(reply['html']),1048576)
+        self.assertEqual(self.discover(reply=reply)['added'],1)
+
+    def test_queries_rotate_hosted_storefronts_and_general_shopping_terms(self):
+        with patch.object(catalog,'_QUERY_CURSOR',itertools.count()):
+            queries=[catalog._query({})[1] for _ in range(2)]
+        self.assertTrue(queries[0].startswith('site:myshopify.com '))
+        self.assertIn('USD add to cart',queries[1])
+
+    def test_purchasable_pages_are_not_rejected_over_unrelated_sold_out_text(self):
+        reply=product(cart='<button>Add to cart</button><p>This product sold out 12 times last year.</p><span>Sale Sold out</span>')
+        self.assertEqual(self.discover(reply=reply)['added'],1)
 
     def test_expired_future_and_graph_referenced_offers(self):
         for datefield,value in [('priceValidUntil','2001-01-01'),('validFrom','2999-01-01'),('priceValidUntil','not-a-date')]:
@@ -234,6 +256,60 @@ class TransportTests(Fixtures):
             response.getheader.side_effect=lambda n,d=None,k=key,v=value:v if n==k else {'Content-Type':'text/html'}.get(n,d)
             with patch.object(catalog,'_resolve',return_value=PUBLIC),patch.object(catalog,'_PinnedHTTPSConnection',return_value=connection),patch.object(transport.budget,'rate'):
                 with self.assertRaises(catalog.CatalogError):transport._request(URL,'merchant-alpha.com')
+
+    def test_search_queries_skip_robots_for_the_fixed_provider(self):
+        transport=catalog._Transport(self.budget())
+        html='<a class="result__a" href="https://merchant-alpha.com/products/floss">Floss</a>'
+        with patch.object(transport,'_allowed',side_effect=AssertionError('robots check on the search host')) as allowed,patch.object(transport,'_request',return_value={'status':200,'html':html,'content_type':'text/html'}) as request:
+            self.assertEqual(catalog._search('buy floss',3,transport),[{'url':URL,'title':'Floss','body':''}])
+        allowed.assert_not_called()
+        self.assertEqual(request.call_args.args[:2],('https://duckduckgo.com/html/?q=buy+floss&kl=us-en','duckduckgo.com'))
+
+    def test_search_request_sends_the_referer_that_avoids_a_challenge_redirect(self):
+        headers=Message();headers['Content-Type']='text/html'
+        response=Mock(status=200,headers=headers);response.read1.side_effect=[b'<html>ok</html>',b'']
+        response.getheader.side_effect=lambda name,default=None:{'Content-Type':'text/html'}.get(name,default)
+        connection=Mock();connection.sock=Mock()
+        connection.getresponse.side_effect=lambda:(setattr(connection,'sock',None),response)[1]
+        transport=catalog._Transport(self.budget())
+        with patch.object(catalog,'_resolve',return_value=PUBLIC),patch.object(catalog,'_PinnedHTTPSConnection',return_value=connection),patch.object(transport.budget,'rate'):
+            transport._request('https://duckduckgo.com/html/?q=buy+floss&kl=us-en','duckduckgo.com')
+            self.assertEqual(connection.request.call_args.kwargs['headers']['Referer'],'https://duckduckgo.com/')
+            connection.sock=Mock();response.read1.side_effect=[b'<html>ok</html>',b'']
+            transport._request(URL,'merchant-alpha.com')
+            self.assertNotIn('Referer',connection.request.call_args.kwargs['headers'])
+
+    def test_search_drops_listing_pages_and_provider_ads_and_keeps_product_pages(self):
+        transport=catalog._Transport(self.budget())
+        html=('<a class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fduckduckgo.com%2Fy.js%3Fad_domain%3Dads.com">Ad</a>'
+              '<a class="result__a" href="https://merchant-beta.com/collections/strollers">Strollers</a>'
+              '<a class="result__a" href="https://merchant-gamma.com/products/floss">Floss</a>')
+        with patch.object(transport,'_follow',return_value={'html':html}):results=catalog._search('buy floss',3,transport)
+        self.assertEqual([item['url'] for item in results],['https://merchant-gamma.com/products/floss'])
+
+    def test_refused_search_uses_the_app_browser_and_reports_a_refusal(self):
+        html='<a class="result__a" href="https://merchant-alpha.com/products/floss">Floss</a>'
+        rendered=catalog._Transport(self.budget(),render=Mock(return_value={'html':html,'url':'https://duckduckgo.com/html/'}))
+        with patch.object(rendered,'_request',return_value={'status':202}):
+            self.assertEqual(catalog._search('buy floss',3,rendered),[{'url':URL,'title':'Floss','body':''}])
+        challenged=catalog._Transport(self.budget(),render=Mock(return_value={'html':'anomaly.js','url':'https://duckduckgo.com/html/'}))
+        with patch.object(challenged,'_request',return_value={'status':202}):
+            with self.assertRaises(catalog._SearchRefused):catalog._search('buy floss',3,challenged)
+        unavailable=catalog._Transport(self.budget())
+        with patch.object(unavailable,'_request',return_value={'status':202}):
+            with self.assertRaises(catalog._SearchRefused):catalog._search('buy floss',3,unavailable)
+
+    def test_refused_merchant_page_falls_back_to_the_app_browser(self):
+        render=Mock(return_value={'html':product()['html'],'url':URL})
+        transport=catalog._Transport(self.budget(),render=render)
+        with patch.object(transport,'_allowed'),patch.object(transport,'_request',return_value={'status':403}):
+            reply=transport.fetch(URL)
+        render.assert_called_once()
+        self.assertEqual((reply['status'],reply['url'],reply['content_type']),(200,URL,'text/html'))
+        self.assertEqual(catalog._evidence(reply)['host'],'merchant-alpha.com')
+        plain=catalog._Transport(self.budget())
+        with patch.object(plain,'_allowed'),patch.object(plain,'_request',return_value={'status':403}):
+            with self.assertRaisesRegex(catalog.CatalogError,'HTTP status'):plain.fetch(URL)
 
     def test_search_fixed_provider_and_safe_result_link_unwrapping(self):
         transport=catalog._Transport(self.budget())

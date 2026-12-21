@@ -140,7 +140,12 @@ class IdleDiscovery:
         report = item[2] if isinstance(item[2], dict) else {}
         if self.cancel.is_set() or report.get('status') == 'cancelled':
             self.status('Site discovery paused for your current task.' if self.enabled() else 'Site discovery is off.')
-        elif report.get('status') == 'error':
+        elif report.get('status') == 'rate_limited':
+            # The search provider throttles automated queries; wait longer than the
+            # normal five minutes before asking it again.
+            self.next_run = self.clock() + 1800
+            self.status('The search provider is rate-limiting site discovery; it will retry later.')
+        elif report.get('status') in {'error', 'budget_exhausted'} and not report.get('added'):
             self.status('Site discovery could not complete; it will retry later.')
         else:
             count = report.get('added')

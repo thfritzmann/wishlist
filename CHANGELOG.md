@@ -4,12 +4,21 @@ This is the active version-history document for Wishlist Researcher. It records
 each released version, the user-visible changes, and the research pipeline used
 by that version.
 
-- Current version: **2.4.1**
+- Current version: **2.4.2**
 - Current pipeline: [research_pipeline.md](research_pipeline.md)
 - Pipeline snapshots: [docs/pipelines](docs/pipelines)
 - Improvement recommendations: [RECOMMENDATIONS.md](RECOMMENDATIONS.md)
 
 ## Version history
+
+### v2.4.2 — 2026-12-20
+
+- Fix the taskbar icon after an in-place update: the app now sets an explicit Windows AppUserModelID (shared with the installer shortcuts), refreshes the shell icon cache once per version with `SHChangeNotify`, and Setup/Uninstall refresh Explorer's icon cache (`ChangesAssociations=yes`), so the taskbar replaces the previous build's cached icon.
+- Fix idle site discovery ("Site discovery could not complete"): the search step no longer applies the search provider's crawler robots policy, sends the referer that avoids a challenge redirect, drops listing pages and provider ad links from candidates, rotates hosted-storefront product queries, and renders refused or challenged pages with the app's headless browser.
+- Judge product stock from the structured Offer availability plus a visible add-to-cart control instead of rejecting any page that mentions "sold out"; product pages up to the app's 4 MB page limit are screened.
+- Report a rate-limited search as "The search provider is rate-limiting site discovery; it will retry later." with a 30-minute backoff, and report sites added before the time budget expired.
+
+**Pipeline snapshot:** [docs/pipelines/v2.4.2.md](docs/pipelines/v2.4.2.md)
 
 ### v2.4.1 — 2026-12-20
 

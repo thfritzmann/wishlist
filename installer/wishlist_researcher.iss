@@ -1,11 +1,13 @@
 ; Inno Setup script for the Wishlist Researcher Windows installer.
 ; Build from the repository root with:
-;   set APP_VERSION=2.4.1
+;   set APP_VERSION=2.4.2
 ;   iscc installer\wishlist_researcher.iss
 
 #define AppName "Wishlist Researcher"
 #define AppPublisher "Wishlist Researcher"
 #define AppExeName "WishlistResearcher.exe"
+; Keep in sync with APP_USER_MODEL_ID in wishlist_app.py.
+#define AppUserModelID "WishlistResearcher.Desktop"
 #define AppVersion GetEnv("APP_VERSION")
 #if AppVersion == ""
   #define AppVersion "0.0.0"
@@ -26,6 +28,9 @@ SolidCompression=yes
 WizardStyle=modern
 ; App icon shown by Setup and used for the Add/Remove Programs entry.
 SetupIconFile=..\assets\wishlist.ico
+; Tells Explorer to refresh its icon cache at the end of Setup (and Uninstall) so
+; an updated executable (and its shortcuts) replace the previously cached icon.
+ChangesAssociations=yes
 PrivilegesRequired=lowest
 ArchitecturesInstallIn64BitMode=x64compatible
 ; The app creates this mutex so Setup can detect (and close) a running copy.
@@ -43,9 +48,9 @@ Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription:
 Source: "..\dist\WishlistResearcher\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
-Name: "{group}\{#AppName}"; Filename: "{app}\{#AppExeName}"
+Name: "{group}\{#AppName}"; Filename: "{app}\{#AppExeName}"; AppUserModelID: "{#AppUserModelID}"
 Name: "{group}\Uninstall {#AppName}"; Filename: "{uninstallexe}"
-Name: "{userdesktop}\{#AppName}"; Filename: "{app}\{#AppExeName}"; Tasks: desktopicon
+Name: "{userdesktop}\{#AppName}"; Filename: "{app}\{#AppExeName}"; AppUserModelID: "{#AppUserModelID}"; Tasks: desktopicon
 
 ; Interactive installs get a "Launch" checkbox on the Finished page.
 ; Silent installs (the in-app updater) always relaunch so the app never

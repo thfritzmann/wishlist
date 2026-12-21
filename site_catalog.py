@@ -45,6 +45,14 @@ class _Expired(CatalogError):
     pass
 
 
+class _SearchRefused(CatalogError):
+    """The fixed search provider refused or challenged the query."""
+
+
+class _PageRefused(CatalogError):
+    """A merchant page refused the plain request; the browser may still render it."""
+
+
 def _clean(value, limit=160):
     return ' '.join(str(value).split())[:limit]
 
@@ -291,9 +299,20 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
             raise
 
 
+def _browser_renderer():
+    """Return the app's headless-browser page loader when it is enabled."""
+    try:
+        import wishlist_browser
+    except Exception:
+        return None
+    if not wishlist_browser.enabled():
+        return None
+    return lambda url, timeout, fresh=False: wishlist_browser.fetch_html(url, timeout=timeout, scroll=False, use_cache=not fresh)
+
+
 class _Transport:
-    def __init__(self, budget):
-        self.budget, self.robots = budget, {}
+    def __init__(self, budget, render=None):
+        self.budget, self.robots, self.renderer = budget, {}, render
 
     def _request(self, url, host, robots=False):
         self.budget.rate(host)
@@ -304,9 +323,14 @@ class _Transport:
             self.budget.check()
             parsed = urllib.parse.urlsplit(url)
             path = parsed.path + ('?' + parsed.query if parsed.query else '')
-            connection.request('GET', path, headers={'Host': host, 'User-Agent': _USER_AGENT,
-                               'Accept': 'text/plain' if robots else 'text/html,application/xhtml+xml',
-                               'Accept-Encoding': 'identity', 'Connection': 'close'})
+            headers = {'Host': host, 'User-Agent': _USER_AGENT,
+                       'Accept': 'text/plain' if robots else 'text/html,application/xhtml+xml',
+                       'Accept-Encoding': 'identity', 'Connection': 'close'}
+            if not robots and host in _SEARCH_HOSTS:
+                # The provider redirects or challenges bare requests; the app's own
+                # web search sends the same referer.
+                headers['Referer'] = 'https://duckduckgo.com/'
+            connection.request('GET', path, headers=headers)
             self.budget.last_request[host] = time.monotonic()
             network_socket = connection.sock
             network_socket.settimeout(self.budget.timeout(deadline=end))
@@ -319,7 +343,7 @@ class _Transport:
             allowed = {'text/plain'} if robots else {'text/html', 'application/xhtml+xml'}
             if content_type not in allowed or response.getheader('Content-Encoding', 'identity').strip().lower() != 'identity' or response.getheader('Content-Disposition'):
                 raise CatalogError('response is not bounded uncompressed page content')
-            limit = 262144 if robots else 1048576
+            limit = 262144 if robots else 4194304
             length = response.getheader('Content-Length')
             if length and (not length.isdigit() or int(length) > limit):
                 raise CatalogError('page exceeds size limit')
@@ -346,7 +370,9 @@ class _Transport:
         except (_Cancelled, CatalogError):
             raise
         except Exception:
-            raise CatalogError('secure HTTPS request failed') from None
+            if robots:
+                raise CatalogError('secure HTTPS request failed') from None
+            raise _PageRefused('secure HTTPS request failed') from None
         finally:
             connection.close()
 
@@ -373,13 +399,21 @@ class _Transport:
         for redirect in range(4):
             url, host = _url(url)
             self.budget.host(host, search=search)
-            if not robots:
+            if not robots and not search:
+                # Merchant pages must pass the host's robots policy. The fixed search
+                # provider is queried like the app's own web search; its robots.txt
+                # disallows /html and query strings for crawlers, which previously
+                # blocked every discovery run before the search was sent.
                 self._allowed(url, host, search)
             self.budget.check()
             reply = self._request(url, host, robots)
             if reply['status'] not in (301, 302, 303, 307, 308):
                 reply['url'] = url
                 if not robots and reply['status'] != 200:
+                    if search:
+                        raise _SearchRefused(f'search provider refused the query (HTTP {reply["status"]})')
+                    if reply['status'] in (401, 403, 429, 503):
+                        raise _PageRefused('page HTTP status does not permit screening')
                     raise CatalogError('page HTTP status does not permit screening')
                 return reply
             if redirect == 3:
@@ -390,8 +424,30 @@ class _Transport:
             url, _ = _url(urllib.parse.urljoin(url, location))
         raise CatalogError('redirect limit exceeded')
 
+    def render(self, url, fresh=False):
+        """Load a page with the app's headless browser when plain HTTP is refused."""
+        self.budget.check()
+        if self.renderer is None:
+            raise CatalogError('no headless browser is available')
+        timeout = max(5, min(20, self.budget.timeout(20)))
+        try:
+            page = self.renderer(url, timeout, fresh)
+        except Exception:
+            raise CatalogError('page rendering failed') from None
+        self.budget.check()
+        html = page.get('html') if isinstance(page, dict) else ''
+        if not isinstance(html, str) or not html:
+            raise CatalogError('page rendering failed')
+        return html, str(page.get('url') or url)
+
     def fetch(self, url, *, cancelled=None, deadline=None):
-        return self._follow(url)
+        try:
+            return self._follow(url)
+        except _PageRefused:
+            if self.renderer is None:
+                raise
+        html, final = self.render(url)
+        return dict(status=200, html=html, content_type='text/html', url=final)
 
 
 class _Page(HTMLParser):
@@ -500,15 +556,21 @@ def _offer(node):
         return False
 
 
+def _listing_page(url):
+    """True for homepages, search pages, categories and collections."""
+    path = urllib.parse.unquote(urllib.parse.urlsplit(url).path).rstrip('/')
+    return (not path or path.lower() in {'/shop', '/store', '/products'}
+            or bool(re.search(r'/(search|categor(?:y|ies)|collections?|catalog(?:ue)?|tags?)(/|$)', path, re.I)))
+
+
 def _evidence(reply):
     if not isinstance(reply, dict) or reply.get('status', 200) != 200 or reply.get('content_type', 'text/html').split(';')[0].lower() not in {'text/html', 'application/xhtml+xml'}:
         raise CatalogError('not a successful HTML product page')
     final, host = _url(reply.get('url'))
-    path = urllib.parse.unquote(urllib.parse.urlsplit(final).path).rstrip('/')
-    if not path or path.lower() in {'/shop', '/store', '/products'} or re.search(r'/(search|categor(?:y|ies)|collections?|catalog(?:ue)?|tags?)(/|$)', path, re.I):
+    if _listing_page(final):
         raise CatalogError('homepage or listing page is not product evidence')
     html = reply.get('html')
-    if not isinstance(html, str) or len(html.encode('utf-8')) > 1048576:
+    if not isinstance(html, str) or len(html.encode('utf-8')) > 4194304:
         raise CatalogError('invalid or oversized HTML product page')
     page = _Page()
     try:
@@ -520,7 +582,9 @@ def _evidence(reply):
     if any(_kind(node, kind) for node in nodes for kind in ('ItemList', 'SearchResultsPage', 'CollectionPage')):
         raise CatalogError('listing structured data is not individual product evidence')
     visible = _clean(' '.join(page.visible), 12000)
-    if not page.cart or re.search(r'\b(out\s+of\s+stock|sold\s+out)\b', visible, re.I):
+    # Stock is judged from the structured Offer availability; a whole-page "sold out"
+    # text match rejected valid pages over other variants' badges or marketing copy.
+    if not page.cart:
         raise CatalogError('no visible available purchase evidence')
     if page.canonicals and not all(_same_page(value, final) for value in page.canonicals):
         raise CatalogError('canonical URL does not identify this merchant product')
@@ -581,12 +645,31 @@ class _SearchLinks(HTMLParser):
             self.current = None
 
 
+def _search_challenged(html):
+    return 'Unfortunately, bots use DuckDuckGo too' in html or 'anomaly.js' in html
+
+
 def _search(query, limit, transport):
-    reply = transport._follow('https://duckduckgo.com/html/?' + urllib.parse.urlencode({'q': query, 'kl': 'us-en'}), search=True)
-    if 'Unfortunately, bots use DuckDuckGo too' in reply['html'] or 'anomaly.js' in reply['html']:
-        raise CatalogError('search provider presented a bot challenge')
+    url = 'https://duckduckgo.com/html/?' + urllib.parse.urlencode({'q': query, 'kl': 'us-en'})
+    try:
+        html = transport._follow(url, search=True)['html']
+    except (_Cancelled, _Expired):
+        raise
+    except CatalogError:
+        html = ''
+    if not html or _search_challenged(html):
+        # The provider rate-limits plain clients quickly; the app's own browser is
+        # used for the same fixed query when it is available.
+        try:
+            html, _ = transport.render(url, fresh=True)
+        except (_Cancelled, _Expired):
+            raise
+        except CatalogError:
+            raise _SearchRefused('search provider refused the query') from None
+        if _search_challenged(html):
+            raise _SearchRefused('search provider presented a bot challenge')
     parser = _SearchLinks()
-    parser.feed(reply['html'])
+    parser.feed(html)
     result, seen = [], set()
     for href, title in parser.links[:30]:
         try:
@@ -599,7 +682,9 @@ def _search(query, limit, transport):
                 href = values[0]
             url, host = _url(href)
             host = _canonical(host)
-            if host in transport.budget.blocked or host in seen:
+            # Provider-hosted ad interstitials are not merchant candidates, and
+            # listing pages cannot be product evidence, so neither uses a host slot.
+            if host in _SEARCH_HOSTS or host in transport.budget.blocked or host in seen or _listing_page(url):
                 continue
             seen.add(host)
             result.append(dict(url=url, title=title, body=''))
@@ -610,6 +695,12 @@ def _search(query, limit, transport):
     return result
 
 
+# Hosted storefronts host many independent small merchants whose product pages
+# carry the structured offer evidence the screener requires; general shopping
+# queries mostly return category pages from already-curated retailers.
+_QUERY_TEMPLATES = ('site:myshopify.com {keyword}', 'buy {keyword} USD add to cart')
+
+
 def _query(merged):
     counts = Counter(label.strip().lower() for source in merged.values() for label in source.categories.split(';'))
     categories = sorted(library.CATEGORY_KEYWORDS, key=lambda label: (counts[label], label))
@@ -617,7 +708,8 @@ def _query(merged):
     category = categories[cursor % len(categories)]
     keywords = library.CATEGORY_KEYWORDS[category]
     keyword = keywords[(cursor // len(categories)) % len(keywords)]
-    return category, 'buy ' + keyword + ' USD add to cart'
+    template = _QUERY_TEMPLATES[cursor % len(_QUERY_TEMPLATES)]
+    return category, template.format(keyword=keyword)
 
 
 def _db_path(path=None):
@@ -787,7 +879,7 @@ def _classify(summary, allowed, model, base_url, budget):
 
 
 def discover_once(*, path=None, model='', base_url='http://localhost:1235/v1', cancelled=lambda: False,
-                  progress=None, search=None, fetch=None, classify=None, max_candidates=3, max_new=3, max_seconds=90):
+                  progress=None, search=None, fetch=None, classify=None, render=None, max_candidates=3, max_new=3, max_seconds=90):
     """Screen a small explicit batch; never start a service or background scan."""
     report = dict(status='completed', candidates=0, checked=0, added=0, skipped=0, errors=[])
     def error(message):
@@ -815,7 +907,7 @@ def discover_once(*, path=None, model='', base_url='http://localhost:1235/v1', c
             except CatalogError:
                 continue
         budget.blocked = blocked
-        transport = _Transport(budget)
+        transport = _Transport(budget, render if render is not None else _browser_renderer())
         category, query = _query(merged)
         emit('searching')
         budget.check()
@@ -874,6 +966,9 @@ def discover_once(*, path=None, model='', base_url='http://localhost:1235/v1', c
         if not report['candidates']:
             error('search returned no product candidates')
         budget.check()
+    except _SearchRefused as exc:
+        report['status'] = 'rate_limited'
+        error(str(exc))
     except _Cancelled:
         report['status'] = 'cancelled'
     except _Expired as exc:

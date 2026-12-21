@@ -141,6 +141,22 @@ class IdleDiscoveryTests(unittest.TestCase):
         self.assertNotIn('untrusted page instructions', '\n'.join(self.statuses))
         self.root.fire()
         self.assertEqual(len(DeferredThread.jobs), 0, 'bounded attempts wait five minutes before repeating')
+    def test_rate_limited_search_backs_off_longer_with_a_distinct_status(self):
+        self.begin()
+        before = len(DeferredThread.jobs)
+        self.controller.handle_event(('discovery_done', self.controller.token, {'status': 'rate_limited'}))
+        self.assertFalse(self.controller.running)
+        self.assertEqual(self.controller.next_run, self.now + 1800)
+        self.assertIn('rate-limiting', self.statuses[-1])
+        self.root.fire()
+        self.assertEqual(len(DeferredThread.jobs), before, 'no new attempt before the longer backoff expires')
+        self.assertEqual(len(self.root.timers), 1)
+
+    def test_exhausted_budget_reports_retry_instead_of_a_zero_site_success(self):
+        self.begin()
+        self.controller.handle_event(('discovery_done', self.controller.token, {'status': 'budget_exhausted', 'added': 0}))
+        self.assertIn('could not complete', self.statuses[-1])
+
     def test_start_failure_does_not_block_foreground_or_duplicate_timers(self):
         def failing_factory(**kwargs):
             raise RuntimeError('private failure')
