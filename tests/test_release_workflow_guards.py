@@ -38,12 +38,13 @@ class ReleaseWorkflowGuards(unittest.TestCase):
             with self.subTest(value=value), self.assertRaises(SystemExit):
                 self.source_guard(value)
 
-    def test_both_build_paths_depend_on_source_guard(self):
+    def test_build_depends_on_source_guard_and_release_does_not_block_on_iphone(self):
         source = WORKFLOW.read_text()
-        for job in ('build', 'iphone'):
-            section = source.split('  ' + job + ':\n', 1)[1]
-            self.assertTrue(section.startswith('    needs: source_guard\n'))
-        self.assertIn('    needs: [build, iphone]\n', source.split('  release:\n', 1)[1])
+        section = source.split('  build:\n', 1)[1]
+        self.assertTrue(section.startswith('    needs: source_guard\n'))
+        release_section = source.split('  release:\n', 1)[1]
+        self.assertTrue(release_section.startswith('    needs: [build]\n'))
+        self.assertNotIn('uses: ./.github/workflows/iphone.yml', source)
 
     def tag_guard(self, *, objects, create_status=0):
         calls = []

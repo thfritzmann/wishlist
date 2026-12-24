@@ -48,8 +48,74 @@ from web_research import (
 
 
 APP_NAME = "Wishlist Researcher"
-APP_VERSION = "2.6.4"
+APP_VERSION = "2.6.5"
 ACCENT = "#176cba"
+LIGHT_THEME = {
+    "canvas": "#f0f4f8",
+    "window": "#f4f6f8",
+    "card": "#ffffff",
+    "ink": "#182b44",
+    "muted": "#526580",
+    "accent": ACCENT,
+    "accent_hover": "#145d9e",
+    "accent_pressed": "#104e88",
+    "accent_fg": "#ffffff",
+    "border": "#d4dfeb",
+    "entry_border": "#b8cadd",
+    "tab_bg": "#e1e9f2",
+    "button_active": "#e3edf7",
+    "button_pressed": "#d4dfeb",
+    "disabled_fg": "#7a8797",
+    "disabled_bg": "#d4dfeb",
+    "tree_selected": "#d9eafa",
+    "progress_trough": "#dce6f0",
+    "text_bg": "#ffffff",
+    "text_fg": "#182b44",
+    "text_insert": ACCENT,
+    "text_select_bg": "#d9eafa",
+    "text_select_fg": "#182b44",
+    "text_border": "#d4dfeb",
+    "price_up": "#b3261e",
+    "price_down": "#12735a",
+    "scrollbar_bg": "#cdd9e6",
+    "scrollbar_trough": "#f0f4f8",
+}
+DARK_THEME = {
+    "canvas": "#111827",
+    "window": "#0b1220",
+    "card": "#1f2937",
+    "ink": "#e5e7eb",
+    "muted": "#9ca3af",
+    "accent": "#3b82f6",
+    "accent_hover": "#60a5fa",
+    "accent_pressed": "#2563eb",
+    "accent_fg": "#ffffff",
+    "border": "#374151",
+    "entry_border": "#4b5563",
+    "tab_bg": "#1b2432",
+    "button_active": "#374151",
+    "button_pressed": "#111827",
+    "disabled_fg": "#6b7280",
+    "disabled_bg": "#374151",
+    "tree_selected": "#1e3a5f",
+    "progress_trough": "#374151",
+    "text_bg": "#1f2937",
+    "text_fg": "#e5e7eb",
+    "text_insert": "#60a5fa",
+    "text_select_bg": "#264f78",
+    "text_select_fg": "#ffffff",
+    "text_border": "#374151",
+    "price_up": "#f87171",
+    "price_down": "#34d399",
+    "scrollbar_bg": "#4b5563",
+    "scrollbar_trough": "#111827",
+}
+
+
+def theme_palette(dark: bool = False) -> dict[str, str]:
+    return dict(DARK_THEME if dark else LIGHT_THEME)
+
+
 APP_ICON_PNG = "assets/wishlist-48.png"
 APP_ICON_ICO = "assets/wishlist.ico"
 # Shared with the installer shortcuts (AppUserModelID in wishlist_researcher.iss) so
@@ -4195,8 +4261,10 @@ class WishlistApp:
         self._research_settings_collapsed = bool(parsed_geometry and parsed_geometry[1] < 860)
         self._screen_size = (screen_width, screen_height)
         self.root.minsize(min(860, max(320, screen_width)), min(620, max(240, screen_height)))
-        self.root.configure(bg="#f4f6f8")
         self.settings = load_settings()
+        self.dark_mode_var = tk.BooleanVar(value=bool(self.settings.get("dark_mode", False)))
+        self.palette = theme_palette(bool(self.dark_mode_var.get()))
+        self.root.configure(bg=self.palette["window"])
         self.current_release: dict | None = None
         self.update_asset: dict | None = None
         self.bus: queue.Queue = queue.Queue()
@@ -4300,15 +4368,27 @@ class WishlistApp:
         # Remote sessions (RDP) can change the display resolution while the app runs.
         self.root.after(4000, self._watch_screen_size)
 
+    def _theme(self) -> dict:
+        palette = getattr(self, "palette", None)
+        if isinstance(palette, dict):
+            return palette
+        var = getattr(self, "dark_mode_var", None)
+        try:
+            dark = bool(var.get()) if var is not None else False
+        except Exception:
+            dark = False
+        return theme_palette(dark)
+
     def _configure_style(self) -> None:
         style = ttk.Style()
         try:
             style.theme_use("clam")
         except tk.TclError:
             pass
-        canvas, card, ink, muted, accent = "#f0f4f8", "#ffffff", "#182b44", "#526580", ACCENT
+        palette = self._theme()
+        canvas, card, ink, muted, accent = palette["canvas"], palette["card"], palette["ink"], palette["muted"], palette["accent"]
         self.root.configure(background=canvas)
-        style.configure(".", font=("Segoe UI", 10), foreground=ink)
+        style.configure(".", font=("Segoe UI", 10), foreground=ink, background=canvas)
         style.configure("TFrame", background=canvas)
         style.configure("Accent.TFrame", background=accent)
         style.configure("Card.TFrame", background=card)
@@ -4316,24 +4396,109 @@ class WishlistApp:
         style.configure("Card.TLabel", background=canvas, foreground=ink)
         style.configure("Title.TLabel", background=canvas, foreground=ink, font=("Segoe UI", 23, "bold"))
         style.configure("Sub.TLabel", background=canvas, foreground=muted, font=("Segoe UI", 10))
-        style.configure("TLabelframe", background=canvas, bordercolor="#d4dfeb", relief="solid")
+        style.configure("TLabelframe", background=canvas, bordercolor=palette["border"], relief="solid")
         style.configure("TLabelframe.Label", background=canvas, foreground=ink, font=("Segoe UI", 10, "bold"))
         style.configure("TButton", padding=(12, 7), borderwidth=1, background=card, foreground=ink)
-        style.map("TButton", background=[("active", "#e3edf7")], foreground=[("disabled", "#7a8797")])
-        style.configure("Accent.TButton", font=("Segoe UI", 10, "bold"), padding=(16, 9), background=accent, foreground=card)
-        style.map("Accent.TButton", background=[("disabled", "#d4dfeb"), ("pressed", "#104e88"), ("active", "#145d9e")],
-                  foreground=[("disabled", muted), ("!disabled", card)])
-        style.configure("TEntry", padding=6, fieldbackground=card, bordercolor="#b8cadd")
-        style.configure("TCombobox", padding=5, fieldbackground=card)
-        style.configure("TCheckbutton", background=canvas, padding=(0, 3))
+        style.map("TButton", background=[("active", palette["button_active"]), ("pressed", palette["button_pressed"])],
+                  foreground=[("disabled", palette["disabled_fg"])])
+        style.configure("Accent.TButton", font=("Segoe UI", 10, "bold"), padding=(16, 9), background=accent,
+                        foreground=palette["accent_fg"])
+        style.map("Accent.TButton", background=[("disabled", palette["disabled_bg"]), ("pressed", palette["accent_pressed"]),
+                                               ("active", palette["accent_hover"])],
+                  foreground=[("disabled", muted), ("!disabled", palette["accent_fg"])])
+        style.configure("TEntry", padding=6, fieldbackground=card, foreground=ink, insertcolor=ink,
+                        bordercolor=palette["entry_border"], lightcolor=card, darkcolor=card)
+        style.configure("TCombobox", padding=5, fieldbackground=card, background=card, foreground=ink,
+                        arrowcolor=ink, bordercolor=palette["entry_border"])
+        style.map("TCombobox", fieldbackground=[("readonly", card)], foreground=[("readonly", ink)],
+                  selectbackground=[("readonly", card)], selectforeground=[("readonly", ink)])
+        style.configure("TCheckbutton", background=canvas, foreground=ink, indicatorcolor=card, padding=(0, 3))
+        style.map("TCheckbutton", background=[("active", canvas)], foreground=[("active", ink)])
         style.configure("TNotebook", background=canvas, borderwidth=0)
-        style.configure("TNotebook.Tab", padding=(18, 11), background="#e1e9f2", font=("Segoe UI", 10, "bold"))
+        style.configure("TNotebook.Tab", padding=(18, 11), background=palette["tab_bg"], foreground=muted, font=("Segoe UI", 10, "bold"))
         style.map("TNotebook.Tab", background=[("selected", card)], foreground=[("selected", accent)])
-        style.configure("Treeview", rowheight=32, background=card, fieldbackground=card, borderwidth=0)
-        style.configure("Treeview.Heading", padding=(8, 10), background="#e1e9f2", font=("Segoe UI", 10, "bold"))
-        style.map("Treeview", background=[("selected", "#d9eafa")], foreground=[("selected", ink)])
-        style.configure("Accent.Horizontal.TProgressbar", background=accent, troughcolor="#dce6f0",
+        style.configure("Treeview", rowheight=32, background=card, fieldbackground=card, foreground=ink, borderwidth=0)
+        style.configure("Treeview.Heading", padding=(8, 10), background=palette["tab_bg"], foreground=ink, font=("Segoe UI", 10, "bold"))
+        style.map("Treeview", background=[("selected", palette["tree_selected"])], foreground=[("selected", ink)])
+        for scrollbar_style in ("TScrollbar", "Vertical.TScrollbar", "Horizontal.TScrollbar"):
+            style.configure(scrollbar_style, background=palette["scrollbar_bg"], troughcolor=palette["scrollbar_trough"],
+                            bordercolor=palette["border"], darkcolor=palette["scrollbar_bg"],
+                            lightcolor=palette["scrollbar_bg"], arrowcolor=ink)
+            style.map(scrollbar_style, background=[("active", palette["button_active"]),
+                                                   ("pressed", palette["button_pressed"])])
+        style.configure("TPanedwindow", background=canvas)
+        style.configure("Accent.Horizontal.TProgressbar", background=accent, troughcolor=palette["progress_trough"],
                         borderwidth=0, lightcolor=accent, darkcolor=accent, thickness=9)
+        try:
+            self.root.option_add("*TCombobox*Listbox.background", card)
+            self.root.option_add("*TCombobox*Listbox.foreground", ink)
+            self.root.option_add("*TCombobox*Listbox.selectBackground", palette["tree_selected"])
+            self.root.option_add("*TCombobox*Listbox.selectForeground", ink)
+        except Exception:
+            pass
+
+    def _style_text_widget(self, widget) -> None:
+        palette = self._theme()
+        try:
+            widget.configure(
+                background=palette["text_bg"], foreground=palette["text_fg"],
+                insertbackground=palette["text_insert"],
+                selectbackground=palette["text_select_bg"], selectforeground=palette["text_select_fg"],
+                highlightthickness=1, highlightbackground=palette["text_border"], highlightcolor=palette["accent"],
+            )
+        except Exception:
+            pass
+
+    def _style_history_tags(self) -> None:
+        tree = getattr(self, "history_tree", None)
+        if tree is None:
+            return
+        palette = self._theme()
+        try:
+            tree.tag_configure("up", foreground=palette["price_up"])
+            tree.tag_configure("down", foreground=palette["price_down"])
+        except Exception:
+            pass
+
+    def toggle_dark_mode(self) -> None:
+        try:
+            dark = bool(self.dark_mode_var.get())
+        except Exception:
+            dark = False
+        self.palette = theme_palette(dark)
+        self._configure_style()
+        palette = self.palette
+        canvas = getattr(self, "research_canvas", None)
+        if canvas is not None:
+            try:
+                canvas.configure(background=palette["canvas"])
+            except Exception:
+                pass
+        for name in ("input_text", "output_text", "joplin_preview", "console_text"):
+            widget = getattr(self, name, None)
+            if widget is not None:
+                self._style_text_widget(widget)
+        self._style_history_tags()
+        chart_widget = getattr(self, "history_chart", None)
+        set_dark = getattr(chart_widget, "set_dark", None)
+        if callable(set_dark):
+            try:
+                set_dark(dark)
+            except Exception:
+                pass
+        self.settings["dark_mode"] = dark
+        try:
+            save_settings(self.settings)
+        except OSError as exc:
+            try:
+                self.status_var.set(f"Could not save settings: {exc}")
+            except Exception:
+                pass
+            return
+        try:
+            self.status_var.set(f"Dark mode {'on' if dark else 'off'}.")
+        except Exception:
+            pass
 
     def _header_logo(self):
         """Load the bundled header artwork once; return None when it is absent."""
@@ -4355,6 +4520,8 @@ class WishlistApp:
         logo = self._header_logo()
         if logo is not None:
             ttk.Label(header, image=logo, style="Card.TLabel").pack(side="left", padx=(0, 12))
+        self.dark_mode_check = ttk.Checkbutton(header, text="Dark mode", variable=self.dark_mode_var, command=self.toggle_dark_mode)
+        self.dark_mode_check.pack(side="right", padx=(8, 0))
         heading = ttk.Frame(header)
         heading.pack(side="left", fill="x", expand=True)
         ttk.Label(heading, text="Wishlist Researcher", style="Title.TLabel").pack(anchor="w")
@@ -4391,7 +4558,7 @@ class WishlistApp:
     def _build_research_tab(self) -> None:
         holder = ttk.Frame(self.research_tab)
         holder.pack(fill="both", expand=True)
-        self.research_canvas = tk.Canvas(holder, highlightthickness=0, background="#f0f4f8")
+        self.research_canvas = tk.Canvas(holder, highlightthickness=0, background=self._theme()["canvas"])
         self.research_scrollbar = ttk.Scrollbar(holder, orient="vertical", command=self.research_canvas.yview)
         self.research_canvas.configure(yscrollcommand=self.research_scrollbar.set)
         self.research_canvas.pack(side="left", fill="both", expand=True)
@@ -4658,10 +4825,8 @@ class WishlistApp:
     def _text_area(self, parent: ttk.Frame) -> tk.Text:
         frame = ttk.Frame(parent, style="Card.TFrame")
         frame.pack(fill="both", expand=True)
-        widget = tk.Text(frame, wrap="word", undo=True, height=8, font=("Consolas", 10), relief="flat", padx=14, pady=12,
-                         background="#ffffff", foreground="#182b44", insertbackground="#176cba",
-                         selectbackground="#d9eafa", selectforeground="#182b44", highlightthickness=1,
-                         highlightbackground="#d4dfeb", highlightcolor="#176cba")
+        widget = tk.Text(frame, wrap="word", undo=True, height=8, font=("Consolas", 10), relief="flat", padx=14, pady=12)
+        self._style_text_widget(widget)
         scrollbar = ttk.Scrollbar(frame, orient="vertical", command=widget.yview)
         widget.configure(yscrollcommand=scrollbar.set)
         widget.pack(side="left", fill="both", expand=True)
@@ -4729,6 +4894,7 @@ class WishlistApp:
             pady=6,
             state="disabled",
         )
+        self._style_text_widget(self.joplin_preview)
         preview_scroll = ttk.Scrollbar(preview_frame, orient="vertical", command=self.joplin_preview.yview)
         self.joplin_preview.configure(yscrollcommand=preview_scroll.set)
         self.joplin_preview.pack(side="left", fill="both", expand=True)
@@ -4844,7 +5010,7 @@ class WishlistApp:
         self.history_tree.pack(side="left", fill="both", expand=True)
         scroll.pack(side="right", fill="y")
         self.history_tree.bind("<<TreeviewSelect>>", self._on_history_select)
-        self.history_chart = chart.PriceChart(right, height=220)
+        self.history_chart = chart.PriceChart(right, height=220, dark=bool(self.dark_mode_var.get()))
         self.history_chart.pack(fill="both", expand=True)
         self.history_caption_var = tk.StringVar(value="Select a tracked product to view its verified price history.")
         ttk.Label(right, textvariable=self.history_caption_var, style="Sub.TLabel", wraplength=420).pack(anchor="w", pady=(5, 0))
@@ -4879,6 +5045,7 @@ class WishlistApp:
         body = ttk.Frame(self.console_tab)
         body.pack(fill="both", expand=True)
         self.console_text = tk.Text(body, wrap="word", height=18, state="disabled", font=("Consolas", 9))
+        self._style_text_widget(self.console_text)
         scroll = ttk.Scrollbar(body, orient="vertical", command=self.console_text.yview)
         self.console_text.configure(yscrollcommand=scroll.set)
         self.console_text.pack(side="left", fill="both", expand=True)
@@ -5067,8 +5234,7 @@ class WishlistApp:
                 tags=("up" if (change or 0) > 0 else "down" if (change or 0) < 0 else "",))
             if row["key"] == selected_key:
                 chosen = iid
-        self.history_tree.tag_configure("up", foreground="#b3261e")
-        self.history_tree.tag_configure("down", foreground="#12735a")
+        self._style_history_tags()
         self.history_stats_var.set(f"{len(rows)} tracked product(s)" + (" matching search" if query else ""))
         children = self.history_tree.get_children()
         if children:
@@ -5701,6 +5867,7 @@ class WishlistApp:
             "tracking_hourly": bool(self.tracking_hourly_var.get()),
             "discovery_enabled": bool(self.discovery_enabled_var.get()) if hasattr(self, "discovery_enabled_var") else self.settings.get("discovery_enabled", True),
             "browser_enabled": bool(self.browser_enabled_var.get()),
+            "dark_mode": bool(self.dark_mode_var.get()) if hasattr(self, "dark_mode_var") else self.settings.get("dark_mode", False),
         })
         # The bot token belongs in the credential store, not in settings.json.
         token = self.telegram_token_var.get().strip()

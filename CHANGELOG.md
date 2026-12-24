@@ -4,12 +4,20 @@ This is the active version-history document for Wishlist Researcher. It records
 each released version, the user-visible changes, and the research pipeline used
 by that version.
 
-- Current version: **2.6.4**
+- Current version: **2.6.5**
 - Current pipeline: [research_pipeline.md](research_pipeline.md)
 - Pipeline snapshots: [docs/pipelines](docs/pipelines)
 - Improvement recommendations: [RECOMMENDATIONS.md](RECOMMENDATIONS.md)
 
 ## Version history
+
+### v2.6.5 — 2026-12-24
+
+- Add a **Dark mode** toggle in the app header. The choice is saved in settings and restored at startup, and switching applies immediately to every tab, text editor, Joplin preview, Console log, History list and price chart.
+- Harden release publishing: the desktop release no longer waits for the macOS iPhone runner queue. The release attaches the iPhone companion IPA built from the same commit when it is available, and otherwise publishes the desktop assets with checksums.
+- Regression suite expanded to 599 tests, including dark-mode palette, toggle persistence, startup restore, and release-workflow coverage.
+
+**Pipeline snapshot:** [docs/pipelines/v2.6.5.md](docs/pipelines/v2.6.5.md)
 
 ### v2.6.4 — 2026-12-24
 

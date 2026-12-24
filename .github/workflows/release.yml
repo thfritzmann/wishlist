@@ -159,25 +159,58 @@ jobs:
           path: dist/WishlistResearcher-setup.exe
           if-no-files-found: error
 
-  iphone:
-    needs: source_guard
-    uses: ./.github/workflows/iphone.yml
-    permissions:
-      contents: read
-
   release:
-    needs: [build, iphone]
+    needs: [build]
     if: github.event_name != 'workflow_dispatch' || inputs.publish_release
     runs-on: ubuntu-24.04
     permissions:
       contents: write
+      actions: read
     steps:
       - uses: actions/download-artifact@v4
         with:
+          pattern: WishlistResearcher-*
           path: release-assets
           merge-multiple: true
+      - name: Attach iPhone companion artifact when available
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p iphone-artifact
+          # The macOS runner can stay queued for a long time. The standalone
+          # Build iPhone companion workflow already builds every pushed commit,
+          # so fetch its artifact instead of blocking the desktop release.
+          gh api "repos/${GITHUB_REPOSITORY}/actions/artifacts?name=Wishlist-iPhone-SideStore&per_page=50" \
+            --jq '.artifacts[] | select(.expired == false) | [.id, .workflow_run.id] | @tsv' > iphone-artifacts.tsv || true
+          chosen=""
+          while IFS=$'\t' read -r id run_id; do
+            [ -n "$id" ] || continue
+            sha=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${run_id}" --jq '.head_sha' 2>/dev/null || true)
+            if [ "$sha" = "${GITHUB_SHA}" ]; then
+              chosen="$id"
+              break
+            fi
+          done < iphone-artifacts.tsv
+          if [ -n "$chosen" ]; then
+            gh api "repos/${GITHUB_REPOSITORY}/actions/artifacts/${chosen}/zip" > iphone-artifact/iphone.zip
+            unzip -q -o iphone-artifact/iphone.zip -d iphone-artifact
+            if [ -s iphone-artifact/Wishlist-iPhone.ipa ]; then
+              cp iphone-artifact/Wishlist-iPhone.ipa release-assets/
+            fi
+          fi
+          if [ ! -s release-assets/Wishlist-iPhone.ipa ]; then
+            echo "No iPhone companion artifact for ${GITHUB_SHA} was available; publishing desktop assets only."
+          fi
       - name: Generate checksums
-        run: cd release-assets && sha256sum WishlistResearcher-* Wishlist-iPhone.ipa > SHA256SUMS.txt
+        run: |
+          cd release-assets
+          files=(WishlistResearcher-*)
+          if [ -f Wishlist-iPhone.ipa ]; then
+            files+=(Wishlist-iPhone.ipa)
+          fi
+          sha256sum "${files[@]}" > SHA256SUMS.txt
+          cat SHA256SUMS.txt
       - name: Create or verify release tag source
         shell: python
         env:

@@ -689,6 +689,62 @@ class SimilarHistoryUITests(unittest.TestCase):
             self.ui._on_research_wheel(Mock(num=4))
             self.ui._sync_research_scroll()
 
+    def test_theme_palette_light_and_dark_are_distinct_and_complete(self):
+        import chart
+
+        light, dark = app.theme_palette(False), app.theme_palette(True)
+        self.assertEqual(set(light), set(dark))
+        self.assertEqual(light["canvas"], "#f0f4f8")
+        self.assertEqual(light["accent"], app.ACCENT)
+        for key in ("canvas", "window", "card", "text_bg"):
+            self.assertNotEqual(light[key], dark[key])
+        self.assertNotEqual(light["ink"], dark["ink"])
+        self.assertEqual(app.theme_palette()["canvas"], light["canvas"])
+        self.assertEqual(chart.theme_colors(False)["bg"], chart.LIGHT["bg"])
+        self.assertEqual(chart.theme_colors(True)["bg"], chart.DARK["bg"])
+        self.assertNotEqual(chart.theme_colors(False)["original"], chart.theme_colors(True)["original"])
+
+    def test_toggle_dark_mode_restyles_widgets_and_persists(self):
+        self.assertFalse(self.ui.dark_mode_var.get())
+        self.assertEqual(self.ui.palette, app.theme_palette(False))
+        self.assertEqual(self.ui.research_canvas.options["background"], app.LIGHT_THEME["canvas"])
+        self.assertEqual(self.ui.input_text.options["background"], app.LIGHT_THEME["text_bg"])
+
+        self.ui.dark_mode_var.set(True)
+        self.ui.toggle_dark_mode()
+
+        self.assertEqual(self.ui.palette, app.theme_palette(True))
+        self.assertEqual(self.ui.root.options["background"], app.DARK_THEME["canvas"])
+        self.assertEqual(self.ui.research_canvas.options["background"], app.DARK_THEME["canvas"])
+        for name in ("input_text", "output_text", "joplin_preview", "console_text"):
+            widget = getattr(self.ui, name)
+            self.assertEqual(widget.options["background"], app.DARK_THEME["text_bg"], name)
+            self.assertEqual(widget.options["foreground"], app.DARK_THEME["text_fg"], name)
+        self.assertIn(("set_dark", (True,), {}), self.ui.history_chart.calls)
+        self.assertIn(("tag_configure", ("up",), {"foreground": app.DARK_THEME["price_up"]}), self.ui.history_tree.calls)
+        self.assertTrue(self.ui.settings["dark_mode"])
+        self.assertEqual(self.save.call_args[0][0]["dark_mode"], True)
+
+        self.ui.dark_mode_var.set(False)
+        self.ui.toggle_dark_mode()
+        self.assertEqual(self.ui.palette, app.theme_palette(False))
+        self.assertEqual(self.ui.input_text.options["background"], app.LIGHT_THEME["text_bg"])
+        self.assertIn(("set_dark", (False,), {}), self.ui.history_chart.calls)
+        self.assertEqual(self.ui.settings["dark_mode"], False)
+
+    def test_saved_dark_mode_is_applied_at_startup(self):
+        with patch.object(app, "load_settings", return_value={"dark_mode": True}):
+            ui = app.WishlistApp(Root())
+        self.assertTrue(ui.dark_mode_var.get())
+        self.assertEqual(ui.palette, app.theme_palette(True))
+        self.assertEqual(ui.research_canvas.options["background"], app.DARK_THEME["canvas"])
+        self.assertEqual(ui.input_text.options["background"], app.DARK_THEME["text_bg"])
+        self.assertEqual(ui.history_chart.options.get("dark"), True)
+
+    def test_theme_falls_back_for_partial_app_objects(self):
+        fake = object.__new__(app.WishlistApp)
+        self.assertEqual(fake._theme(), app.theme_palette(False))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -20,18 +20,22 @@ import wishlist_app as app
 
 
 class BuildVerificationTests(unittest.TestCase):
-    def test_release_waits_for_desktop_and_reusable_iphone_artifacts(self):
+    def test_release_waits_for_desktop_and_attaches_matching_iphone_artifact(self):
         workflows = Path(__file__).resolve().parents[1] / '.github' / 'workflows'
         release = (workflows / 'release.yml').read_text()
         iphone = (workflows / 'iphone.yml').read_text()
         gate = re.search(r'^  release:\n    needs: \[([^\]]+)\]', release, re.MULTILINE)
         self.assertIsNotNone(gate)
-        self.assertEqual({job.strip() for job in gate.group(1).split(',')}, {'build', 'iphone'})
-        self.assertIn('uses: ./.github/workflows/iphone.yml', release)
+        # The macOS runner queue must never hold the desktop release hostage.
+        self.assertEqual({job.strip() for job in gate.group(1).split(',')}, {'build'})
+        self.assertNotIn('  iphone:\n', release)
+        self.assertIn('Wishlist-iPhone-SideStore', release)
+        self.assertIn("if [ \"$sha\" = \"${GITHUB_SHA}\" ]", release)
+        self.assertIn('actions: read', release)
         self.assertIn('workflow_call:', iphone)
         self.assertNotIn('action-gh-release', iphone)
         self.assertNotIn('tags:', iphone)
-        self.assertIn('sha256sum WishlistResearcher-* Wishlist-iPhone.ipa', release)
+        self.assertIn('sha256sum "${files[@]}" > SHA256SUMS.txt', release)
         self.assertIn('merge-multiple: true', release)
 
     def fixture(self, root):

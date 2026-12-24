@@ -9,14 +9,40 @@ from __future__ import annotations
 import tkinter as tk
 from datetime import datetime
 
-BG = "#ffffff"
-GRID = "#e3e8ee"
-AXIS = "#8b97a6"
-TEXT = "#202a35"
-MUTED = "#5d6b7a"
-ORIGINAL = "#1f6fd0"
-SAME = "#12855f"
-ALTERNATIVE = "#c9761b"
+LIGHT = {
+    "bg": "#ffffff",
+    "grid": "#e3e8ee",
+    "axis": "#8b97a6",
+    "text": "#202a35",
+    "muted": "#5d6b7a",
+    "original": "#1f6fd0",
+    "same": "#12855f",
+    "alternative": "#c9761b",
+}
+DARK = {
+    "bg": "#1f2937",
+    "grid": "#374151",
+    "axis": "#9ca3af",
+    "text": "#e5e7eb",
+    "muted": "#9ca3af",
+    "original": "#60a5fa",
+    "same": "#34d399",
+    "alternative": "#fbbf24",
+}
+
+
+def theme_colors(dark: bool = False) -> dict[str, str]:
+    return dict(DARK if dark else LIGHT)
+
+
+BG = LIGHT["bg"]
+GRID = LIGHT["grid"]
+AXIS = LIGHT["axis"]
+TEXT = LIGHT["text"]
+MUTED = LIGHT["muted"]
+ORIGINAL = LIGHT["original"]
+SAME = LIGHT["same"]
+ALTERNATIVE = LIGHT["alternative"]
 
 PAD_LEFT = 64
 PAD_RIGHT = 20
@@ -51,12 +77,22 @@ def _short_date(stamp: str) -> str:
 class PriceChart(tk.Canvas):
     """Delivered-total line chart drawn on a plain Tk canvas."""
 
-    def __init__(self, master, **kwargs) -> None:
-        super().__init__(master, background=BG, highlightthickness=0, **kwargs)
+    def __init__(self, master, dark: bool = False, **kwargs) -> None:
+        self.colors = theme_colors(dark)
+        super().__init__(master, background=self.colors["bg"], highlightthickness=0, **kwargs)
         self._points: list[dict] = []
         self._title = ""
         self._empty_message = "Run research to start building price history."
         self.bind("<Configure>", lambda _event: self._redraw())
+
+    def set_dark(self, dark: bool) -> None:
+        """Switch the chart palette and redraw with the current points."""
+        self.colors = theme_colors(dark)
+        try:
+            self.configure(background=self.colors["bg"])
+        except Exception:
+            pass
+        self._redraw()
 
     def show(self, points: list[dict], title: str = "") -> None:
         self._points = [point for point in points if point.get("total") is not None]
@@ -73,6 +109,7 @@ class PriceChart(tk.Canvas):
 
     def _redraw(self) -> None:
         self.delete("all")
+        colors = self.colors
         width = max(140, self.winfo_width())
         height = max(110, self.winfo_height())
         left, right = PAD_LEFT, width - PAD_RIGHT
@@ -81,11 +118,11 @@ class PriceChart(tk.Canvas):
             return
 
         if self._title:
-            self.create_text(left, 12, text=self._title, anchor="w", fill=TEXT,
+            self.create_text(left, 12, text=self._title, anchor="w", fill=colors["text"],
                              font=("Segoe UI", 10, "bold"))
 
         if not self._points:
-            self.create_text(width / 2, height / 2, text=self._empty_message, fill=MUTED,
+            self.create_text(width / 2, height / 2, text=self._empty_message, fill=colors["muted"],
                              width=max(200, width - 80), justify="center", font=("Segoe UI", 10))
             return
 
@@ -106,13 +143,13 @@ class PriceChart(tk.Canvas):
         tick = axis_low
         while tick <= axis_high + 1e-6:
             y = y_for(tick)
-            self.create_line(left, y, right, y, fill=GRID, dash=(2, 4))
+            self.create_line(left, y, right, y, fill=colors["grid"], dash=(2, 4))
             self.create_text(left - 8, y, text=format_money(tick), anchor="e",
-                             fill=AXIS, font=("Segoe UI", 8))
+                             fill=colors["axis"], font=("Segoe UI", 8))
             tick += step
 
-        self.create_line(left, top, left, bottom, fill=AXIS)
-        self.create_line(left, bottom, right, bottom, fill=AXIS)
+        self.create_line(left, top, left, bottom, fill=colors["axis"])
+        self.create_line(left, bottom, right, bottom, fill=colors["axis"])
 
         count = len(self._points)
         spacing = 0 if count <= 1 else (right - left) / (count - 1)
@@ -125,32 +162,34 @@ class PriceChart(tk.Canvas):
             if count <= 6 or index % label_every == 0 or index == count - 1:
                 self.create_text(x_for(index), bottom + 14,
                                  text=_short_date(point.get("captured_at", "")),
-                                 fill=AXIS, font=("Segoe UI", 8))
+                                 fill=colors["axis"], font=("Segoe UI", 8))
 
-        self._draw_series([point.get("same") for point in self._points], x_for, y_for, SAME, dashed=True)
+        self._draw_series([point.get("same") for point in self._points], x_for, y_for,
+                          colors["same"], dashed=True)
         self._draw_series([point.get("alternative") for point in self._points], x_for, y_for,
-                          ALTERNATIVE, dashed=True)
-        self._draw_series(totals, x_for, y_for, ORIGINAL)
+                          colors["alternative"], dashed=True)
+        self._draw_series(totals, x_for, y_for, colors["original"])
 
         last = totals[-1]
         marker_y = y_for(last)
         last_x = x_for(count - 1)
-        self.create_oval(last_x - 4, marker_y - 4, last_x + 4, marker_y + 4, fill=ORIGINAL, outline=BG)
+        self.create_oval(last_x - 4, marker_y - 4, last_x + 4, marker_y + 4,
+                         fill=colors["original"], outline=colors["bg"])
         label = format_money(last)
         if count > 1:
             label += f"  ({last - totals[-2]:+,.2f})"
         self.create_text(last_x, marker_y - 14, text=label,
                          anchor="e" if last_x > right - 90 else "w",
-                         fill=ORIGINAL, font=("Segoe UI", 9, "bold"))
+                         fill=colors["original"], font=("Segoe UI", 9, "bold"))
 
         summary = (f"{count} observation{'s' if count != 1 else ''} · low {format_money(min(totals))} · "
                    f"high {format_money(max(totals))}")
-        self.create_text(left, top - 12, text=summary, anchor="w", fill=MUTED, font=("Segoe UI", 8))
+        self.create_text(left, top - 12, text=summary, anchor="w", fill=colors["muted"], font=("Segoe UI", 8))
 
         legend_y = height - 16
-        self._legend(left, legend_y, ORIGINAL, "original")
-        self._legend(left + 82, legend_y, SAME, "same product")
-        self._legend(left + 196, legend_y, ALTERNATIVE, "alternative")
+        self._legend(left, legend_y, colors["original"], "original")
+        self._legend(left + 82, legend_y, colors["same"], "same product")
+        self._legend(left + 196, legend_y, colors["alternative"], "alternative")
 
     def _draw_series(self, values, x_for, y_for, colour: str, dashed: bool = False) -> None:
         coords = [(x_for(index), y_for(float(value)))
@@ -161,8 +200,8 @@ class PriceChart(tk.Canvas):
             self.create_line([value for pair in coords for value in pair], fill=colour,
                              width=2, dash=(4, 3) if dashed else ())
         for x, y in coords:
-            self.create_oval(x - 3, y - 3, x + 3, y + 3, fill=colour, outline=BG)
+            self.create_oval(x - 3, y - 3, x + 3, y + 3, fill=colour, outline=self.colors["bg"])
 
     def _legend(self, x: float, y: float, colour: str, text: str) -> None:
         self.create_line(x, y, x + 16, y, fill=colour, width=2)
-        self.create_text(x + 22, y, text=text, anchor="w", fill=MUTED, font=("Segoe UI", 8))
+        self.create_text(x + 22, y, text=text, anchor="w", fill=self.colors["muted"], font=("Segoe UI", 8))
