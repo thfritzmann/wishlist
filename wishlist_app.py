@@ -48,7 +48,7 @@ from web_research import (
 
 
 APP_NAME = "Wishlist Researcher"
-APP_VERSION = "2.6.0"
+APP_VERSION = "2.6.1"
 ACCENT = "#176cba"
 APP_ICON_PNG = "assets/wishlist-48.png"
 APP_ICON_ICO = "assets/wishlist.ico"
@@ -4687,6 +4687,8 @@ class WishlistApp:
         ttk.Label(top, text="Tracked products and daily price changes").pack(side="left")
         self.history_stats_var = tk.StringVar(value="")
         ttk.Label(top, textvariable=self.history_stats_var, style="Sub.TLabel").pack(side="left", padx=10)
+        self.clear_history_button = ttk.Button(top, text="Clear all", command=self.clear_history)
+        self.clear_history_button.pack(side="right", padx=(8, 0))
         ttk.Button(top, text="Remove selected", command=self.remove_selected_history).pack(side="right")
         ttk.Button(top, text="Refresh", command=self.refresh_history).pack(side="right", padx=8)
 
@@ -5008,7 +5010,11 @@ class WishlistApp:
 
 
     def clear_history(self) -> None:
-        if not messagebox.askyesno("Clear price history", "Delete every stored price observation?"):
+        if not messagebox.askyesno(
+            "Clear all History",
+            "Remove every tracked product and delete all saved price history from this app?\n\n"
+            "Researching a product again can add it back.",
+        ):
             return
         try:
             price_history.clear()
@@ -5016,7 +5022,7 @@ class WishlistApp:
             self.history_stats_var.set(f"History could not be cleared: {exc}")
             return
         self.refresh_history()
-        self.status_var.set("Price history cleared.")
+        self.status_var.set("All products cleared from History.")
 
 
 

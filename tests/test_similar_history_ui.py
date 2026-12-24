@@ -204,6 +204,8 @@ class SimilarHistoryUITests(unittest.TestCase):
 
     def test_actual_construction_has_three_tabs_no_deleted_widgets_and_daily_timers(self):
         self.assertEqual(self.ui.notebook.tabs, ["Research", "Joplin", "History", "Console", "iPhone"])
+        self.assertEqual(self.ui.clear_history_button.options.get("text"), "Clear all")
+        self.assertEqual(self.ui.clear_history_button.options.get("command"), self.ui.clear_history)
         self.assertFalse(hasattr(self.ui, "pipeline_text"))
         self.assertFalse(hasattr(self.ui, "pipeline_tab"))
         self.assertFalse(hasattr(self.ui, "schedule_tab"))

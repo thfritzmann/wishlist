@@ -199,6 +199,28 @@ class TrackingTests(unittest.TestCase):
         self.assertEqual(tracking.list_tracked(path=self.path)[0]['status'],
                          'Best found: $70.00 at newshop.com')
 
+    def test_clear_removes_all_tracked_products_observations_and_offer_state(self):
+        self.enroll(item_price=100, delivered_total=100, verification_state='merchant')
+        tracking.record_best_offer('camera', total=88.5, host='newshop.com',
+                                   url='https://newshop.com/p/camera', path=self.path)
+        with closing(ph.connect(self.path)) as db, db:
+            db.execute("INSERT INTO source_check_progress(host,product_key,checked_utc) VALUES('newshop.com','camera','2026-12-10T00:00:00+00:00')")
+            db.execute("INSERT INTO tracking_events(id,product_key,payload) VALUES('event-1','camera','{}')")
+        self.assertEqual(len(tracking.list_tracked(path=self.path)), 1)
+        self.assertTrue(tracking.best_offers(path=self.path))
+        ph.clear(self.path)
+        self.assertEqual(tracking.list_tracked(path=self.path), [])
+        self.assertEqual(ph.products(self.path), [])
+        self.assertEqual(ph.stats(self.path)['points'], 0)
+        self.assertEqual(ph.stats(self.path)['runs'], 0)
+        self.assertEqual(tracking.best_offers(path=self.path), {})
+        with closing(ph.connect(self.path)) as db, db:
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM source_check_progress').fetchone()[0], 0)
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM tracking_events').fetchone()[0], 0)
+        self.enroll()
+        self.assertEqual(len(tracking.list_tracked(path=self.path)), 1)
+        self.assertEqual(tracking.best_offers(path=self.path), {})
+
     def test_tracking_check_cli_does_not_mutate_fetch_or_send(self):
         args = headless.build_parser().parse_args(['--headless', '--track-history', '--check'])
         with patch.dict(os.environ, {'WISHLIST_HISTORY_DB': str(self.path)}), patch.object(tracking, 'run_daily', side_effect=AssertionError('no tracking on check')), patch('builtins.print'):

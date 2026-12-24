@@ -274,9 +274,12 @@ def prune(days: int = RETENTION_DAYS, path: Path | None = None) -> int:
 
 
 def clear(path: Path | None = None) -> None:
+    """Remove every tracked product and its saved observations/alerts."""
     with _lock, closing(connect(path)) as connection:
         connection.execute("DELETE FROM points")
         connection.execute("DELETE FROM runs")
         connection.execute("UPDATE watched_products SET removed=1,revision=revision+1")
         connection.execute("DELETE FROM tracking_events")
+        connection.execute("DELETE FROM tracking_state WHERE key LIKE 'best_offer:%'")
+        connection.execute("DELETE FROM source_check_progress")
         connection.commit()

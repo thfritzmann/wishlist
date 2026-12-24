@@ -4,12 +4,19 @@ This is the active version-history document for Wishlist Researcher. It records
 each released version, the user-visible changes, and the research pipeline used
 by that version.
 
-- Current version: **2.6.0**
+- Current version: **2.6.1**
 - Current pipeline: [research_pipeline.md](research_pipeline.md)
 - Pipeline snapshots: [docs/pipelines](docs/pipelines)
 - Improvement recommendations: [RECOMMENDATIONS.md](RECOMMENDATIONS.md)
 
 ## Version history
+
+### v2.6.1 — 2026-12-23
+
+- Add a **Clear all** option to the History tab. After confirmation, it removes every tracked product, deletes all saved price observations and pending tracking alerts, clears per-product best-offer notes and new-source check progress, and refreshes History. Daily tracking settings and schedule are preserved, and researching a product again re-adds it.
+- Add regression coverage for clearing all History state and for the confirmation/cancel/failure paths; full suite now 560 tests.
+
+**Pipeline snapshot:** [docs/pipelines/v2.6.1.md](docs/pipelines/v2.6.1.md)
 
 ### v2.6.0 — 2026-12-23
 

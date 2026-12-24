@@ -111,6 +111,28 @@ class HistoryRecoveryTests(unittest.TestCase):
         self.assertIn('locked', ui.history_stats_var.value)
         self.assertIn('old', ui.history_rows)
 
+    def test_clear_history_success_refreshes_and_reports(self):
+        ui = fake_app()
+        with patch.object(app.messagebox, 'askyesno', return_value=True) as ask, \
+             patch.object(app.price_history, 'clear') as clear, \
+             patch.object(ui, 'refresh_history') as refresh:
+            ui.clear_history()
+        ask.assert_called_once()
+        self.assertIn('every tracked product', ask.call_args.args[1])
+        clear.assert_called_once()
+        refresh.assert_called_once()
+        self.assertEqual(ui.status_var.value, 'All products cleared from History.')
+
+    def test_clear_history_cancel_leaves_products_untouched(self):
+        ui = fake_app()
+        with patch.object(app.messagebox, 'askyesno', return_value=False), \
+             patch.object(app.price_history, 'clear') as clear, \
+             patch.object(ui, 'refresh_history') as refresh:
+            ui.clear_history()
+        clear.assert_not_called()
+        refresh.assert_not_called()
+        self.assertIn('old', ui.history_rows)
+
 
 class QueueRecoveryTests(unittest.TestCase):
     def test_history_failure_during_completion_does_not_block_next_connection_result(self):
