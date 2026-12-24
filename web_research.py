@@ -2094,61 +2094,112 @@ def _fetch_walmart_page(url: str) -> dict[str, str]:
     )
 
 
-def _amazon_price(document: str) -> str:
-    # The first mobile buybox entry is the price the page is actually selling.
-    match = re.search(
-        r'"mobile_buybox_group_1"\s*:\s*\[\s*\{[^{}]*?"priceAmount"\s*:\s*([\d.]+)',
-        document,
-        re.S,
-    )
-    if match:
-        return match.group(1)
-    match = re.search(r'"displayPrice"\s*:\s*"\$([\d,]+\.\d{2})"', document)
-    if match:
-        return match.group(1).replace(",", "")
-    block = re.search(r"apex-pricetopay-value[^>]*>(.{0,900})", document, re.S)
-    if block:
-        visible = _strip_tags(block.group(1))
-        match = re.search(r"\$\s*([\d,]+)\s*\.\s*(\d{2})", visible)
+_AMAZON_CHALLENGE_MARKERS = (
+    "enter the characters you see below",
+    "type the characters you see in this image",
+    "robot check",
+    "validatecaptcha",
+    "opfcaptcha",
+    "sorry, we just need to make sure you're not a robot",
+    "to discuss automated access to amazon data",
+)
+
+
+def _document_title(document: str) -> str:
+    match = re.search(r"<title[^>]*>(.*?)</title>", document or "", re.S | re.IGNORECASE)
+    return _strip_tags(match.group(1)) if match else ""
+
+
+def _amazon_asin(url: str) -> str:
+    match = re.search(r"/(?:dp|gp/(?:aw/)?d|gp/product)/([A-Z0-9]{10})", url, re.IGNORECASE)
+    return match.group(1).upper() if match else ""
+
+
+def _amazon_blocked(document: str, title: str = "") -> bool:
+    """True when Amazon served a captcha/interstitial instead of the product page."""
+    if not document or not document.strip():
+        return True
+    raw_title = title if title else _document_title(document)
+    if raw_title and not _valid_page_title(raw_title):
+        return True
+    lowered = document[:40_000].lower()
+    if any(marker in lowered for marker in _AMAZON_CHALLENGE_MARKERS):
+        return True
+    return _document_challenged(document)
+
+
+def _amazon_price_fragment(document: str, pattern: str, span: int = 2_500) -> str:
+    match = re.search(pattern, document, re.S | re.IGNORECASE)
+    if not match:
+        return ""
+    return document[match.start(): match.start() + span]
+
+
+def _amazon_price_text(fragment: str) -> str:
+    """Read the first pay price from an Amazon HTML fragment (raw or visible text)."""
+    if not fragment:
+        return ""
+    for candidate in (fragment, _strip_tags(fragment)):
+        match = re.search(r"\$\s*([\d,]+)\s*\.\s*(\d{2})", candidate)
         if match:
-            return f"{match.group(1).replace(',', '')}.{match.group(2)}"
+            value = _price_number(f"{match.group(1).replace(',', '')}.{match.group(2)}")
+            if value:
+                return f"{value:.2f}"
     return ""
 
 
-def _fetch_amazon_page(url: str) -> dict[str, str]:
-    _require_public_product_url(url)
-    if not _host_matches(urllib.parse.urlsplit(url).hostname or "", "amazon.com"):
-        raise ValueError("Not an Amazon.com product URL.")
-    asin_match = re.search(r"/(?:dp|gp/(?:aw/)?d|gp/product)/([A-Z0-9]{10})", url, re.IGNORECASE)
-    if not asin_match:
-        raise ValueError("Could not find an Amazon ASIN in the URL.")
-    asin = asin_match.group(1).upper()
-    mobile_url = f"https://www.amazon.com/gp/aw/d/{asin}"
-    document = ""
-    final_url = mobile_url
-    if _browser_enabled():
-        try:
-            page = _browser.fetch_html(mobile_url, timeout=option_research.remaining_timeout(32))
-            candidate = str(page.get("html") or "")
-            if len(candidate) >= 20_000 and not re.search(
-                r"type the characters you see|<title>\s*robot check", candidate, re.IGNORECASE
-            ):
-                document = candidate
-                final_url = str(page.get("url") or mobile_url)
-        except Exception:
-            document = ""
+def _amazon_price(document: str) -> str:
+    """Read the buy-box price from Amazon mobile or desktop HTML.
+
+    Mobile pages carry the selling price in ``mobile_buybox_group_1``; newer
+    desktop pages expose it as ``priceToPay`` JSON or inside the core price
+    display block. Older desktop layouts use ``priceblock_*`` elements.
+    """
     if not document:
-        final_url, body, charset = _open_public_url(
-            mobile_url, timeout=24, limit=2_500_000, headers=MOBILE_HEADERS
+        return ""
+    for pattern in (
+        r'"mobile_buybox_group_1"\s*:\s*\[\s*\{.{0,800}?"priceAmount"\s*:\s*([\d.]+)',
+        r'"priceToPay"\s*:\s*\{.{0,600}?"amount"\s*:\s*([\d.]+)',
+    ):
+        match = re.search(pattern, document, re.S)
+        if match:
+            value = _price_number(match.group(1))
+            if value:
+                return f"{value:.2f}"
+    for block_id in (
+        "corePriceDisplay_desktop_feature_div",
+        "corePrice_feature_div",
+        "apex_desktop",
+        "price_inside_buybox",
+        "apex-pricetopay-value",
+    ):
+        price = _amazon_price_text(
+            _amazon_price_fragment(document, rf'\bid="{re.escape(block_id)}"')
         )
-        if not body or len(body) < 20_000:
-            raise ValueError("Amazon returned a bot-check page instead of the product.")
-        document = _decode(body, charset)
-    if not _same_listing_url(url, final_url):
-        raise ValueError("Amazon redirected to a different product listing.")
-    title_match = re.search(r"<title[^>]*>(.*?)</title>", document, re.S | re.IGNORECASE)
-    title = _strip_tags(title_match.group(1)) if title_match else ""
-    if not title or title.lower() in {"amazon.com", "robot check"}:
+        if price:
+            return price
+    for pattern in (
+        r'id="priceblock_(?:ourprice|dealprice|saleprice)"[^>]*>',
+        r'class="[^"]*a-price[^"]*priceToPay[^"]*"[^>]*>',
+        r'class="[^"]*apexPriceToPay[^"]*"[^>]*>',
+        r'apex-pricetopay-value[^>]*>',
+    ):
+        price = _amazon_price_text(_amazon_price_fragment(document, pattern))
+        if price:
+            return price
+    match = re.search(r'"displayPrice"\s*:\s*"\$([\d,]+\.\d{2})"', document)
+    if match:
+        return match.group(1).replace(",", "")
+    return ""
+
+
+def _parse_amazon_document(url: str, document: str, *, source: str) -> dict[str, str]:
+    """Parse Amazon HTML into a product page result, rejecting bot walls."""
+    raw_title = _document_title(document)
+    if _amazon_blocked(document, raw_title):
+        raise ValueError("Amazon served a bot-check page instead of the product.")
+    title = _clean_title(raw_title)
+    if not title:
         raise ValueError("Amazon product title was not available.")
     price_value = _amazon_price(document)
     availability = ""
@@ -2174,9 +2225,87 @@ def _fetch_amazon_page(url: str) -> dict[str, str]:
         currency="USD",
         availability=availability,
         condition=condition,
-        source="Amazon product page",
+        source=source,
         verification_state="merchant" if _format_price(price_value) else "unknown",
     )
+
+
+def _fetch_amazon_page(url: str) -> dict[str, str]:
+    _require_public_product_url(url)
+    if not _host_matches(urllib.parse.urlsplit(url).hostname or "", "amazon.com"):
+        raise ValueError("Not an Amazon.com product URL.")
+    asin = _amazon_asin(url)
+    if not asin:
+        raise ValueError("Could not find an Amazon ASIN in the URL.")
+    mobile_url = f"https://www.amazon.com/gp/aw/d/{asin}"
+    _throttle("amazon-page", 2.0)
+    errors: list[str] = []
+    result_without_price: dict[str, str] | None = None
+
+    if _browser_enabled():
+        try:
+            page = _browser.fetch_html(mobile_url, timeout=option_research.remaining_timeout(32))
+            candidate = str(page.get("html") or "")
+            candidate_url = str(page.get("url") or mobile_url)
+            if (
+                len(candidate) >= 20_000
+                and not _amazon_blocked(candidate)
+                and _same_listing_url(url, candidate_url)
+            ):
+                parsed = _parse_amazon_document(url, candidate, source="Amazon product page")
+                if parsed.get("price"):
+                    return parsed
+                result_without_price = parsed
+        except Exception as exc:
+            errors.append(str(exc)[:160])
+
+    attempts = 1 if option_research.network_limited() else 2
+    for attempt in range(attempts):
+        try:
+            final_url, body, charset = _open_public_url(
+                mobile_url, timeout=24, limit=2_500_000, headers=MOBILE_HEADERS
+            )
+            if not body or len(body) < 20_000:
+                raise ValueError("Amazon returned a bot-check page instead of the product.")
+            document = _decode(body, charset)
+            if not _same_listing_url(url, final_url):
+                raise ValueError("Amazon redirected to a different product listing.")
+            parsed = _parse_amazon_document(url, document, source="Amazon product page")
+            if parsed.get("price"):
+                return parsed
+            result_without_price = result_without_price or parsed
+        except Exception as exc:
+            errors.append(str(exc)[:160])
+            if attempt < attempts - 1:
+                option_research.bounded_sleep(1.5 + attempt * 1.5)
+
+    if result_without_price is not None:
+        return result_without_price
+    detail = "; ".join(dict.fromkeys(errors))[:220]
+    raise ValueError(detail or "Amazon did not return a product page.")
+
+
+def _fetch_amazon_via_proxy(url: str) -> dict[str, str]:
+    """Last-resort Amazon read through the Google Translate proxy."""
+    _require_public_product_url(url)
+    if not _host_matches(urllib.parse.urlsplit(url).hostname or "", "amazon.com"):
+        raise ValueError("Not an Amazon.com product URL.")
+    if not _amazon_asin(url):
+        raise ValueError("Could not find an Amazon ASIN in the URL.")
+    proxy_url = _translate_proxy_url(url)
+    if not proxy_url:
+        raise ValueError("No translation proxy URL is available for this Amazon listing.")
+    _throttle("amazon-proxy", 2.0)
+    _, body, charset = _open_public_url(
+        proxy_url, timeout=30, limit=4_000_000, headers=BROWSER_HEADERS
+    )
+    document = _decode(body, charset)
+    parsed = _parse_amazon_document(
+        url, document, source="Amazon page via Google Translate proxy"
+    )
+    if not parsed.get("price"):
+        raise ValueError("The Amazon proxy page did not expose a verified price.")
+    return parsed
 
 
 def _parse_reader_text(text: str, url: str) -> dict[str, str]:
@@ -2395,7 +2524,7 @@ def _fetch_product_page_uncached(url: str, host: str, zipcode: str) -> dict[str,
     elif _host_matches(host, "walmart.com"):
         attempts = [lambda: _fetch_walmart_page(url), generic, reader, proxy]
     elif _host_matches(host, "amazon.com"):
-        attempts = [lambda: _fetch_amazon_page(url), reader]
+        attempts = [lambda: _fetch_amazon_page(url), reader, lambda: _fetch_amazon_via_proxy(url)]
     else:
         attempts = [generic, reader, proxy]
 

@@ -197,5 +197,101 @@ class HistoryPriceFallbackTests(unittest.TestCase):
         self.assertEqual(unchanged['price'], '')
 
 
+class AmazonPriceFallbackTests(unittest.TestCase):
+    URL = 'https://www.amazon.com/dp/B0G7KM4HGF'
+
+    @staticmethod
+    def page(body='', title='Amazon.com: ATTITUDE Conditioner : Health & Household', pad=0):
+        filler = '<!--' + ('x' * pad) + '-->' if pad else ''
+        return (f'<html><head><title>{title}</title></head>'
+                f'<body>{body}{filler}</body></html>')
+
+    def test_mobile_and_desktop_buybox_prices_are_parsed(self):
+        cases = {
+            'mobile': self.page('<script>{"mobile_buybox_group_1":[{'
+                               '"priceAmount":19.95,"currencyCode":"USD"}]}</script>'),
+            'priceToPay': self.page('<script>{"priceToPay":{"amount":22.99,'
+                                   '"currencyCode":"USD"}}</script>'),
+            'corePrice': self.page('<div id="corePriceDisplay_desktop_feature_div">'
+                                   '<span class="a-price priceToPay">'
+                                   '<span class="a-offscreen">$24.99</span></span></div>'),
+            'wholeFraction': self.page('<div id="corePrice_feature_div">'
+                                       '<span class="a-price-symbol">$</span>'
+                                       '<span class="a-price-whole">10'
+                                       '<span class="a-price-decimal">.</span></span>'
+                                       '<span class="a-price-fraction">98</span></div>'),
+            'priceblock': self.page('<span id="priceblock_ourprice">$31.50</span>'),
+        }
+        expected = {'mobile': '19.95', 'priceToPay': '22.99', 'corePrice': '24.99',
+                    'wholeFraction': '10.98', 'priceblock': '31.50'}
+        for name, document in cases.items():
+            with self.subTest(layout=name):
+                self.assertEqual(wr._amazon_price(document), expected[name])
+
+    def test_parse_amazon_document_returns_title_and_price(self):
+        document = self.page('<div id="corePriceDisplay_desktop_feature_div">'
+                             '<span class="a-offscreen">$19.95</span></div>')
+        result = wr._parse_amazon_document(self.URL, document, source='Amazon product page')
+        self.assertEqual(result['title'], 'ATTITUDE Conditioner')
+        self.assertEqual(result['price_value'], '19.95')
+        self.assertEqual(result['price_status'], 'verified')
+        self.assertEqual(result['verification_state'], 'merchant')
+
+    def test_large_bot_challenge_page_is_rejected(self):
+        challenge = self.page('<form action="/errors/validateCaptcha">'
+                              'Type the characters you see in this image</form>',
+                              title='Robot Check', pad=60_000)
+        self.assertTrue(wr._amazon_blocked(challenge))
+        with self.assertRaises(ValueError):
+            wr._parse_amazon_document(self.URL, challenge, source='Amazon product page')
+
+    def test_fetch_amazon_page_retries_after_challenge(self):
+        challenge = self.page('Type the characters you see in this image', title='Amazon.com', pad=60_000)
+        good = self.page('<script>{"mobile_buybox_group_1":[{"priceAmount":19.95}]}</script>', pad=60_000)
+        responses = [
+            ('https://www.amazon.com/gp/aw/d/B0G7KM4HGF', challenge.encode(), 'utf-8'),
+            ('https://www.amazon.com/gp/aw/d/B0G7KM4HGF', good.encode(), 'utf-8'),
+        ]
+        with patch.object(wr, '_browser_enabled', return_value=False), \
+                patch.object(wr, '_open_public_url', side_effect=responses), \
+                patch.object(wr.option_research, 'bounded_sleep', return_value=None):
+            result = wr._fetch_amazon_page(self.URL)
+        self.assertEqual(result['price_value'], '19.95')
+        self.assertEqual(result['title'], 'ATTITUDE Conditioner')
+
+    def test_amazon_falls_back_to_translate_proxy_when_direct_and_reader_fail(self):
+        proxy_page = self.page('<div id="corePriceDisplay_desktop_feature_div">'
+                               '<span class="a-offscreen">$16.96</span></div>')
+        calls = []
+
+        def fake_open(url, **kwargs):
+            calls.append(url)
+            return url, proxy_page.encode(), 'utf-8'
+
+        with patch.object(wr, '_fetch_amazon_page', side_effect=ValueError('bot check')), \
+                patch.object(wr, '_fetch_via_reader', side_effect=ValueError('reader blocked')), \
+                patch.object(wr, '_open_public_url', side_effect=fake_open), \
+                patch.object(wr.option_research, 'bounded_sleep', return_value=None):
+            result = wr._fetch_product_page_uncached(self.URL, 'www.amazon.com', '')
+        self.assertEqual(result['price_value'], '16.96')
+        self.assertEqual(result['title'], 'ATTITUDE Conditioner')
+        self.assertIn('Google Translate proxy', result['source'])
+        self.assertTrue(any('translate.goog' in url for url in calls))
+
+    def test_amazon_proxy_rejects_challenge_instead_of_returning_a_title(self):
+        proxy_page = self.page('Type the characters you see below', title='Robot Check', pad=60_000)
+        with patch.object(wr, '_open_public_url',
+                          return_value=('https://www-amazon-com.translate.goog/dp/B0G7KM4HGF',
+                                        proxy_page.encode(), 'utf-8')), \
+                patch.object(wr.option_research, 'bounded_sleep', return_value=None):
+            with self.assertRaises(ValueError):
+                wr._fetch_amazon_via_proxy(self.URL)
+
+    def test_missing_price_page_keeps_title_for_other_retailers_but_is_rejected(self):
+        no_price_bot = self.page('Currently unavailable', title='Robot Check')
+        with self.assertRaises(ValueError):
+            wr._parse_amazon_document(self.URL, no_price_bot, source='Amazon product page')
+
+
 if __name__ == '__main__':
     unittest.main()

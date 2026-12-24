@@ -402,6 +402,44 @@ class JoplinTests(unittest.TestCase):
         self.assertEqual(captured["payload"]["markup_language"], 1)
         self.assertEqual(captured["payload"]["body"], "# Wishlist")
 
+    def _publish(self, base_name, joplin_titles):
+        captured = {}
+
+        def fake_request(base_url, token, method, path, params=None, payload=None):
+            captured['payload'] = payload
+            return {'id': 'note1', 'title': payload['title']}
+
+        with patch.object(wa, 'joplin_find_notebook',
+                          return_value={'id': 'nb1', 'title': '02 notes'}), \
+                patch.object(wa, 'joplin_list_note_titles', return_value=list(joplin_titles)), \
+                patch.object(wa, '_joplin_request', side_effect=fake_request):
+            versions = {}
+            _, title, _ = wa.publish_markdown_to_joplin(
+                'http://127.0.0.1:41184', 'token', '02 notes', base_name, '# Wishlist', versions
+            )
+        return title, versions, captured['payload']['title']
+
+    def test_versioned_source_name_increments_instead_of_stacking_suffixes(self):
+        title, versions, payload_title = self._publish('wishlist v1', ['wishlist v1'])
+        self.assertEqual(title, 'wishlist v2')
+        self.assertEqual(payload_title, 'wishlist v2')
+        self.assertEqual(versions['wishlist'], 2)
+
+    def test_versioned_source_name_respects_newer_joplin_versions(self):
+        title, _, _ = self._publish(
+            'wishlist v1', ['wishlist v1', 'wishlist v2', 'wishlist v3']
+        )
+        self.assertEqual(title, 'wishlist v4')
+
+    def test_repeated_version_suffixes_are_collapsed(self):
+        title, versions, _ = self._publish('wishlist v1 v1', ['wishlist v1 v1'])
+        self.assertEqual(title, 'wishlist v2')
+        self.assertEqual(versions['wishlist'], 2)
+
+    def test_underscore_and_version_word_suffixes_are_detected(self):
+        self.assertEqual(self._publish('wishlist_v2', [])[0], 'wishlist v3')
+        self.assertEqual(self._publish('wishlist version 4', [])[0], 'wishlist v5')
+
     def test_unknown_notebook_is_rejected(self):
         with patch.object(wa, "joplin_list_notebooks", return_value=[{"id": "1", "title": "Other"}]):
             with self.assertRaises(ValueError):

@@ -48,7 +48,7 @@ from web_research import (
 
 
 APP_NAME = "Wishlist Researcher"
-APP_VERSION = "2.6.2"
+APP_VERSION = "2.6.3"
 ACCENT = "#176cba"
 APP_ICON_PNG = "assets/wishlist-48.png"
 APP_ICON_ICO = "assets/wishlist.ico"
@@ -3909,7 +3909,20 @@ def publish_markdown_to_joplin(
     notebook_item = joplin_find_notebook(base_url, token, notebook)
     notebook_id = str(notebook_item["id"])
     titles = joplin_list_note_titles(base_url, token, notebook_id)
-    base = re.sub(r'[\\/:*?"<>|]+', " ", (base_name or "wishlist").strip()).strip() or "wishlist"
+    sanitized = re.sub(r'[\\/:*?"<>|]+', " ", (base_name or "wishlist").strip()).strip() or "wishlist"
+    # If the source file name already carries a version (e.g. "wishlist v1"),
+    # treat it as the previous version and publish the next number instead of
+    # stacking suffixes such as "wishlist v1 v1".
+    base = sanitized
+    file_version = 0
+    version_tail = re.compile(r"^(.*?)[\s_-]+v(?:er(?:sion)?)?\s*(\d+)$", re.IGNORECASE)
+    while True:
+        match = version_tail.match(base.strip())
+        if not match or not match.group(1).strip():
+            break
+        base = match.group(1).strip()
+        file_version = max(file_version, int(match.group(2)))
+
     pattern = re.compile(rf"^{re.escape(base)} v(\d+)(?:\s+—\s+.*)?$", re.IGNORECASE)
     existing_versions = []
     for title in titles:
@@ -3917,10 +3930,13 @@ def publish_markdown_to_joplin(
         if match:
             existing_versions.append(int(match.group(1)))
     try:
-        last_version = int(versions.get(base, 0) or 0)
+        last_version = max(
+            int(versions.get(base, 0) or 0),
+            int(versions.get(sanitized, 0) or 0),
+        )
     except (TypeError, ValueError):
         last_version = 0
-    version = max([last_version, *existing_versions], default=0) + 1
+    version = max([file_version, last_version, *existing_versions], default=0) + 1
     title = f"{base} v{version}"
     if title in titles:
         title = f"{title} — {datetime.now():%Y-%m-%d %H-%M-%S}"

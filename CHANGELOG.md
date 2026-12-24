@@ -4,12 +4,21 @@ This is the active version-history document for Wishlist Researcher. It records
 each released version, the user-visible changes, and the research pipeline used
 by that version.
 
-- Current version: **2.6.2**
+- Current version: **2.6.3**
 - Current pipeline: [research_pipeline.md](research_pipeline.md)
 - Pipeline snapshots: [docs/pipelines](docs/pipelines)
 - Improvement recommendations: [RECOMMENDATIONS.md](RECOMMENDATIONS.md)
 
 ## Version history
+
+### v2.6.3 — 2026-12-24
+
+- Fix Amazon listings that exported with blank prices. Amazon requests are now paced, retried when a captcha/robot-check page is returned (including large challenge pages that previously slipped past the size check), validated against the requested ASIN, and parsed from both mobile (`mobile_buybox_group_1`) and desktop (`priceToPay`, `corePriceDisplay_feature_div`, `priceblock_*`, `apex-pricetopay-value`) layouts. When the direct page and Jina Reader both fail, the real Amazon page is read through the Google Translate proxy as a last resort, always labeled as such.
+- Live verification: all five reported Amazon links (`B0G7KM4HGF`, `B0G4SQTFJW`, `B0G3XVXX9J`, `B09VC9QZGD`, `B0BWYFD1SN`) now return clean product titles and verified prices ($19.95, $22.99, $24.99, $22.46, $10.98).
+- Fix Joplin publishing appending duplicate version suffixes. When the source file name already carries a version (`wishlist v1`, `wishlist_v2`, `wishlist version 4`, or an already-duplicated `wishlist v1 v1`), the base name is separated from the existing version and the next version number is published (e.g. `wishlist v1` → `wishlist v2`) instead of creating `wishlist v1 v1`.
+- Regression suite expanded to 582 tests, including Amazon link/challenge/proxy fallback and Joplin version-increment coverage.
+
+**Pipeline snapshot:** [docs/pipelines/v2.6.3.md](docs/pipelines/v2.6.3.md)
 
 ### v2.6.2 — 2026-12-23
 
