@@ -259,7 +259,8 @@ class LocalRuntimeAuditTests(unittest.TestCase):
         self.assertIn("UNRESOLVED", unresolved)
         self.assertNotIn("$", unresolved)
         self.assertNotIn("$999.99 total", result)
-        self.assertIn("$44.00 total (1 unverified)", result)
+        self.assertIn("$44.00 total", result)
+        self.assertNotIn("unverified)", result)
 
     def test_configuration_rejects_bool_or_nonfinite_counts_and_obeys_env_precedence(self):
         for value in (True, 0, -1, float("nan"), float("inf")):

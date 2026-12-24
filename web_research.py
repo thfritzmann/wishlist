@@ -52,6 +52,16 @@ RAW_URL_RE = re.compile(r"(?<!\()https?://[^\s)>]+", re.IGNORECASE)
 LIST_ITEM_RE = re.compile(r"^( *)(?:[-*+]|\d+[.)])\s+(.+)$")
 HEADING_RE = re.compile(r"^ {0,3}(#{1,6})\s+(.+?)\s*#*\s*$")
 NEED_RESEARCH_RE = re.compile(r"\bneed\s+research\b", re.IGNORECASE)
+ALTERNATE_MARKER_RE = re.compile(
+    r"^\s*(?:(?:[-*+]|\d+[.)])\s+)?(?:[*_`~]{1,3})?\s*\(&\)\s*\d*\s*(?:->|→)?",
+    re.IGNORECASE,
+)
+LEGACY_OPTION_RE = re.compile(
+    r"^\s*(?:(?:[-*+]|\d+[.)])\s+)?(?:[*_`~]{1,3})?\s*"
+    r"(?:same product(?: from another source| elsewhere)?|exact same product|identical product|"
+    r"cheaper alternative|alternative product|similar product\s+\d+)\s*:",
+    re.IGNORECASE,
+)
 
 BROWSER_HEADERS = {
     "User-Agent": (
@@ -250,7 +260,15 @@ def _variant_selection(item: dict, requested_url: str) -> bool | None:
     if not requested:
         return True
     fields = _primary_product_fields(item)['variants']
-    explicit_url = _listing_variants(str(item.get('url') or ''))
+    explicit_url = {}
+    for value in [item.get('url'), item.get('@id')]:
+        if value:
+            explicit_url.update(_listing_variants(str(value)))
+    for offer in _as_list(item.get('offers')):
+        if isinstance(offer, dict):
+            for value in (offer.get('url'), offer.get('@id')):
+                if value:
+                    explicit_url.update(_listing_variants(str(value)))
     unknown = False
     for key, wanted in requested.items():
         known = []
@@ -292,7 +310,7 @@ def _product_mismatch_reason(expected: dict, actual: dict) -> str:
     if left_capacity and right_capacity and (not left_capacity & right_capacity or len(left_capacity) == 1 and not right_capacity <= left_capacity):
         return 'Storage capacity conflicts with the requested product.'
     def models(text):
-        text = re.sub(r'\b\d+(?:\.\d+)?\s*(?:tb|gb|mb|mm|cm|oz|ml|mah|inch|inches)\b', ' ', text)
+        text = re.sub(r'\b\d+(?:\.\d+)?\s*(?:tb|gb|mb|mm|cm|oz|ml|mah|inch|inches|kg|g|lbs?|ft|m)\b', ' ', text)
         return {token for token in re.findall(r'[a-z0-9]+', text)
                 if (re.search(r'[a-z]', token) and re.search(r'\d', token)) or token.isdigit() and 4 <= len(token) <= 7}
     left_models, right_models = models(left_text), models(right_text)
@@ -314,8 +332,66 @@ def _select_primary_product(page: _ProductPageParser, page_title: str, page_url:
         return _same_listing_url(clean(left), clean(right))
     def name_key(value):
         return re.sub(r'[^a-z0-9]+', ' ', _clean_title(str(value)).lower()).strip()
+    def distinct(items):
+        seen, ordered = set(), []
+        for item in items:
+            if not isinstance(item, dict) or not any(key not in {'@id', '@type'} for key in item):
+                continue
+            signature = json.dumps(item, sort_keys=True, default=str)
+            if signature not in seen:
+                seen.add(signature)
+                ordered.append(item)
+        return ordered
     nodes = [item for root in page.jsonld for item in _walk_dicts(root)]
     products = [item for item in nodes if 'product' in _schema_types(item.get('@type'))]
+    wanted = name_key(page_title)
+    expected = {'name': page_title or urllib.parse.unquote(urllib.parse.urlsplit(requested_url).path).replace('-', ' ')}
+    requested_variants = _listing_variants(requested_url)
+
+    # Shopify/WooCommerce commonly publish a ProductGroup with hasVariant child
+    # Products. Select the variant named by the URL; otherwise use the store's
+    # first/default variant rather than an aggregate minimum.
+    selected_groups = []
+    for group in (node for node in nodes if 'productgroup' in _schema_types(node.get('@type'))):
+        group_name = name_key(group.get('name') or '')
+        group_url = group.get('url') or group.get('@id')
+        matches_group = bool(wanted and group_name == wanted) or bool(
+            group_url and contexts and any(same_base(urllib.parse.urljoin(page_url, str(group_url)), url) for url in contexts))
+        if not matches_group:
+            continue
+        variants = []
+        for raw in _as_list(group.get('hasVariant')):
+            resolved = _jsonld_reference(page, raw, page_url)
+            if isinstance(resolved, dict):
+                variants.append(resolved)
+        if not variants:
+            variants = [node for node in _walk_dicts(group) if node is not group and 'product' in _schema_types(node.get('@type'))]
+        ordered = distinct(variants)
+        if not ordered:
+            continue
+        compatible = []
+        for variant in ordered:
+            mismatch = _product_mismatch_reason(expected, variant)
+            selection = _variant_selection(variant, requested_url)
+            if mismatch or selection is False:
+                continue
+            compatible.append((variant, selection))
+        if requested_variants:
+            chosen = [variant for variant, selection in compatible if selection is True]
+            if chosen:
+                selected_groups.extend(chosen)
+            continue
+        if compatible:
+            selected_groups.append(compatible[0][0])
+    group_unique = distinct(selected_groups)
+    if len(group_unique) == 1:
+        page.price_selection = {'status': 'unverified', 'reason': '', 'requested_url': requested_url}
+        return group_unique[0]
+    if len(group_unique) > 1:
+        page.price_selection = {'status': 'ambiguous', 'reason': 'Multiple ProductGroup variants match this page; no single price is established.',
+                                'requested_url': requested_url}
+        return None
+
     main_ids = set()
     for node in nodes:
         if not {'webpage', 'itempage'} & _schema_types(node.get('@type')):
@@ -327,8 +403,6 @@ def _select_primary_product(page: _ProductPageParser, page_title: str, page_url:
             entity = _jsonld_reference(page, value, page_url)
             if entity is not None:
                 main_ids.add(id(entity))
-    wanted = name_key(page_title)
-    expected = {'name': page_title + ' ' + urllib.parse.unquote(urllib.parse.urlsplit(requested_url).path).replace('-', ' ')}
     scored, rejected = [], []
     for item in products:
         mismatch = _product_mismatch_reason(expected, item)
@@ -348,7 +422,13 @@ def _select_primary_product(page: _ProductPageParser, page_title: str, page_url:
             score = max(score, 90)
         if wanted and name_key(item.get('name') or '') == wanted:
             score = max(score, 60)
-        if score and variant is True and _listing_variants(requested_url):
+        if not score and wanted and len(products) == 1:
+            left_tokens = set(wanted.split())
+            right_tokens = set(name_key(item.get('name') or '').split()) - {'the', 'and', 'for', 'with', 'new'}
+            overlap = len(left_tokens & right_tokens) / max(1, len(right_tokens))
+            if right_tokens and overlap >= 0.5:
+                score = 40
+        if score and variant is True and requested_variants:
             score += 200
         if score:
             scored.append((score, item))
@@ -670,6 +750,10 @@ def extract_product_links(markdown: str) -> list[dict[str, str]]:
         heading = HEADING_RE.match(line)
         if heading:
             section = heading.group(2).strip()
+            continue
+        if ALTERNATE_MARKER_RE.match(line) or LEGACY_OPTION_RE.match(line):
+            # Never treat a program-pulled alternate as a new source product,
+            # even when pasted back with flattened indentation.
             continue
         if row:
             if len(row.group(1)) != top_indent:
@@ -1192,7 +1276,9 @@ class _ProductPageParser(HTMLParser):
         super().__init__(convert_charrefs=True)
         self.meta: dict[str, str] = {}
         self.title_parts: list[str] = []
+        self.h1_parts: list[str] = []
         self.in_title = False
+        self.in_h1 = False
         self.script_type = ""
         self.script_parts: list[str] = []
         self.jsonld: list[object] = []
@@ -1208,6 +1294,8 @@ class _ProductPageParser(HTMLParser):
             self.canonical_urls.append(values['href'].strip())
         elif tag == "title":
             self.in_title = True
+        elif tag == "h1":
+            self.in_h1 = True
         elif tag == "script" and "ld+json" in values.get("type", "").lower():
             self.script_type = "ld+json"
             self.script_parts = []
@@ -1215,12 +1303,16 @@ class _ProductPageParser(HTMLParser):
     def handle_data(self, data: str) -> None:
         if self.in_title:
             self.title_parts.append(data)
+        if self.in_h1:
+            self.h1_parts.append(data)
         if self.script_type:
             self.script_parts.append(data)
 
     def handle_endtag(self, tag: str) -> None:
         if tag == "title":
             self.in_title = False
+        elif tag == "h1":
+            self.in_h1 = False
         elif tag == "script" and self.script_type:
             try:
                 self.jsonld.append(json.loads("".join(self.script_parts)))
@@ -1333,6 +1425,7 @@ def _extract_jsonld(page: _ProductPageParser, page_title: str, page_url: str = '
             if offered is product:
                 raw_offers.append(node)
     offers, rejected, unresolved = [], [], []
+    offer_skus = []
     selected_variant = _variant_selection(product, requested_url)
     for raw_offer in raw_offers:
         offer = _jsonld_reference(page, raw_offer, page_url)
@@ -1378,15 +1471,29 @@ def _extract_jsonld(page: _ProductPageParser, page_title: str, page_url: str = '
         formatted, number = _format_price(raw, currency) if currency else None, _price_number(raw)
         if not formatted or number is None:
             continue
-        offers.append({'price': formatted, 'price_value': f'{number:.2f}', 'currency': currency,
-                       'availability': _availability(offer.get('availability')) or '',
-                       'condition': _condition(offer.get('itemCondition')) or ''})
+        record = {'price': formatted, 'price_value': f'{number:.2f}', 'currency': currency,
+                  'availability': _availability(offer.get('availability')) or '',
+                  'condition': _condition(offer.get('itemCondition')) or ''}
+        offers.append(record)
+        offer_skus.append(_jsonld_scalar(offer.get('sku') or offer.get('mpn') or offer.get('model')).lower())
     distinct = {tuple(sorted(offer.items())): offer for offer in offers}
     if len(distinct) == 1:
         return {**base, **next(iter(distinct.values())), 'price_status': 'verified',
                 'price_reason': 'Matched the requested primary Product and one compatible fixed-price Offer.',
                 '_meta_fallback_allowed': False}
     if len(distinct) > 1:
+        # A Product can publish one Offer per variant (e.g. SmallRig). When the
+        # primary Product carries a SKU/MPN/model, an Offer carrying that exact
+        # identifier is the selected variant; leave genuinely ambiguous offers
+        # unpriced rather than guessing the cheapest.
+        product_ids = {_jsonld_scalar(product.get(key)).lower()
+                       for key in ('sku', 'mpn', 'model', 'productID') if _jsonld_scalar(product.get(key))}
+        matched = [offer for offer, sku in zip(offers, offer_skus) if sku and sku in product_ids]
+        matched_distinct = {tuple(sorted(offer.items())): offer for offer in matched}
+        if len(matched_distinct) == 1:
+            return {**base, **next(iter(matched_distinct.values())), 'price_status': 'verified',
+                    'price_reason': "Matched the requested primary Product's SKU-identified fixed-price Offer.",
+                    '_meta_fallback_allowed': False}
         return {**base, 'price_status': 'ambiguous', 'price_reason': 'Multiple compatible Offers have different prices or stock states; no single selected price is established.', '_meta_fallback_allowed': False}
     if rejected:
         return {**base, 'price_status': 'rejected', 'price_reason': rejected[0], '_meta_fallback_allowed': False}
@@ -1442,14 +1549,16 @@ def _page_result(*, url: str, title: str = '', price: str = '', price_value: str
                  observed_at: str = '', brand: str = '', variants: dict | None = None,
                  category: str = '', product_type: str = '', price_status: str | None = None,
                  price_reason: str = '') -> dict:
-    if verification_state not in {'merchant', 'lead', 'unknown'}:
+    if verification_state not in {'merchant', 'reader', 'lead', 'unknown'}:
         verification_state = 'unknown'
     if price_status not in {'verified', 'rejected', 'ambiguous', 'unverified'}:
-        price_status = 'verified' if verification_state == 'merchant' and price and _format_price(price_value, currency or '') else 'unverified'
+        price_status = 'verified' if verification_state in {'merchant', 'reader'} and price and _format_price(price_value, currency or '') else 'unverified'
     if price_status in {'rejected', 'ambiguous'}:
         price, price_value, verification_state = '', '', 'unknown'
     if not price_reason:
-        price_reason = 'Matched merchant price.' if price_status == 'verified' else 'No merchant-verified price is established.'
+        price_reason = ('Matched merchant price.' if verification_state == 'merchant'
+                        else 'Matched merchant page text price.' if verification_state == 'reader'
+                        else 'No merchant-verified price is established.') if price_status == 'verified' else 'No merchant-verified price is established.'
     if price_status == 'verified':
         stock = availability.lower()
         if any(marker in stock for marker in ('out of stock', 'sold out', 'unavailable')):
@@ -1493,6 +1602,34 @@ def _extract_identifiers(document: str, primary_product: dict | None = None) -> 
     return ', '.join(found)
 
 
+
+def _extract_visible_price(document: str) -> dict[str, str]:
+    """Conservative last-resort read of an explicit visible/structured price.
+
+    Only used when the page has no primary Product price; old/struck-through,
+    shipping, installment, per-unit, and coupon amounts are ignored.
+    """
+    patterns = [
+        r'<meta[^>]+itemprop=["\']price["\'][^>]+content=["\']\s*(?:USD\s*)?\$?\s*([\d,]+\.\d{2})',
+        r'<meta[^>]+content=["\']\s*(?:USD\s*)?\$?\s*([\d,]+\.\d{2})\s*["\'][^>]+itemprop=["\']price["\']',
+        r'itemprop=["\']price["\'][^>]*>\s*(?:USD\s*)?\$\s*([\d,]+\.\d{2})',
+        r'<[^>]+data-price=["\']\s*([\d,]+\.\d{2})\s*["\']',
+    ]
+    for pattern in patterns:
+        match = re.search(pattern, document, re.IGNORECASE)
+        if match:
+            return {"price": _format_price(match.group(1), "USD") or "",
+                    "price_value": f"{_price_number(match.group(1)):.2f}", "currency": "USD"}
+    blocked = re.compile(r'line-through|strikethrough|\b(?:old|was|compare|save|shipping|installment|unit|total|coupon|tax|discount)\b|per[-_ ]', re.I)
+    for match in re.finditer(r'<(p|span|div|strong|b)([^>]*)>\s*(?:USD\s*)?\$\s*([\d,]+\.\d{2})\s*</\1>', document, re.I):
+        attrs = match.group(2)
+        if blocked.search(attrs):
+            continue
+        formatted = _format_price(match.group(3), "USD")
+        if formatted:
+            return {"price": formatted, "price_value": f"{_price_number(match.group(3)):.2f}", "currency": "USD"}
+    return {}
+
 def _fetch_generic_page(url: str) -> dict[str, str]:
     final_url, document = _open_document(url, timeout=28)
     if not document.strip():
@@ -1502,24 +1639,40 @@ def _fetch_generic_page(url: str) -> dict[str, str]:
     parser.close()
     meta = _extract_meta(parser)
     title = meta.get('title') or parser.meta.get('twitter:title') or ' '.join(' '.join(parser.title_parts).split())
+    h1 = ' '.join(' '.join(parser.h1_parts).split())
+    if h1 and (len(title) > 140 or re.search(r'\b(?:navigation|account|cart|chevron)\b', title, re.IGNORECASE)):
+        title = h1
     primary = _select_primary_product(parser, title, final_url, requested_url=url)
     data = _extract_jsonld(parser, title, final_url, primary_product=primary, requested_url=url)
     source = 'Retailer primary-product JSON-LD'
+    fallback_price = {}
+    fallback_source = ''
     if title and not data.get('price') and meta.get('price') and data.get('_meta_fallback_allowed'):
         # Explicit page metadata is preferable to arbitrary embedded JSON prices.
         data = {**data, **{key: meta[key] for key in ('price', 'price_value', 'currency') if key in meta}}
         data['price_status'] = 'verified'
         data['price_reason'] = 'Matched primary-page price metadata; no conflicting structured product or selected variant was found.'
         source = 'Retailer primary-page price metadata'
+    if not data.get('price') and data.get('price_status') == 'unverified' and primary is None:
+        # No structured Product: a page that explicitly marks/sets a visible USD
+        # price may be used, while rejected/ambiguous structured data is never rescued.
+        fallback_price = _extract_visible_price(document) or _extract_embedded_price(document)
+        if fallback_price:
+            fallback_source = 'Merchant visible price'
     availability = data.get('availability') or meta.get('availability', '')
+    value = data.get('price', '') or fallback_price.get('price', '')
     return _page_result(url=final_url, title=title or data.get('title', ''),
-                        price=data.get('price', ''), price_value=data.get('price_value', ''),
-                        currency=data.get('currency', ''), availability=availability,
+                        price=value, price_value=data.get('price_value', '') or fallback_price.get('price_value', ''),
+                        currency=data.get('currency', '') or fallback_price.get('currency', ''), availability=availability,
                         condition=data.get('condition', ''), identifiers=_extract_identifiers('', primary),
                         **_primary_product_fields(primary),
-                        source=source if data.get('price') else 'Retailer page',
-                        price_status=data.get('price_status', 'unverified'), price_reason=data.get('price_reason', ''),
-                        verification_state='merchant' if data.get('price') else 'unknown')
+                        source=source if data.get('price') else fallback_source or 'Retailer page',
+                        price_status=(data.get('price_status', 'unverified') if data.get('price')
+                                      else 'verified' if fallback_price else data.get('price_status', 'unverified')),
+                        price_reason=(data.get('price_reason', '') if data.get('price')
+                                      else 'Matched an explicit visible price on the merchant page.' if fallback_price
+                                      else data.get('price_reason', '')),
+                        verification_state='merchant' if value else 'unknown')
 
 
 def _target_store(zipcode: str) -> str:
@@ -1778,22 +1931,49 @@ def _parse_reader_text(text: str, url: str) -> dict[str, str]:
     match = re.search(r"^Title:\s*(.+)$", text, re.MULTILINE)
     if match:
         title = _clean_title(match.group(1))
+    lines = text.splitlines()
     price_value = ""
     for pattern in (
         r"Price\s*\(\s*\$([\d,]+\.\d{2})\s*x\s*\)",
         r"\$\$([\d,]+\.\d{2})\s+\1",
-        r"\$([\d,]+\.\d{2})\s+per\s+ounce",
+        r"(?:^|\n)\s*(?:Now\s+)?Price\s*:\s*(?:USD\s*)?\$\s*([\d,]+\.\d{2})",
+        r"Current\s+price\s+is\s+(?:USD\s*)?\$\s*([\d,]+\.\d{2})",
     ):
-        match = re.search(pattern, text)
+        match = re.search(pattern, text, re.IGNORECASE)
         if match:
             price_value = match.group(1).replace(",", "")
             break
     if not price_value:
-        stock = re.search(r"(In Stock|Add to cart|Buy Now)", text, re.IGNORECASE)
-        window = text[max(0, stock.start() - 800): stock.start() + 800] if stock else text[:4000]
-        match = re.search(r"\$([\d,]+\.\d{2})", window)
-        if match:
-            price_value = match.group(1).replace(",", "")
+        anchors = [index for index, line in enumerate(lines)
+                   if re.search(r"\b(?:add to cart|buy now|in stock|out of stock)\b", line, re.IGNORECASE)]
+        blocked = re.compile(
+            r"\b(?:free shipping|shipping|orders? over|orders? of|you save|save \$|was\b|original price|compare|"
+            r"installments?|interest|total|coupon|tax|per ounce|per oz|per count|/oz|/ct|msrp|regular price|"
+            r"member exclusive|discount|off\b|credit)\b", re.IGNORECASE)
+        priced = re.compile(r"\$\s*([\d,]+\.\d{2})\s*\+?")
+        best = None
+        for index, line in enumerate(lines[:800]):
+            if blocked.search(line):
+                continue
+            match = priced.search(line)
+            if not match:
+                continue
+            score = 0
+            stripped = line.strip(" *\t")
+            if re.search(r"\b(?:now\s+)?price\s*:", line, re.IGNORECASE):
+                score += 12
+            if re.match(r"^(?:USD\s*)?\$\s*[\d,]+\.\d{2}\s*\+?$", stripped, re.IGNORECASE):
+                score += 8
+            if re.search(r"\bUSD\b", line, re.IGNORECASE):
+                score += 3
+            if any(abs(index - anchor) <= 18 for anchor in anchors):
+                score += 5
+            if index < 90:
+                score += 2
+            if score and (best is None or score > best[0]):
+                best = (score, match.group(1).replace(",", ""))
+        if best is not None:
+            price_value = best[1]
     availability = ""
     if re.search(r"\bIn Stock\b", text, re.IGNORECASE):
         availability = "In stock (page data)"
@@ -1809,7 +1989,7 @@ def _parse_reader_text(text: str, url: str) -> dict[str, str]:
         currency="USD",
         availability=availability,
         source="Jina Reader",
-        verification_state="lead",
+        verification_state="reader",
     )
 
 

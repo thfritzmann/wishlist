@@ -184,7 +184,7 @@ class OutputCleanupTests(unittest.TestCase):
             10.5,
         )
         self.assertIn("$34.99 each -> $77.33 delivered", output)
-        self.assertIn("2 units", output)
+        self.assertNotIn("2 units", output)
 
     def test_sorts_products_by_cheapest_delivered_total(self):
         markdown = (

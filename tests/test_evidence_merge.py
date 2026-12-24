@@ -58,6 +58,7 @@ class EvidenceMergeTests(unittest.TestCase):
         with patch.object(local_runtime, "open_request", side_effect=endpoint), \
              patch.object(app, "preflight_product_pages", side_effect=pages) as preflight, \
              patch.object(app, "find_similar_products", return_value={'offers': [], 'research': {'stop_reason': 'mocked bounded search', 'shortfall': 10}}) as similar, \
+             patch.object(app, "find_exact_product_elsewhere", return_value={'same_product_options': [], 'checked_listings': 0, 'research': {'queries_used': 0, 'stop_reason': 'offline fixture'}}), \
              patch.object(app, "fetch_product_page", side_effect=lambda url, zipcode: option_pages[url] if option_pages and url in option_pages else self.fail("unexpected refetch")):
             if body_filter:
                 with patch.object(app, "_l01_reference_batch_body", side_effect=body_filter):
@@ -76,7 +77,8 @@ class EvidenceMergeTests(unittest.TestCase):
         self.assertIn("$4.95 -> $11.46 delivered", neo)
         self.assertNotIn("unavailable", neo)
         lead = next(line for line in output.splitlines() if f"]({LEAD})" in line)
-        self.assertIn("delivered estimate unavailable", lead)
+        self.assertTrue(lead.rstrip().endswith("—"), lead)
+        self.assertNotIn("$", lead)
         self.assertNotIn("-> $", lead)
         self.assertEqual(output.count("NOTE-NEO: exact requested board."), 1)
         self.assertEqual(output.count("NOTE-LEAD"), 1)
@@ -91,6 +93,7 @@ class EvidenceMergeTests(unittest.TestCase):
                    "product_title": "Adafruit NeoRGB Stemma - NeoPixel to RGB PWM LEDs and Strips", "original_total": 11.46}}
         raw = "## Electronics\n" + json.dumps(payload) + "\n</tool_call>\n  - NOTE-NEO: exact requested board.\n" + self.rows(entries[1:])
         with patch.object(app, "find_similar_products", return_value={'offers': [], 'research': {'stop_reason': 'mocked bounded search', 'shortfall': 10}}), \
+             patch.object(app, "find_exact_product_elsewhere", return_value={'same_product_options': [], 'checked_listings': 0, 'research': {'queries_used': 0, 'stop_reason': 'offline fixture'}}), \
              patch.object(app, "fetch_product_page", side_effect=AssertionError("unexpected refetch")):
             output = app.finalize_research_output(raw, self.source(), evidence, 10.5, "60646")
         self.assert_original_and_lead(output)
@@ -179,7 +182,8 @@ class EvidenceMergeTests(unittest.TestCase):
                     self.assertIn(second.replace("## B", "## need research"), output)
                     self.assertNotIn(offer, output)
                     self.assertNotIn("$1.00 -> $7.10 delivered", output)
-                self.assertIn("Shortfall:", output)
+                self.assertNotIn("Shortfall:", output)
+                self.assertNotIn("Similar product", output)
 
 
 if __name__ == "__main__":

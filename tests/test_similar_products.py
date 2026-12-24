@@ -33,6 +33,9 @@ class SimilarProductsTests(unittest.TestCase):
             guard = patch.object(app, name, side_effect=AssertionError('unmocked external call forbidden'))
             guard.start()
             self.addCleanup(guard.stop)
+        guard = patch.object(app, 'bing_shopping_search', return_value=[])
+        guard.start()
+        self.addCleanup(guard.stop)
 
     def sources(self, pages):
         by_url = {page['url']: page for page in pages}
@@ -197,10 +200,11 @@ class SimilarProductsTests(unittest.TestCase):
         with self.sources(pages)[0], self.sources(pages)[1]:
             output = app.finalize_research_output(raw, source, [missing()], 10, '60646')
         self.assertNotIn('invented.example', output)
-        self.assertIn('1/10 verified', output)
-        self.assertIn('Same product elsewhere: Not verified', output)
+        self.assertIn('    - (&) 1 -> [Brand 1 Dental Floss]', output)
+        self.assertNotIn('Shortfall:', output)
+        self.assertNotIn('Same product elsewhere: Not verified', output)
         self.assertIn('  - NOTE: preserve  these words', output)
-        self.assertLess(output.index('Similar product 1:'), output.index('  - NOTE:'))
+        self.assertLess(output.index('(&) 1 ->'), output.index('  - NOTE:'))
         self.assertIn('## Need research\n- [Later](https://later.example/products/later)\n  - untouched\n', output)
         self.assertEqual(app.validate_markdown(source, output), [])
         self.assertIn('total', output.splitlines()[0])
@@ -229,7 +233,7 @@ class SimilarProductsTests(unittest.TestCase):
              patch.object(app, 'preflight_product_pages', return_value=[missing()]), \
              patch.object(app, '_run_chat_research', side_effect=AssertionError('No model in public mode')):
             output, warnings = app.run_public_web_research(TEXT, '60646', '10', 'Chicago', lambda *args: progress.append(args))
-        self.assertEqual(output.count('- Similar product '), 10)
+        self.assertEqual(output.count('    - (&) '), 10)
         self.assertEqual(warnings, [])
         self.assertEqual(progress[-1][:2], (1, 1))
 
@@ -244,7 +248,7 @@ class SimilarProductsTests(unittest.TestCase):
             output = app.run_local_research('', 'fixture', 'http://localhost:1235/v1', '60646', '10', 'Chicago',
                                             'pipeline', source, runtime_config=local_runtime.RuntimeConfig(tools_enabled=False))
         self.assertEqual(len(app.top_level_product_urls(output)), 20)
-        self.assertEqual(output.count('- Similar product '), 200)
+        self.assertEqual(output.count('    - (&) '), 200)
         self.assertLessEqual(max(sizes), 3)
         self.assertEqual(reads.call_count, 10, 'Shared merchant pages are reused within this run')
 

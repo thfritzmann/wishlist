@@ -48,7 +48,7 @@ from web_research import (
 
 
 APP_NAME = "Wishlist Researcher"
-APP_VERSION = "2.2.0"
+APP_VERSION = "2.6.0"
 ACCENT = "#176cba"
 APP_ICON_PNG = "assets/wishlist-48.png"
 APP_ICON_ICO = "assets/wishlist.ico"
@@ -85,29 +85,35 @@ DEFAULT_PIPELINE = r"""# Wishlist research pipeline
 
 ## Exact product elsewhere
 
-- For every in-scope product, seek the exact same product at another merchant as a separate result from alternatives. Verify a reliable global identifier or brand/manufacturer model and all stated variants, pack contents and quantities.
-- Prefer the lowest verified delivered estimate found. Retain a verified exact offer even when it is not cheaper, with a clear comparison label. Never substitute an original URL alias as a new source.
-- Keep a `Same product elsewhere:` result for every product. If identity, stock or price cannot be verified, state the specific reason and the bounded searches/listings checked. Do not claim that no other seller exists.
+- For every in-scope product, seek the exact same product at another merchant. Verify a reliable global identifier or brand/manufacturer model and all stated variants, pack contents and quantities.
+- Prefer the lowest verified delivered estimate found. Retain a verified exact offer even when it is not cheaper. Never substitute an original URL alias as a new source.
+- Verified exact offers join the product's single `(&)` alternate list alongside similar offers. Do not print a separate exact-product line or status text.
 - Exact discovery has a separate bounded allowance: two precise queries, six listing checks and up to sixty seconds. Reuse already checked merchant evidence.
 
-## Similar-product research
+## Alternate-product research
 
-- The app independently seeks up to ten similar purchasable products per source reference. Brands and models may differ; exact GTIN sameness is not required.
+- The app independently seeks up to ten alternate purchasable products per source reference. Brands and models may differ; exact GTIN sameness is not required.
 - Describe results as the **10 lowest verified delivered offers found**, never as globally cheapest products on the web.
-- Only individual merchant product listings with a verified positive current USD price and confirmed in-stock status are choices. Exclude search/category pages, expired listings, inaccessible pages and ambiguous or unverified prices.
-- Preserve explicit user requirements for function, variants, minimum capacity/power, ingredients and certification. Omit candidates when a mandatory requirement cannot be established and explain the shortfall.
+- Only individual merchant product listings with a verified positive current USD price and confirmed in-stock status are alternates. Exclude search/category pages, expired listings, inaccessible pages and ambiguous or unverified prices.
+- Preserve explicit user requirements for function, variants, minimum capacity/power, ingredients and certification. Omit candidates when a mandatory requirement cannot be established; do not print a shortfall narrative.
 - Personal-care products such as floss do not automatically require EWG certification. Require the exact official EWG record only when explicitly requested. Never invent certification.
-- Compare similar functions: a power bank is not a wall charger. Similar mode may include genuinely different multipacks or variants when suitable and verified. Exclude original listings, canonical aliases, and the same original products at other sellers from these ten alternatives; the exact result belongs in its separate category.
-- Seek ten within four logical queries, thirty candidate-page checks and a cooperative 180-second budget per reference. Personal-care searches target individual retailer product pages. Prioritize a verified readable source retailer while also checking other retailers. Reuse evidence only within the current run. Return fewer than ten when the evidence or budget cannot support ten; never pad the list.
-- A model drafts source entries from supplied evidence. The app validates and renders recommendations deterministically, so models need not generate ten links.
+- Compare similar functions: a power bank is not a wall charger. Similar mode may include genuinely different multipacks or variants when suitable and verified. Exclude original listing URLs and their redirect aliases from the alternate list.
+- Seek ten within four logical queries, thirty candidate-page checks and a cooperative 180-second budget per reference. Prioritize a verified readable source retailer while also checking other retailers. Reuse evidence only within the current run. Return fewer than ten when the evidence or budget cannot support ten; never pad the list.
+- A model drafts source entries from supplied evidence. The app validates and renders alternates deterministically, so models need not generate links.
 
-## Delivered totals and output
+## v6 output format
 
-- Keep the original top-level source entry. Add its separate `Same product elsewhere:` result, then list up to ten numbered `Similar product N:` children beneath it, sorted by full estimated delivered totals.
-- Show each full listed item/pack price and estimated delivered total, including the supplied tax rate and a labeled shipping estimate.
+- One top-level line per product, labeled with the title copied from the product page rather than a generic wishlist label:
+  `- [Product Page Title](URL) — $item price -> $delivered total delivered`
+  When the requested quantity is more than one, write `— $932.13 each -> $4,120.01 delivered`. Leave the price blank as `- [Product Page Title](URL) —` when no USD price can be determined.
+- If a price is known but tax or shipping cannot be determined, estimate both so the product still has a delivered total.
+- Put up to ten alternates immediately beneath the product, indented four spaces, numbered and marked `(&)` so a re-run never re-imports them as source products:
+  `    - (&) 1 -> [Alternate Page Title](URL) — $item price -> $delivered total delivered`
+  Use `— $item price each -> $delivered total delivered` for quantity above one. Sort by cheapest full estimated delivered total.
+- If no alternates are found, output nothing beneath the product.
+- Keep output minimal: no parenthetical tax/shipping/stock notes, no `Same product elsewhere`, `Similar product`, `Shortfall`, or search-status lines. Preserve user notes.
 - Multiply the full listed pack price by the requested quantity of packs. Do not divide a multipack price into an invented per-unit price.
-- Add one `Similar-products search:` result with the verified count and factual shortfall explanation. Place generated results before preserved notes.
-- Keep section order. Sort source blocks by their cheapest verified choice and add each section's cheapest delivered choices to its total. Unpriced references contribute no invented amount.
+- Keep section order. Sort source blocks by their cheapest delivered choice and add each section's cheapest delivered choices to its total in the heading: `## Section — $X total`. Unpriced references contribute no invented amount.
 - Retain unavailable or unknown original prices as references only; they cannot become purchasable choices without verification.
 - Return the complete updated Markdown without a preface or code fence. Never invent product URLs, prices, fees, stock or certificates.
 """
@@ -138,14 +144,34 @@ PLACEHOLDER_BULLET_RE = re.compile(
 PERSONAL_CARE_RE = re.compile(r"\b(?:toothpaste|toothbrush|floss|mouthwash|shampoo|conditioner|face wash|face cleanser|body wash|beard oil|deodorant|lotion|moisturizer|lip balm|styling gel)\b", re.IGNORECASE)
 EWG_URL_RE = re.compile(r"https?://(?:www\.)?ewg\.org/(?:ewgverified|skindeep/)", re.IGNORECASE)
 LABELED_LINK_RE = re.compile(r"\[([^\]]*)\]\((https?://[^)\s]+)\)")
-DELIVERED_TOTAL_RE = re.compile(r"->\s*\$([\d,]+\.\d{2})", re.IGNORECASE)
-DOLLAR_AMOUNT_RE = re.compile(r"\$([\d,]+\.\d{2})")
+# v6 exported Markdown may carry Joplin's escaped dollars (\$); accept both.
+MONEY_PATTERN = r"\\?\$\s*([\d,]+(?:\.\d{1,2})?)"
+DELIVERED_TOTAL_RE = re.compile(r"(?:->|→)\s*\\?\$\s*([\d,]+(?:\.\d{1,2})?)", re.IGNORECASE)
+DOLLAR_AMOUNT_RE = re.compile(r"\\?\$\s*([\d,]+(?:\.\d{1,2})?)")
+# The initial price on a rendered line follows the em dash, before any arrow.
+ITEM_PRICE_RE = re.compile(r"[—–-]\s*\\?\$\s*([\d,]+(?:\.\d{1,2})?)")
+ALTERNATE_MARKER_RE = re.compile(
+    r"^\s*(?:(?:[-*+]|\d+[.)])\s+)?(?:[*_`~]{1,3})?\s*\(&\)\s*\d*\s*(?:->|→)?",
+    re.IGNORECASE,
+)
 
 
 
 import math
 
 
+def _is_alternate_line(line: str) -> bool:
+    """True for a v6 `(&)` alternate product row (even if indentation was flattened)."""
+    return bool(ALTERNATE_MARKER_RE.match(line or ""))
+
+
+SECTION_BREAK_RE = re.compile(r"^ {0,3}(?:(?:\*\s*){3,}|(?:-\s*){3,}|(?:_\s*){3,})$")
+
+
+def _is_standalone_marker(line: str) -> bool:
+    """True for horizontal rules and spacer markup that are not product notes."""
+    stripped = (line or "").strip()
+    return bool(SECTION_BREAK_RE.match(stripped)) or stripped.lower() in {"&nbsp;", "<br>", "<br/>", "<br />"}
 
 
 def _explicit_option_item(line: str) -> bool:
@@ -154,12 +180,37 @@ def _explicit_option_item(line: str) -> bool:
     if not item:
         return False
     body = item.group(2)
+    if _is_alternate_line(line):
+        return bool(urls_in_text(body) or DELIVERED_TOTAL_RE.search(body))
     # Detection only: emphasized source notes retain their original formatting.
     normalized = re.sub(r"[*_`~]", "", body)
     return bool(re.match(
         r"(?:same product(?: from another source| elsewhere)?|exact same product|identical product|"
         r"cheaper alternative|alternative product|similar product\s+\d+)\s*:", normalized, re.IGNORECASE,
     ) and (urls_in_text(body) or DELIVERED_TOTAL_RE.search(body)))
+
+
+def _money_value(value: str) -> float | None:
+    try:
+        return float(str(value).replace(",", ""))
+    except (TypeError, ValueError):
+        return None
+
+
+def _display_product_title(row: dict, fallback: str = "") -> str:
+    """Prefer the product-page title over a generic supplied label."""
+    fallback = " ".join(str(fallback or "").split())
+    for key in ("page_title", "title"):
+        candidate = " ".join(str(row.get(key) or "").split())
+        if not candidate:
+            continue
+        if re.search(r"\b(?:error page|access denied|robot check|page not found|not found|captcha|blocked|forbidden)\b", candidate, re.IGNORECASE):
+            continue
+        if candidate.lower() in {"amazon.com", "walmart.com", "target.com", "ebay.com"}:
+            continue
+        return candidate
+    return fallback
+
 
 
 
@@ -178,6 +229,8 @@ def _l01_reference_section_blocks(section: str) -> tuple[str, list[dict]]:
     starts = []
     for index, (line, row) in enumerate(zip(lines, rows)):
         if HEADING_RE.match(line.rstrip("\r\n")):
+            continue
+        if _is_alternate_line(line) or _explicit_option_item(line.rstrip("\r\n")):
             continue
         if row and len(row.group(1)) != top_indent:
             continue
@@ -358,28 +411,38 @@ def restore_source_context(output: str, original: str, evidence: list[dict] | No
                     product_indent = len(product.group(1)) if product else 0
                     for line in notes:
                         if line.strip():
-                            indent = len(line) - len(line.lstrip(" \t"))
-                            current.append(" " * (product_indent + max(2, indent - source_indent)) + line.lstrip(" \t"))
+                            if _is_standalone_marker(line):
+                                current.append(line.strip())
+                            else:
+                                indent = len(line) - len(line.lstrip(" \t"))
+                                current.append(" " * (product_indent + max(2, indent - source_indent)) + line.lstrip(" \t"))
                         else:
                             current.append("")
                 rendered_blocks.append("\n".join(current).rstrip())
         result.append((rendered + "\n\n" if rendered else "") + "\n\n".join(rendered_blocks) + "\n")
-    return "\n".join(part.rstrip("\n") for part in result).rstrip() + "\n"
+    # Keep a blank line between sections (including protected need-research
+    # blocks and section separators) so v6 Markdown remains readable.
+    return "\n\n".join(part.strip("\n") for part in result if part.strip()) + "\n"
 
 def _alternative_relevant(original: dict, candidate: dict, *, allow_repackaging: bool = False) -> bool:
     """Require a shared specific product type; unknown purpose is not a match.
 
-    This deliberately small taxonomy is a conservative guard, not semantic proof
-    of interchangeable specifications. Brands/marketing/title overlap alone do
-    not establish functional relevance. Ambiguous mixed-type titles are omitted.
+    This is a conservative functional taxonomy, not semantic proof of
+    interchangeable specifications. Brands/marketing/title overlap alone do
+    not establish relevance, and ambiguous mixed-type titles are omitted.
     """
     groups = {
         "camera": {"camera", "cameras", "camcorder", "camcorders"},
         "lens": {"lens", "lenses"}, "tripod": {"tripod", "tripods"},
+        "tripod_dolly": {"tripod dolly", "camera dolly", "dolly", "dollies"},
         "lens_adapter": {"lens adapter", "lens mount adapter", "lens converter", "mount converter"},
+        "lens_ring": {"step up ring", "step down ring", "step up/down", "filter ring", "ring kit"},
         "light_stand": {"light stand", "light stands"},
-        "microphone": {"microphone", "microphones", "mic"},
+        "video_light": {"video light", "led video light", "cob light", "cob led", "led panel", "key light", "fill light"},
+        "camera_cart": {"camera cart", "production cart", "equipment cart"},
+        "microphone": {"microphone", "microphones", "mic", "shotgun mic", "lavalier mic", "videomic"},
         "headphones": {"headphones", "earbuds", "earphones"},
+        "earbud_case": {"airpods case", "airpods pro case", "earbud case", "earbuds case", "headphone case"},
         "monitor": {"monitor", "monitors"}, "keyboard": {"keyboard", "keyboards"},
         "mouse": {"mouse", "mice"}, "battery": {"battery", "batteries"},
         "power_bank": {"power bank", "power banks", "powerbank", "powerbanks", "portable charger"},
@@ -391,17 +454,32 @@ def _alternative_relevant(original: dict, candidate: dict, *, allow_repackaging:
         "deodorant": {"deodorant", "antiperspirant"},
         "soap": {"soap", "body wash", "hand wash"}, "sunscreen": {"sunscreen", "sunblock"},
         "hose": {"hose", "hoses"},
-        "storage_drive": {"hard drive", "hdd", "ssd", "solid state drive"},
+        "storage_drive": {"hard drive", "hdd", "ssd", "solid state drive", "desktop drive", "external drive",
+                          "storage drive", "hard disk drive", "nvme"},
         "development_board": {"microcontroller", "development board", "pico", "rp2040", "rp2350", "arduino"},
-        "incense": {"incense"}, "incense_holder": {"incense holder", "incense burner", "incense box"}, "candle_wax": {"candle wax", "soy wax", "coconut wax"},
+        "soldering_cleaner": {"soldering iron cleaner", "desoldering", "solder cleaning", "dross",
+                              "cleaning ball", "solder tip cleaner", "soldering tip cleaner"},
+        "incense": {"incense"}, "incense_holder": {"incense holder", "incense burner", "incense box"},
+        "candle_wax": {"candle wax", "soy wax", "coconut wax"},
         "candle_wick": {"candle wick", "candle wicks", "wooden wicks"},
         "essential_oil": {"essential oil"}, "baking_soda": {"baking soda", "sodium bicarbonate"},
         "epsom_salt": {"epsom salt", "magnesium sulfate"}, "sea_salt": {"sea salt"},
-        "mouthwash": {"mouthwash", "mouth rinse"}, "beard_oil": {"beard oil"},
+        "mouthwash": {"mouthwash", "mouth rinse"},
+        "beard_oil": {"beard oil", "conditioning oil for beards", "for beards"},
         "lip_balm": {"lip balm"}, "face_wash": {"face wash", "face cleanser"},
         "hair_styling": {"styling gel", "hair gel"}, "air_duster": {"air duster", "compressed air duster"},
         "laser_level": {"laser level"}, "capture_card": {"capture card"},
-        "receiver": {"av receiver", "audio receiver"}, "speaker_stand": {"speaker stand", "speaker stands"},
+        "video_switcher": {"video switcher", "hdmi switcher", "stream switcher", "production switcher",
+                           "live stream switcher"},
+        "wireless_video": {"wireless video transmission", "wireless video transmitter", "video transmitter",
+                           "wireless hdmi", "video transmission system"},
+        "speaker_system": {"speaker system", "home theater system", "home theatre system",
+                           "surround sound system", "home theater", "home theatre", "surround sound"},
+        "receiver": {"av receiver", "audio receiver", "avr"},
+        "speaker_stand": {"speaker stand", "speaker stands"},
+        "carplay_adapter": {"carplay", "carplay adapter", "wireless carplay", "android auto adapter"},
+        "phone_holder": {"phone holder", "phone mount", "magnetic phone holder", "magsafe mount"},
+        "dash_mount": {"dash mount", "dashboard mount", "center dash mount", "vehicle mount"},
     }
 
     def product_types(page):
@@ -410,21 +488,33 @@ def _alternative_relevant(original: dict, candidate: dict, *, allow_repackaging:
         text = (title + " " + str(page.get("category") or "")).lower()
         found = {group for group, words in groups.items()
                  if any(re.search(r"\b" + re.escape(word) + r"\b", text) for word in words)}
-        if 'incense_holder' in found:
-            found.discard('incense')
-        if 'power_bank' in found:
+        if (re.search(r"\b(?:dolby atmos|surround sound|home theat(?:er|re))\b", text)
+                and re.search(r"\b(?:system|speakers?)\b", text)):
+            found.add("speaker_system")
+        if "incense_holder" in found:
+            found.discard("incense")
+        if "tripod_dolly" in found:
+            found.discard("tripod")
+        if "lens_adapter" in found or "lens_ring" in found:
+            found.discard("lens")
+        if "earbud_case" in found:
+            found.discard("bag")
+        if "face_wash" in found:
+            found.discard("soap")
+        if "power_bank" in found:
             # A portable battery may be called a charger, but cannot replace a
             # mains-powered wall charger (or vice versa).
-            found.difference_update({'charger', 'battery'})
-        if 'lens_adapter' in found:
-            found.difference_update({'lens', 'camera'})
+            found.difference_update({"charger", "battery"})
+        if "lens_adapter" in found:
+            found.difference_update({"camera"})
         if len(found) > 1:
-            found.discard('camera')  # Camera bags/lenses/mics remain accessories, not cameras.
+            found.discard("camera")  # Camera bags/lenses/mics remain accessories, not cameras.
         return found
 
     left, right = product_types(original), product_types(candidate)
     if len(left) != 1 or left != right:
         return False
+
     def packaging_base(page):
         title = str(page.get('title') or page.get('page_title') or page.get('name') or '')
         title = re.sub(r'default\s+title\s*$', '', title, flags=re.IGNORECASE)
@@ -510,7 +600,9 @@ def _evidence_currency(page: dict) -> str:
 def _merchant_evidence(page: dict) -> bool:
     state = page.get("verification_state")
     if state is not None:
-        return state == "merchant" and not page.get("error")
+        # 'reader' means Jina Reader fetched and parsed the merchant page text;
+        # search-result snippets remain 'lead' and are never merchant evidence.
+        return state in {"merchant", "reader"} and not page.get("error")
     # Compatibility with older page-data records, never with arbitrary model text.
     source = str(page.get("source") or "").lower()
     return not page.get("error") and (
@@ -536,9 +628,15 @@ def _available(page: dict) -> bool:
     )
 
 
+def _usd_price_value(page: dict):
+    """Return a known USD merchant-page price even if the item is out of stock."""
+    if not _merchant_evidence(page) or _evidence_currency(page) != "USD":
+        return None
+    return _page_price(page)
+
+
 def _usd_original(page: dict) -> bool:
-    return (_merchant_evidence(page) and _evidence_currency(page) == "USD"
-            and _page_price(page) is not None and not _unavailable(page))
+    return (_usd_price_value(page) is not None and not _unavailable(page))
 
 
 def _cached_evidence(url: str, zipcode: str, cache: dict) -> dict:
@@ -708,23 +806,31 @@ def _render_offer(offer: dict, label: str, tax_rate: float, indent: str = "    "
     return line
 
 
+def _render_alternate_offer(offer: dict, index: int, indent: str = "    ") -> str:
+    """v6 alternate row: `- (&) N -> [Page title](URL) — $item -> $delivered delivered`."""
+    title = " ".join(str(offer.get("title") or offer.get("page_title") or "Product").split())
+    title = title.replace("[", "(").replace("]", ")")
+    quantity = max(1, int(offer.get("quantity") or 1))
+    price = _positive_price(offer.get("price_value"))
+    estimate = offer.get("delivered_estimate") or {}
+    total = _positive_price(estimate.get("delivered_total"))
+    suffix = " —"
+    if price is not None:
+        suffix = f" — ${price:,.2f}" + (" each" if quantity > 1 else "")
+        if total is not None:
+            suffix += f" -> ${total:,.2f} delivered"
+    return f"{indent}- (&) {index} -> [{title}]({offer['url']}){suffix}"
+
+
 def _original_suffix(row: dict, url: str, tax_rate: float) -> str:
-    price = _page_price(row)
-    currency = _evidence_currency(row)
-    availability = str(row.get("availability") or "").replace(" (page data)", "")
-    if not _usd_original(row):
-        reference = 'reference' if _merchant_evidence(row) else 'unverified reference'
-        detail = f"{currency or 'currency unknown'} {price:,.2f} ({reference}); " if price else ""
-        reason = str(row.get('price_reason') or row.get('error') or '').replace('\n', ' ')[:200]
-        facts = '; '.join(value for value in (availability, reason) if value)
-        return f" — {detail}delivered estimate unavailable" + (f" ({facts})" if facts else "")
+    """Minimal v6 suffix: blank after the dash when no USD price is determinable."""
+    price = _usd_price_value(row)
+    if price is None:
+        return " —"
     quantity = max(1, int(row.get("quantity") or 1))
     estimate = delivered_estimate(url, price * quantity, tax_rate)
-    notes = [f"{_format_tax_rate(tax_rate)} tax", str(estimate.get("shipping_note") or ""), availability or "stock unknown"]
-    if quantity > 1:
-        notes.append(f"{quantity} units")
     return (f" — ${price:,.2f}" + (" each" if quantity > 1 else "")
-            + f" -> ${estimate['delivered_total']:,.2f} delivered ({'; '.join(n for n in notes if n)})")
+            + f" -> ${estimate['delivered_total']:,.2f} delivered")
 
 def resource_path(name: str) -> Path:
     root = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
@@ -934,14 +1040,15 @@ def match_supplied_urls(original: str, result: str) -> tuple[list[str], list[str
 
 
 def option_coverage(markdown: str) -> dict[str, int]:
-    """Count supplied products versus verified cheaper options in an output."""
+    """Count supplied products versus verified alternate options in an output."""
     rows = list_item_rows(markdown)
     top_indent = min((indent for indent, _ in rows), default=0)
-    nested = [body for indent, body in rows if indent > top_indent]
+    options = [body for _, body in rows if _option_label(body)]
     return {
-        "products": sum(1 for indent, body in rows if indent == top_indent and urls_in_text(body)),
-        "same": sum(1 for body in nested if _option_label(body) == "same"),
-        "alternative": sum(1 for body in nested if _option_label(body) == "alternative"),
+        "products": sum(1 for indent, body in rows if indent == top_indent
+                        and urls_in_text(body) and not _is_alternate_line(body) and not _explicit_option_item(body)),
+        "same": sum(1 for body in options if _option_label(body) == "same"),
+        "alternative": sum(1 for body in options if _option_label(body) in {"alternative", "similar"}),
     }
 
 
@@ -953,13 +1060,10 @@ def _first_link(line: str) -> tuple[str, str]:
 
 
 def _item_price(line: str) -> float | None:
-    match = DOLLAR_AMOUNT_RE.search(line)
+    match = ITEM_PRICE_RE.search(line) or DOLLAR_AMOUNT_RE.search(line)
     if not match:
         return None
-    try:
-        return float(match.group(1).replace(",", ""))
-    except ValueError:
-        return None
+    return _money_value(match.group(1))
 
 
 def _vendor_of(url: str) -> str:
@@ -997,7 +1101,8 @@ def history_points(markdown: str, original: str = "", *, zipcode: str = '', tax_
             continue
         total = _line_delivered_total(line)
         price = _item_price(line)
-        if indent == top_indent:
+        is_alternate = _is_alternate_line(line)
+        if indent == top_indent and not is_alternate:
             current_key = product_identity(url) or normalize_product_url(url)
             quantity = quantity_from_name(label)
             points.append(
@@ -1015,7 +1120,7 @@ def history_points(markdown: str, original: str = "", *, zipcode: str = '', tax_
                     "source_url": url, "origin_key": current_key, "reenroll": True,
                 }
             )
-        elif indent > top_indent and current_key:
+        elif (indent > top_indent or is_alternate) and current_key:
             kind = _option_label(line)
             if kind not in {"same", "alternative", "similar"} or total is None:
                 continue
@@ -1073,7 +1178,7 @@ def validate_markdown(original: str, result: str) -> list[str]:
 
     rows = list_item_rows(result)
     top_indent = min((indent for indent, _ in rows), default=0)
-    nested_bullets = [body for indent, body in rows if indent > top_indent]
+    nested_bullets = [body for indent, body in rows if indent > top_indent or _option_label(body)]
     search_links = [url for body in nested_bullets for url in urls_in_text(body) if SEARCH_URL_RE.search(url)]
     if search_links:
         warnings.append(f"Found {len(search_links)} search or category link(s) in alternatives; replace these with product pages.")
@@ -1222,13 +1327,13 @@ def repair_original_entries(output: str, evidence: list[dict], tax_rate: float) 
 
 
 def _heading_text(value: str) -> str:
-    return re.sub(r"\s+\u2014\s+\$[\d,.]+\.\d{2}\s+total.*$", "", value.strip()).strip()
+    return re.sub(r"\s+—\s+\\?\$[\d,]+(?:\.\d{1,2})?\s+total.*$", "", value.strip()).strip()
 
 
 def _missing_product_line(entry: dict[str, str], evidence_by_url: dict[str, dict], tax_rate: float) -> str:
     url = entry.get("url", "")
     row = evidence_by_url.get(url) or {}
-    name = str(row.get("page_title") or entry.get("name") or "Product").replace("[", "(").replace("]", ")")
+    name = _display_product_title(row, entry.get("name") or "Product").replace("[", "(").replace("]", ")")
     return f"- [{name}]({url})" + _original_suffix(row, url, tax_rate)
 
 
@@ -1309,6 +1414,7 @@ def restore_original_urls(
         item = LIST_ITEM_RE.match(line)
         is_top_product = bool(
             item and len(item.group(1)) == top_indent and urls_in_text(line)
+            and not _is_alternate_line(line) and not _explicit_option_item(line)
         )
         if not is_top_product:
             if item and len(item.group(1)) > top_indent and _option_label(line) == "alternative":
@@ -1362,13 +1468,12 @@ def _line_delivered_total(line: str) -> float | None:
     match = DELIVERED_TOTAL_RE.search(line)
     if not match:
         return None
-    try:
-        return float(match.group(1).replace(",", ""))
-    except ValueError:
-        return None
+    return _money_value(match.group(1))
 
 
 def _option_label(line: str) -> str:
+    if _is_alternate_line(line):
+        return "similar"
     if re.search(r"\bsimilar product\s+\d+\s*:", line, re.IGNORECASE):
         return "similar"
     if re.search(r"\bsame product\b|\bexact same\b|\bidentical product\b", line, re.IGNORECASE):
@@ -1413,15 +1518,11 @@ def restore_section_headings(output: str, original: str) -> str:
     for line in lines:
         heading = HEADING_RE.match(line)
         if heading:
-            current_section = re.sub(
-                r"\s+—\s+\$[\d,]+\.\d{2}\s+total.*$",
-                "",
-                heading.group(2).strip(),
-            )
+            current_section = _heading_text(heading.group(2))
             result.append(line)
             continue
         item = LIST_ITEM_RE.match(line)
-        if item and len(item.group(1)) == top_indent:
+        if item and len(item.group(1)) == top_indent and not _is_alternate_line(line):
             urls = product_urls_in_body(line)
             expected = section_by_url.get(urls[0], "") if urls else ""
             if expected and expected != current_section:
@@ -1520,16 +1621,12 @@ def add_section_totals(markdown: str) -> str:
             if heading:
                 hashes = heading.group(1)
                 text = re.sub(
-                    r"\s+—\s+\$[\d,]+\.\d{2}\s+total(?:\s+\(\d+ unverified\))?\s*$",
+                    r"\s+—\s+\\?\$[\d,]+(?:\.\d{1,2})?\s+total(?:\s+\(\d+ unverified\))?\s*$",
                     "",
                     heading.group(2).strip(),
                 )
                 if section_total > 0:
                     suffix = f" — ${section_total:,.2f} total"
-                    if section_unverified:
-                        suffix += f" ({section_unverified} unverified)"
-                elif section_unverified:
-                    suffix = f" — price unavailable ({section_unverified} unverified)"
                 else:
                     suffix = ""
                 output[heading_index] = f"{hashes} {text}{suffix}"
@@ -1548,7 +1645,8 @@ def add_section_totals(markdown: str) -> str:
             heading_index = len(output) - 1
             continue
         item = LIST_ITEM_RE.match(line)
-        if item and len(item.group(1)) == top_indent and urls_in_text(line):
+        if (item and len(item.group(1)) == top_indent and urls_in_text(line)
+                and not _is_alternate_line(line) and not _explicit_option_item(line)):
             finish_product()
             in_product = True
             product_min = _line_delivered_total(line)
@@ -1573,19 +1671,26 @@ def sort_section_products(markdown: str) -> str:
     if not indents:
         return markdown
     top_indent = min(indents)
+    if not any(item and len(item.group(1)) == top_indent and urls_in_text(line)
+               and not _is_alternate_line(line) and not _explicit_option_item(line)
+               for line, (_, item) in zip(lines, rows)):
+        # No products to sort (for example a `* * *` separator section);
+        # keep its spacing exactly as supplied.
+        return markdown
     sections: list[dict] = []
-    current: dict = {"heading": None, "other": [], "products": []}
+    current: dict = {"heading": None, "leading": [], "products": [], "trailing": []}
     index = 0
     while index < len(lines):
         line = lines[index]
         heading = HEADING_RE.match(line)
         if heading:
             sections.append(current)
-            current = {"heading": line, "other": [], "products": []}
+            current = {"heading": line, "leading": [], "products": [], "trailing": []}
             index += 1
             continue
         item = LIST_ITEM_RE.match(line)
-        if item and len(item.group(1)) == top_indent and urls_in_text(line):
+        if (item and len(item.group(1)) == top_indent and urls_in_text(line)
+                and not _is_alternate_line(line) and not _explicit_option_item(line)):
             block = [line]
             cost = _line_delivered_total(line)
             cursor = index + 1
@@ -1610,7 +1715,10 @@ def sort_section_products(markdown: str) -> str:
             current["products"].append((cost, block))
             index = cursor
             continue
-        current["other"].append(line)
+        # Text after the first product (for example a `* * *` section
+        # separator or closing note) belongs after the sorted products, not
+        # above them; only preamble lines stay before the products.
+        (current["trailing"] if current["products"] else current["leading"]).append(line)
         index += 1
     sections.append(current)
 
@@ -1620,14 +1728,20 @@ def sort_section_products(markdown: str) -> str:
             if output and output[-1].strip():
                 output.append("")
             output.append(section["heading"])
-        output.extend(section["other"])
+        output.extend(section["leading"])
         products = section["products"]
         products.sort(key=lambda item: (item[0] is None, item[0] if item[0] is not None else 0.0))
         for _, block in products:
             if output and output[-1].strip():
                 output.append("")
             output.extend(block)
-    return "\n".join(output).strip() + "\n"
+        if section["trailing"]:
+            trailing = list(section["trailing"])
+            if output and output[-1].strip() and trailing and trailing[0].strip():
+                output.append("")
+            output.extend(trailing)
+    text = "\n".join(output).strip()
+    return text + ("\n\n" if sections and sections[-1]["trailing"] else "\n")
 
 
 @option_research.within_run
@@ -1745,6 +1859,70 @@ def _similar_url_key(url: str) -> str:
 def _similar_search_title(value: str) -> str:
     value = re.sub(r'\b(?:[x×]\s*\d{1,2}|\d{1,2}\s*[x×])\b', '', str(value), flags=re.I)
     return _purchase_search_title(re.sub(r'\bdentalfloss\b', 'dental floss', value, flags=re.I))
+
+
+def _similar_category_phrase(title: str) -> str:
+    """Map a product title to a short, category-level search phrase."""
+    text = str(title or "").lower()
+    if (re.search(r"\b(?:dolby atmos|surround sound|home theat(?:er|re))\b", text)
+            and re.search(r"\b(?:system|speakers?)\b", text)):
+        return "home theater speaker system"
+    mapping = (
+        ("dental floss", ("dental floss", "floss")),
+        ("toothpaste", ("toothpaste",)),
+        ("toothbrush", ("toothbrush", "toothbrushes")),
+        ("mouthwash", ("mouthwash", "mouth rinse")),
+        ("shampoo", ("shampoo",)),
+        ("conditioner", ("conditioner",)),
+        ("deodorant", ("deodorant", "antiperspirant")),
+        ("sunscreen", ("sunscreen", "sunblock")),
+        ("body wash", ("body wash",)),
+        ("face wash", ("face wash", "face cleanser")),
+        ("lotion", ("lotion", "moisturizer", "moisturiser")),
+        ("lip balm", ("lip balm",)),
+        ("beard oil", ("beard oil", "conditioning oil for beards")),
+        ("hair gel", ("styling gel", "hair gel")),
+        ("essential oil", ("essential oil",)),
+        ("candle wax", ("candle wax", "soy wax", "coconut wax")),
+        ("candle wicks", ("candle wick", "wooden wick")),
+        ("incense burner", ("incense burner", "incense holder", "incense box")),
+        ("incense", ("incense",)),
+        ("baking soda", ("baking soda", "sodium bicarbonate")),
+        ("epsom salt", ("epsom salt", "magnesium sulfate")),
+        ("sea salt", ("sea salt",)),
+        ("power bank", ("power bank", "portable charger")),
+        ("wall charger", ("wall charger",)),
+        ("charger", ("charger",)),
+        ("lens adapter", ("lens adapter", "lens converter", "mount adapter")),
+        ("lens ring", ("step up ring", "step down ring", "filter ring", "ring kit")),
+        ("microcontroller development board", ("microcontroller", "development board", "pico", "rp2040", "rp2350", "arduino")),
+        ("external hard drive", ("hard drive", "hdd", "ssd", "solid state drive", "desktop drive", "external drive", "storage drive", "nvme")),
+        ("soldering iron cleaner", ("soldering iron cleaner", "desoldering", "solder cleaning", "dross", "cleaning ball")),
+        ("laser level", ("laser level",)),
+        ("air duster", ("air duster", "compressed air duster")),
+        ("light stand", ("light stand",)),
+        ("speaker stands", ("speaker stand", "speaker stands")),
+        ("tripod dolly", ("tripod dolly", "camera dolly", "dolly")),
+        ("tripod", ("tripod",)),
+        ("video light", ("video light", "cob led", "led video light")),
+        ("video switcher", ("video switcher", "hdmi switcher", "stream switcher")),
+        ("wireless video transmitter", ("wireless video", "video transmitter", "wireless hdmi")),
+        ("camera microphone", ("microphone", "videomic", "shotgun mic")),
+        ("camera cart", ("camera cart", "production cart", "equipment cart")),
+        ("av receiver", ("av receiver", "audio receiver", "avr")),
+        ("speaker system", ("home theater", "home theatre", "surround sound", "speaker system")),
+        ("wireless carplay adapter", ("carplay", "android auto adapter")),
+        ("phone holder", ("phone holder", "phone mount", "magsafe mount")),
+        ("dash mount", ("dash mount", "dashboard mount", "center dash mount")),
+        ("camera case", ("camera case",)),
+        ("earbud case", ("airpods case", "earbud case", "headphone case")),
+        ("camera", ("camera", "camcorder")),
+        ("lens", ("lens",)),
+    )
+    for phrase, words in mapping:
+        if any(re.search(r"\b" + re.escape(word) + r"\b", text) for word in words):
+            return phrase
+    return " ".join(str(title or "").split())
 
 
 def _similar_search_queries(title: str, category: str) -> list[str]:
@@ -1971,13 +2149,7 @@ def find_similar_products(source_url: str, source_title: str = '', *, zipcode: s
     elif rules.get('unsupported'):
         research['stop_reason'] = 'mandatory certification or constraint cannot be established'
     else:
-        category = title
-        for words in ('dental floss', 'floss', 'toothbrush', 'toothpaste', 'power bank', 'portable charger',
-                      'wall charger', 'charger', 'lens adapter', 'lens converter',
-                      'microcontroller development board', 'camera', 'lens', 'tripod', 'shampoo', 'hard drive', 'ssd'):
-            if re.search(r'\b' + re.escape(words) + r'\b', title, re.I):
-                category = 'dental floss' if words == 'floss' else words
-                break
+        category = _similar_category_phrase(title)
         leads = {}
         queries = _similar_search_queries(title, category)
         with option_research.network_budget(deadline, limits.request_seconds):
@@ -1998,6 +2170,22 @@ def find_similar_products(source_url: str, source_title: str = '', *, zipcode: s
                     url = str(lead.get('url') or '')
                     if _option_discovery_product_url(url):
                         leads.setdefault(url, str(lead.get('title') or ''))
+            # When general search returns fewer than a full candidate set, ask
+            # Bing Shopping for direct merchant offers too. Its snippet price is
+            # never trusted; every page is still fetched and verified below.
+            if len(leads) < SIMILAR_TARGET and time.monotonic() < deadline:
+                if progress:
+                    report_progress(progress, f"Finding similar products · Bing Shopping leads · {title[:60]}",
+                                    stage="shopping", completed=0, total=1)
+                try:
+                    shopping = bing_shopping_search(category or title, limit=10)
+                except Exception:
+                    shopping = []
+                for lead in shopping or []:
+                    url = str(lead.get('url') or '')
+                    if _option_discovery_product_url(url):
+                        leads.setdefault(url, str(lead.get('title') or ''))
+                research['shopping_leads'] = len(leads)
             ordered = _similar_candidate_order(leads, category, source_url, original)
             alternatives = [url for url in ordered if not is_original_product({'url': url}, originals)]
             excluded = len(ordered) - len(alternatives)
@@ -2060,11 +2248,15 @@ def _render_similar_offer(offer: dict, index: int, indent: str = '    ') -> str:
 @option_research.within_run
 def render_similar_product_results(markdown: str, evidence: list[dict], zipcode: str, tax_rate: float,
                                    progress=None, *, source: str | None = None) -> str:
-    """Replace model offers with app-verified choices, before source-owned notes."""
+    """Render v6 output: page-title products plus one compact `(&)` alternate list."""
     state = option_research.current_run()
     _remember_similar_inputs(source if source is not None else markdown, evidence)
     output = []
     source_rows, occurrences = {}, {}
+    evidence_rows, evidence_occurrences = {}, {}
+    for item in evidence or []:
+        if item.get('url'):
+            evidence_rows.setdefault(item['url'], []).append(dict(item))
     product_total = sum(len(_l01_reference_section_blocks(section['text'])[1])
                         for section in _l01_reference_document_sections(markdown) if not section['protected'])
     product_done = 0
@@ -2073,7 +2265,8 @@ def render_similar_product_results(markdown: str, evidence: list[dict], zipcode:
             if original_section['protected']:
                 continue
             for original_block in _l01_reference_section_blocks(original_section['text'])[1]:
-                owned = {line.strip() for line in original_block['text'].splitlines()[1:] if not _explicit_option_item(line)}
+                owned = {line.strip() for line in original_block['text'].splitlines()[1:]
+                         if not _explicit_option_item(line) and not _is_alternate_line(line) and line.strip()}
                 for entry in original_block['entries']:
                     source_rows.setdefault(entry['url'], []).append((entry, owned))
     for section in _l01_reference_document_sections(markdown):
@@ -2086,71 +2279,105 @@ def render_similar_product_results(markdown: str, evidence: list[dict], zipcode:
             lines = block['text'].splitlines()
             if not lines:
                 continue
-            name, url = _first_link(lines[0])
+            initial_name, url = _first_link(lines[0])
             if not url:
                 parts.append(block['text'])
                 continue
             owned = None
+            source_entry = None
             occurrence = occurrences.get(url, 0)
             if occurrence < len(source_rows.get(url, [])):
-                entry, owned = source_rows[url][occurrence]
-                name = entry.get('name') or name
+                source_entry, owned = source_rows[url][occurrence]
                 occurrences[url] = occurrence + 1
-                match = LABELED_LINK_RE.search(lines[0])
-                if match:
-                    safe_name = name.replace('[', '(').replace(']', ')')
-                    if re.search(r'\bUNRESOLVED:', lines[0]):
-                        # Keep the failure row price-free even when its source
-                        # label contains a historical amount.
-                        safe_name = re.sub(r'\$[\d,.]+(?:\s*->\s*\$[\d,.]+)?', '', safe_name).strip(' -—:') or 'Product'
-                    lines[0] = lines[0][:match.start()] + f'[{safe_name}]({url})' + lines[0][match.end():]
-            wanted = quantity_from_name(name)
-            row = next((dict(row) for row in evidence if row.get('url') == url and int(row.get('quantity') or 1) == wanted), None)
+                source_name = str(source_entry.get('name') or initial_name)
+            else:
+                source_name = initial_name
+            wanted = quantity_from_name(source_name)
+            row_use = evidence_occurrences.get(url, 0)
+            evidence_occurrences[url] = row_use + 1
+            rows_for_url = evidence_rows.get(url, [])
+            row = dict(rows_for_url[row_use]) if row_use < len(rows_for_url) else None
+            if row is None or max(1, int(row.get('quantity') or 1)) != wanted:
+                row = next((dict(item) for item in rows_for_url
+                            if max(1, int(item.get('quantity') or 1)) == wanted), row)
             if row is None and state is not None:
                 row = state.originals.get((url, zipcode, wanted))
-            row = {**(row or {}), 'url': url, 'name': name, 'quantity': wanted}
-            notes = [line for line in lines[1:] if not _explicit_option_item(line)
+            row = {**(row or {}), 'url': url, 'name': source_name, 'quantity': wanted}
+            # The exported label is the product-page title, not the generic wishlist label.
+            unresolved = bool(re.search(r'\bUNRESOLVED:', lines[0]))
+            display_title = initial_name if unresolved else _display_product_title(row, source_name or initial_name)
+            display_title = " ".join(str(display_title or "Product").split()).replace('[', '(').replace(']', ')')
+            match = LABELED_LINK_RE.search(lines[0])
+            if match:
+                lines[0] = lines[0][:match.start()] + f'[{display_title}]({url})' + lines[0][match.end():]
+            notes = [line for line in lines[1:]
+                     if line.strip() and not _explicit_option_item(line) and not _is_alternate_line(line)
                      and not re.match(r'\s*[-*+]\s*(?:Similar-products search:\s*\d+/10 verified|Cheaper-price check:|'
                                       r'(?:Same product elsewhere|Alternative product):\s*(?:Not verified|The original is not|Search incomplete:|Search or page verification|No matching available offer))', line, re.I)]
             if owned is not None:
-                notes = [line for line in notes if not line.strip() or line.strip() in owned]
-            report_progress(progress, f"Finding similar products · product {product_done + 1}/{product_total} · {name[:60]}",
+                notes = [line for line in notes if line.strip() in owned]
+            # Section separators and spacers stay unindented so sorting keeps
+            # them after the product blocks instead of treating them as notes.
+            notes = [line.strip() if _is_standalone_marker(line) else line for line in notes]
+            report_progress(progress, f"Finding similar products · product {product_done + 1}/{product_total} · {display_title[:60]}",
                             stage="products", completed=product_done, total=product_total)
-            result = find_similar_products(url, name or str(row.get('name') or ''), zipcode=zipcode, tax_rate=tax_rate,
-                                           quantity=wanted, original_evidence=row, constraints={'text': '\n'.join(notes)}, progress=progress)
+            result = find_similar_products(url, source_name or str(row.get('name') or display_title),
+                                           zipcode=zipcode, tax_rate=tax_rate, quantity=wanted,
+                                           original_evidence=row, constraints={'text': '\n'.join(notes)}, progress=progress)
             base = len(LIST_ITEM_RE.match(lines[0]).group(1)) if LIST_ITEM_RE.match(lines[0]) else 0
-            exact = find_exact_product_elsewhere(row, name, zipcode, tax_rate, progress=progress)
+            exact = find_exact_product_elsewhere(row, display_title, zipcode, tax_rate, progress=progress)
             product_done += 1
-            report_progress(progress, f"Exact and similar products checked · {product_done}/{product_total}",
+            report_progress(progress, f"Exact and alternate products checked · {product_done}/{product_total}",
                             stage="products", completed=product_done, total=product_total)
-            same = exact.get('same_product_options') or []
-            if same:
-                same_line = _render_offer(same[0], 'same', tax_rate, ' ' * (base + 4)).replace(
-                    'Same product from another source:', 'Same product elsewhere:', 1)
-            else:
-                detail = exact.get('research', {})
-                reason = str(detail.get('stop_reason') or 'no verified exact offer found in the bounded search')
-                if reason == 'completed bounded search':
-                    reason = 'no available listing passed exact-product verification in the checked sources'
-                same_line = (' ' * (base + 4) + '- Same product elsewhere: Not verified — ' + reason
-                             + f"; {exact.get('checked_listings', 0)} listings checked in {detail.get('queries_used', 0)} searches.")
-            similar_lines = [_render_similar_offer(offer, index, ' ' * (base + 4))
-                             for index, offer in enumerate(result.get('offers', []), 1)]
-            children = [same_line, *similar_lines]
-            research = result.get('research', {})
-            count = len(similar_lines)
-            detail = f'{count}/10 verified purchasable products; lowest verified delivered offers found in the bounded search.'
-            if count < SIMILAR_TARGET:
-                stop = research.get('stop_reason')
-                reason = (f'only {count} distinct listings passed verification in the checked sources'
-                          if stop == 'completed bounded search' else str(stop or 'fewer than ten listings passed verification'))
-                detail += ' Shortfall: ' + reason + '.'
-                if research.get('search_errors'):
-                    detail += f" {research['search_errors']} search request(s) failed."
-                if research.get('rejections'):
-                    detail += ' Rejected: ' + '; '.join(sorted(research['rejections'])) + '.'
-            children.append(' ' * (base + 4) + '- Similar-products search: ' + detail)
-            parts.append('\n'.join([lines[0], *children, *notes]).rstrip() + '\n')
+            def usable_offer(offer):
+                offer_url = str(offer.get('url') or '')
+                # Exact same-product offers legitimately live on other merchants;
+                # only the original URL (and its redirect aliases) is excluded.
+                if not offer_url or urls_equivalent(offer_url, url):
+                    return False
+                if _positive_price(offer.get('price_value')) is None:
+                    return False
+                estimate = offer.get('delivered_estimate') or {}
+                return _positive_price(estimate.get('delivered_total')) is not None
+
+            def offer_keys(offer):
+                keys = {_similar_url_key(str(offer.get('url') or ''))}
+                identity = product_identity(str(offer.get('url') or ''))
+                if identity:
+                    keys.add(identity)
+                return keys
+
+            # Exact same-product offers are always kept (up to one), then the
+            # cheapest distinct similar offers fill the remaining slots. This
+            # keeps a verified exact match even when it is not the cheapest.
+            exact_offers = [offer for offer in (exact.get('same_product_options') or [])[:1] if usable_offer(offer)]
+            similar_offers = [offer for offer in (result.get('offers') or []) if usable_offer(offer)]
+            unique, exact_keys, order = {}, set(), []
+            for offer, is_exact in [(offer, True) for offer in exact_offers] + [(offer, False) for offer in similar_offers]:
+                keys = offer_keys(offer)
+                key = next((item for item in keys if item in unique), None)
+                if key is None:
+                    key = next(iter(keys), str(offer.get('url')))
+                    unique[key] = offer
+                    order.append(key)
+                    if is_exact:
+                        exact_keys.add(key)
+                elif is_exact:
+                    unique[key] = offer
+                    exact_keys.add(key)
+                elif key not in exact_keys and float(offer['delivered_estimate']['delivered_total']) < float(unique[key]['delivered_estimate']['delivered_total']):
+                    unique[key] = offer
+            by_price = sorted(
+                (key for key in order if key not in exact_keys),
+                key=lambda key: (float(unique[key]['delivered_estimate']['delivered_total']), str(unique[key].get('title') or '')))
+            chosen = [key for key in order if key in exact_keys]
+            chosen += by_price[:max(0, SIMILAR_TARGET - len(chosen))]
+            ranked = sorted((unique[key] for key in chosen),
+                            key=lambda item: (float(item['delivered_estimate']['delivered_total']), str(item.get('title') or '')))[:SIMILAR_TARGET]
+            children = [_render_alternate_offer(offer, index, ' ' * (base + 4))
+                        for index, offer in enumerate(ranked, 1)]
+            rendered_lines = [lines[0], *children, *notes]
+            parts.append('\n'.join(rendered_lines).rstrip() + '\n')
         output.append(''.join(parts))
     return ''.join(output)
 
@@ -2191,10 +2418,13 @@ def run_public_web_research(markdown: str, zipcode: str, tax_rate: str, location
 OPTION_OUTPUT_RULES = """\nMANDATORY OUTPUT POLICY:
 Preserve source URLs, headings, notes, requested quantities and excluded sections.
 Source URLs may be old, dead, or category references. Draft their original entries from available evidence only.
-The app independently finds up to ten similar purchasable products, validates merchant prices and stock,
-and ranks the lowest delivered estimates found. Never invent product links or pad the list to ten.
-The app adds factual shortfall explanations. EWG verification is required only when explicitly requested.
-Models do not need to generate ten links; final recommendations are deterministic.\n"""
+Use the v6 minimal format: `- [Product Page Title](URL) — $item price -> $delivered total delivered`,
+or `- [Product Page Title](URL) —` when no USD price can be determined. Estimate tax and shipping when a price is known.
+The app independently finds up to ten verified alternates (exact same-product offers and similar offers combined),
+validates merchant prices and stock, and renders them as indented `- (&) N -> [Page Title](URL) — ...` rows.
+Never invent product links or pad the list to ten. If no alternates are found, leave the product with nothing beneath it:
+no shortfall explanations, status lines, or search commentary. EWG verification is required only when explicitly requested.
+Models do not need to generate alternates; final recommendations are deterministic.\n"""
 
 
 def ensure_option_result_coverage(markdown: str, evidence: list[dict], zipcode: str, tax_rate: float) -> str:
@@ -2389,9 +2619,11 @@ def run_research(
         "When verified_original_page_data includes identifiers (GTIN/UPC/EAN/ISBN/MPN/SKU), search by those "
         "identifiers before searching by title.\n"
         "The app already fetched the original product pages. Use verified_original_page_data as current price/stock "
-        "evidence; do not call a present price unverified. For every original with a known price, write "
-        "`- [name](original_url) — $item price -> $delivered total delivered (tax and shipping estimate noted)`. "
-        "Never write placeholder bullets such as 'not verified'; omit an unverified option instead.\n\n"
+        "evidence; do not call a present price unverified. For every original, label the entry with the title copied "
+        "from the product page and write `- [Product Page Title](original_url) — $item price -> $delivered total delivered` "
+        "(use `each` when the requested quantity is above one). If no USD price can be determined, leave the price blank "
+        "as `- [Product Page Title](original_url) —`. Use delivered_estimate so every priced product has a delivered total. "
+        "Never write placeholder bullets such as 'not verified', shortfall notes, or option links; the app adds verified alternates.\n\n"
         "<verified_original_page_data>\n" + evidence_json + "\n</verified_original_page_data>\n\n"
         "<product_link_list>\n" + markdown + "\n</product_link_list>"
     )
@@ -3031,9 +3263,12 @@ def _run_chat_research(
         "Never invent recommendations, prices, stock or certifications to fill a list. Explicit user constraints apply; "
         "EWG certification is required only when explicitly requested.\n"
         "Never use search, category, or storefront URLs as verified product links. Do not invent missing offers.\n"
-        "For every original with a known price, write the original line as "
-        "`- [name](original_url) — $item price -> $delivered total delivered (tax and shipping estimate noted)`. "
-        "Use delivered_estimate when present. Keep the supplied original URL exactly as given.\n"
+        "For every original, label the entry with the title copied from the product page and write the original line as "
+        "`- [Product Page Title](original_url) — $item price -> $delivered total delivered` (use `each` when the "
+        "requested quantity is above one). If no USD price can be determined, leave the price blank as "
+        "`- [Product Page Title](original_url) —`. Use delivered_estimate when present so every priced product has a "
+        "delivered total. Do not write shortfall or status notes; the app adds verified alternates. "
+        "Keep the supplied original URL exactly as given.\n"
         "Return only the complete Markdown, starting with the first heading or product line of the input. "
         "Do not write a preface, explanation, closing note, or code fence.\n\n"
         "<verified_original_page_data>\n" + evidence_json + "\n</verified_original_page_data>\n\n"
@@ -3409,7 +3644,9 @@ def run_local_research(
 
     def flush_active():
         if active:
-            result.append(add_section_totals(sort_section_products("".join(active))))
+            # Sorting and totals run after the v6 alternate renderer so each
+            # product's cheapest choice includes its `(&)` alternates.
+            result.append("".join(active))
             active.clear()
 
     for protected, text in rendered:
@@ -3423,6 +3660,8 @@ def run_local_research(
     # the shared run cache prevents repeating discovery for successful batches.
     merged_evidence = list(state.originals.values()) if state is not None else []
     output = render_similar_product_results("".join(result), merged_evidence, zipcode, tax_float, progress=progress, source=markdown)
+    output = ''.join(section['text'] if section['protected'] else add_section_totals(sort_section_products(section['text']))
+                     for section in _l01_reference_document_sections(output))
     if unresolved:
         output = f"> Local research incomplete: {len(unresolved)} product(s) explicitly UNRESOLVED below. Completed products were retained.\n\n" + output
     return _remember_research_output(output, merged_evidence, zipcode, tax_float)

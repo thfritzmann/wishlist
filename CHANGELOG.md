@@ -4,12 +4,24 @@ This is the active version-history document for Wishlist Researcher. It records
 each released version, the user-visible changes, and the research pipeline used
 by that version.
 
-- Current version: **2.5.2**
+- Current version: **2.6.0**
 - Current pipeline: [research_pipeline.md](research_pipeline.md)
 - Pipeline snapshots: [docs/pipelines](docs/pipelines)
 - Improvement recommendations: [RECOMMENDATIONS.md](RECOMMENDATIONS.md)
 
 ## Version history
+
+### v2.6.0 — 2026-12-23
+
+- Export the Joplin `wishlist v6` format: product-page titles instead of generic labels, minimal lines, `$item price -> $delivered total delivered` (with `each` for quantities above one), and estimated tax/shipping so every priced product has a delivered total. If no USD price can be determined, the price is left blank after the em dash.
+- Render alternates as indented, numbered `(&)` rows directly beneath each product, sorted by delivered total, up to ten, combining verified exact same-product offers with similar offers. When none are found, nothing is printed beneath the product (no status lines, shortfall notes or other fluff). Re-running exported v6 Markdown never re-imports `(&)` rows as source products, including flattened or pasted-back rows.
+- Expand price extraction: JSON-LD `ProductGroup` default/first variant selection, SKU-matched multi-offer products, Jina Reader text price heuristics, embedded prices and conservative visible-price fallback. Rejected or ambiguous structured prices remain blank and cannot be rescued by fallback prices.
+- Add Bing Shopping as a fallback lead source when general search returns fewer than ten alternate candidates; snippet prices are never trusted and every offer is still fetched and verified.
+- Preserve v6 section separators (`* * *`), protected `need research` sections, source notes and duplicate-URL quantity rows through finalization and sorting.
+- Speed up finalization and shipping estimates by caching screened marketplace sources and the merged discovery lookup by SQLite file signature; a 100-product, ten-alternate-each stress test now completes in about two seconds instead of about forty.
+- Expand the offline regression suite to 557 tests, including dedicated v6 format, round-trip, price-extraction, Bing fallback and 100-product stress coverage.
+
+**Pipeline snapshot:** [docs/pipelines/v2.6.0.md](docs/pipelines/v2.6.0.md)
 
 ### v2.5.2 — 2026-12-21
 

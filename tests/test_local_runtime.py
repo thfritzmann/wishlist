@@ -239,7 +239,8 @@ class LocalBatchRecoveryTests(unittest.TestCase):
         failed = next(line for line in output.splitlines() if "](https://example.com/p/4)" in line)
         self.assertIn("UNRESOLVED", failed)
         self.assertNotIn("$", failed)
-        self.assertIn("$44.00 total (1 unverified)", output)
+        self.assertIn("$44.00 total", output)
+        self.assertNotIn("unverified)", output)
         self.assertIn("Local research incomplete", output)
 
     def test_truncated_batch_discards_partial_output_and_splits_boundedly(self):

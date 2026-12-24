@@ -47,15 +47,17 @@ class ExactElsewhereTests(unittest.TestCase):
         with patch.object(app, 'duckduckgo_search', return_value=leads), \
              patch.object(app, 'fetch_product_page', side_effect=lambda url, *args: pages[url]) as fetch:
             output = app.finalize_research_output(source, source, [original], 0, '60646')
-        self.assertEqual(output.count('- Same product elsewhere:'), 1)
-        same = next(line for line in output.splitlines() if '- Same product elsewhere:' in line)
-        self.assertIn(OTHER, same)
+        alternates = [line for line in output.splitlines() if line.startswith('    - (&) ')]
+        self.assertEqual(len(alternates), 10)
+        self.assertEqual([line.split('- (&) ', 1)[1].split(' ->', 1)[0] for line in alternates],
+                         [str(index) for index in range(1, 11)])
+        same = next(line for line in alternates if OTHER in line)
         self.assertIn('$12.00 each -> $29.99 delivered', same)
-        self.assertIn('estimated $5.99 shipping', same)
-        similar = [line for line in output.splitlines() if '- Similar product ' in line]
-        self.assertEqual(len(similar), 10)
-        self.assertFalse(any(SOURCE in line or OTHER in line for line in similar))
-        self.assertIn('10/10 verified purchasable products', output)
+        self.assertNotIn('estimated $5.99 shipping', same)
+        self.assertFalse(any(SOURCE in line for line in alternates))
+        self.assertEqual(len({line.split('](')[1].split(')')[0] for line in alternates}), 10)
+        self.assertNotIn('Same product elsewhere:', output)
+        self.assertNotIn('Similar product', output)
         urls = [call.args[0] for call in fetch.call_args_list]
         self.assertEqual(len(urls), len(set(urls)), 'Exact search reuses checked pages')
 

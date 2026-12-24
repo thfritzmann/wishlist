@@ -123,6 +123,7 @@ class Source:
 
 _LOCK = threading.Lock()
 _CACHE: dict[str, object] = {"signature": None, "sources": (), "text": ""}
+_DISCOVERED_CACHE: dict[str, object] = {"token": None, "sources": ()}
 
 
 def library_path() -> Path:
@@ -207,13 +208,39 @@ def _fallback_sources() -> list[Source]:
     ]
 
 
-def _merge_discovered(curated: list[Source]) -> list[Source]:
-    """Merge optional, read-only discovery outside the curated cache and lock."""
+def _discovered_sources(force: bool = False) -> tuple[Source, ...]:
+    """Read screened sources, caching them only when the catalog exposes a signature."""
     try:
         import site_catalog
-        discovered = list(site_catalog.sources())
     except Exception:
-        discovered = []
+        return ()
+    token_function = getattr(site_catalog, 'sources_cache_token', None)
+    if callable(token_function):
+        try:
+            token = token_function()
+        except Exception:
+            token = None
+        if token is not None:
+            if not force:
+                with _LOCK:
+                    if _DISCOVERED_CACHE['token'] == token:
+                        return _DISCOVERED_CACHE['sources']
+            try:
+                discovered = tuple(site_catalog.sources())
+            except Exception:
+                discovered = ()
+            with _LOCK:
+                _DISCOVERED_CACHE.update(token=token, sources=discovered)
+            return discovered
+    try:
+        return tuple(site_catalog.sources())
+    except Exception:
+        return ()
+
+
+def _merge_discovered(curated: list[Source], force: bool = False) -> list[Source]:
+    """Merge optional, read-only discovery outside the curated cache and lock."""
+    discovered = list(_discovered_sources(force=force))
     merged: list[Source] = []
     seen: set[str] = set()
     for source in [*curated, *discovered]:
@@ -243,7 +270,7 @@ def load(force: bool = False) -> list[Source]:
     with _LOCK:
         cached = list(_CACHE["sources"]) if not force and _CACHE["signature"] == signature and _CACHE["sources"] else None
     if cached is not None:
-        return _merge_discovered(cached)
+        return _merge_discovered(cached, force=force)
     sources: list[Source] = []
     text = ""
     if signature[1]:
@@ -257,7 +284,7 @@ def load(force: bool = False) -> list[Source]:
         text = ""
     with _LOCK:
         _CACHE.update({"signature": signature, "sources": tuple(sources), "text": text})
-    return _merge_discovered(sources)
+    return _merge_discovered(sources, force=force)
 
 
 def stats() -> dict[str, object]:

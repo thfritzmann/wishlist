@@ -13,6 +13,7 @@ DEFAULT_REPO = Path(__file__).resolve().parents[1] if Path(__file__).parent.name
 REPO = Path(os.environ.get('RESEARCH_TEST_REPO', DEFAULT_REPO))
 sys.path.insert(0, str(REPO))
 import web_research as wr
+import wishlist_app as app
 import wishlist_browser as wb
 
 
@@ -112,9 +113,13 @@ class SnippetAndDomainTests(unittest.TestCase):
         self.assertEqual(data['evidence_url'], url)
         self.assertTrue(data['observed_at'])
 
-    def test_reader_heuristic_is_a_lead(self):
+    def test_reader_heuristic_is_distinct_page_evidence(self):
         data = wr._parse_reader_text('Title: Camera\nIn Stock\n$3.00', 'https://store.example/products/camera')
-        self.assertEqual(data['verification_state'], 'lead')
+        self.assertEqual(data['verification_state'], 'reader')
+        self.assertEqual(data['price_value'], '3.00')
+        self.assertEqual(data['price_status'], 'verified')
+        lead = {**data, 'verification_state': 'lead', 'price_status': 'unverified'}
+        self.assertFalse(app._merchant_evidence(lead), 'search-snippet leads remain untrusted')
 
     def test_site_filter_does_not_accept_domain_lookalikes(self):
         self.assertFalse(wr._result_relevant('site:ebay.com sony camera battery', 'Sony camera battery', '', 'https://notebay.com/product/sony-camera-battery'))

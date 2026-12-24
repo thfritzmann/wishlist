@@ -51,7 +51,8 @@ class SourceContextTests(unittest.TestCase):
 
         with patch.object(local_runtime, "open_request", side_effect=endpoint) as requests, \
              patch.object(wa, "preflight_product_pages", side_effect=lambda entries, *a, **k: [page(row["url"], row["name"]) for row in entries]), \
-             patch.object(wa, "find_similar_products", return_value={'offers': [], 'research': {'stop_reason': 'mocked bounded search', 'shortfall': 10}}):
+             patch.object(wa, "find_similar_products", return_value={'offers': [], 'research': {'stop_reason': 'mocked bounded search', 'shortfall': 10}}), \
+             patch.object(wa, "find_exact_product_elsewhere", return_value={'same_product_options': [], 'checked_listings': 0, 'research': {'queries_used': 0, 'stop_reason': 'offline fixture'}}):
             output = wa.run_local_research("", "model", "http://localhost:1235/v1", "60646", "10.5", "Chicago", "pipeline", source)
         return output, requests.call_count
 
@@ -160,6 +161,7 @@ class SourceContextTests(unittest.TestCase):
         answer = f"- [Acme Camera]({original}) — $1.00 -> $1.00 delivered\n  - Same product from another source: [Fresh]({fresh}) — $1.00 -> $1.00 delivered\n"
         evidence = wa.build_page_evidence(wa.extract_product_links(source), [page(original)], 0)
         with patch.object(wa, "fetch_product_page", side_effect=lambda url, zipcode: page(url, price=70) if url == fresh else self.fail("stale source option was fetched")), \
+             patch.object(wa, "find_exact_product_elsewhere", return_value={'same_product_options': [], 'checked_listings': 0, 'research': {'queries_used': 0, 'stop_reason': 'offline fixture'}}), \
              patch.object(wa, "find_similar_products", return_value={
                  'offers': [{**page(fresh, name="Acme Camera red", price=70), 'quantity': 1,
                              'delivered_estimate': wa.delivered_estimate(fresh, 70, 0)}],

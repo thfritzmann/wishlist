@@ -17,6 +17,11 @@ def page(url, price=10.59, **extra):
 
 
 class SimilarDiscoveryRefinementTests(unittest.TestCase):
+    def setUp(self):
+        guard = patch.object(app, 'bing_shopping_search', return_value=[])
+        guard.start()
+        self.addCleanup(guard.stop)
+
     def test_floss_plan_targets_distinct_product_queries_without_ungrounded_iherb(self):
         self.assertEqual(app._similar_search_queries('floss', 'dental floss'), [
             'dental floss site:target.com/p/', 'dental floss picks site:target.com/p/',

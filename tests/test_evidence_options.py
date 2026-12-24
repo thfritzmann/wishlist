@@ -27,8 +27,9 @@ class EvidenceOptionTests(unittest.TestCase):
         text = app.repair_original_entries(f'- [Camera]({ORIGINAL}) — $1 -> $2 delivered', evidence, 10)
         missing = app.restore_original_urls('', f'- [Camera]({ORIGINAL})', evidence, 10)
         for output in (text, missing):
-            self.assertIn('EUR 100.00', output)
+            self.assertTrue(output.rstrip().endswith(' —'), output)
             self.assertNotIn('$', output)
+            self.assertNotIn('EUR', output)
             points = app.history_points(output)
             self.assertEqual(len(points), 1, 'An unpriced original remains independently trackable')
             self.assertIsNone(points[0]['item_price'])
@@ -129,15 +130,17 @@ class EvidenceOptionTests(unittest.TestCase):
                     'research': {'stop_reason': 'offline fixture: exact match not verified'}}
         with patch.object(app, 'fetch_product_page', side_effect=lambda url, zipcode: pages[url]) as fetch, \
              patch.object(app, 'duckduckgo_search', return_value=[{'url': SAME, 'title': 'Acme Camera Red'}, {'url': ALT, 'title': 'Other Camera'}]), \
+             patch.object(app, 'bing_shopping_search', return_value=[]), \
              patch.object(app, '_find_cheaper_options', side_effect=exact_only) as exact:
             result = app.finalize_research_output(text, f'- [W]({ORIGINAL})', evidence, 0, '')
         self.assertEqual(fetch.call_count, 2)
         exact.assert_called_once()
-        self.assertIn('Same product elsewhere: Not verified', result)
+        self.assertNotIn('Same product elsewhere: Not verified', result)
         self.assertNotIn('Same product from another source:', result)
         self.assertNotIn('Cheaper alternative:', result)
-        self.assertIn('$70.00 -> $70.00 delivered', result)
-        self.assertIn('$60.00 -> $60.00 delivered', result)
+        self.assertNotIn('Shortfall:', result)
+        self.assertIn(f'- (&) 1 -> [Other Camera]({ALT}) — $60.00 -> $60.00 delivered', result)
+        self.assertIn(f'- (&) 2 -> [Acme Camera Red]({SAME}) — $70.00 -> $70.00 delivered', result)
         self.assertNotIn('$1.00 ->', result)
 
     def test_model_and_auto_fill_cannot_attach_arbitrary_ewg_search_record(self):

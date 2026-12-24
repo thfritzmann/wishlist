@@ -92,7 +92,8 @@ class OptionBudgetTests(unittest.TestCase):
         self.assertEqual(tool['research']['pages_used'], 30)
         self.assertTrue(replay['research']['cache_reused'])
         self.assertNotIn('Cheaper alternative', output)
-        self.assertIn('2 units', output)
+        self.assertNotIn('2 units', output)
+        self.assertIn('$100.00 each -> $200.00 delivered', output)
         self.assertIsNone(budget.current_run())
 
     def test_same_full_url_and_quantity_reuse_but_variants_and_quantity_do_not(self):

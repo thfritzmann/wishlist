@@ -1119,13 +1119,41 @@ def _active(path=None):
     return {host: row for host, row in active.items() if host not in disabled}
 
 
+_SOURCES_CACHE_LOCK = threading.Lock()
+_SOURCES_CACHE: dict[tuple, tuple] = {}
+
+
+def _db_file_signature(path):
+    try:
+        stat = path.stat()
+        return (str(path), stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size)
+    except OSError:
+        return (str(path), None, None, None)
+
+
+def sources_cache_token(path=None):
+    """Cheap change token for callers that merge screened sources repeatedly."""
+    return _db_file_signature(_db_path(path))
+
+
 def sources(path=None):
     """Read discovered sources only; never call library.load or known_hosts."""
-    return [library.Source(source_id='discovered-' + host, name=_clean(row['title']),
+    database = _db_path(path)
+    signature = _db_file_signature(database)
+    with _SOURCES_CACHE_LOCK:
+        cached = _SOURCES_CACHE.get(signature)
+    if cached is not None:
+        return list(cached)
+    result = [library.Source(source_id='discovered-' + host, name=_clean(row['title']),
             url='https://' + host + '/', host=host, type='retailer', markets='USD; shipping unverified',
             categories='; '.join(row['labels']), condition='mixed', evidence='PAGE', section='Discovered (screened)',
             category_tokens=frozenset(row['labels']), notes='screened; safety/shipping unverified; ' + row['evidence_url'])
             for host, row in sorted(_active(path).items())]
+    with _SOURCES_CACHE_LOCK:
+        if len(_SOURCES_CACHE) >= 8:
+            _SOURCES_CACHE.clear()
+        _SOURCES_CACHE[signature] = tuple(result)
+    return result
 
 
 def discovered_sites(path=None):
