@@ -4,12 +4,22 @@ This is the active version-history document for Wishlist Researcher. It records
 each released version, the user-visible changes, and the research pipeline used
 by that version.
 
-- Current version: **2.6.1**
+- Current version: **2.6.2**
 - Current pipeline: [research_pipeline.md](research_pipeline.md)
 - Pipeline snapshots: [docs/pipelines](docs/pipelines)
 - Improvement recommendations: [RECOMMENDATIONS.md](RECOMMENDATIONS.md)
 
 ## Version history
+
+### v2.6.2 — 2026-12-23
+
+- Fix missing product prices across Walmart, Target, Etsy, eBay, Fanttik, Wolfbox and Denon, and never accept bot/error shell titles such as `Robot or human?`, `Error Page | eBay` or `etsy.com` as product titles. Titles now come from the real page heading or merchant structured Product data, falling back to the supplied label.
+- Walmart pages are read through a plain mobile request, bypassing the browser/cookie challenge wall. The Target RedSky client now uses the full current API key, retries HTTP 435 with backoff, selects child-variant prices, and falls back to the same merchant API through Jina Reader. Etsy/eBay retry with fresh sessions; eBay merchant pages are also readable through a public translation proxy when the direct page is blocked.
+- Fix false structured-data rejections: Shopify products with one Offer per variant now select the requested variant's own Offer, a shared Offer SKU no longer triggers a spurious model-token conflict, and sibling SKU/canonical Offer URLs (Denon's `300609-new.html` → `300609-01-00-101.html`) are accepted within the same product family while unrelated URLs remain rejected.
+- Reject Jina Reader 403/CAPTCHA shells instead of using them as page evidence. If a live listing still cannot be verified, a recently verified History price (last 7 days) may be reused and clearly labeled `Last verified History price`; rejected/ambiguous results are never overridden.
+- Live verification: all 10 previously blank products (including the two `Robot or human?` Walmart titles) now return clean titles, verified prices and delivered totals. Regression suite expanded to 571 tests.
+
+**Pipeline snapshot:** [docs/pipelines/v2.6.2.md](docs/pipelines/v2.6.2.md)
 
 ### v2.6.1 — 2026-12-23
 

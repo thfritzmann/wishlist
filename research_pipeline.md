@@ -7,6 +7,14 @@
 - Preserve headings, user notes, requested quantities and sections marked "need research". Never research or rewrite excluded sections.
 - Use the descriptive source label when an old reference page cannot identify the product category. Explain when the category is unknown.
 
+## Page evidence and price recovery
+
+- Never accept a bot-challenge or error-shell title (`Robot or human?`, `Error Page | eBay`, `etsy.com`, CAPTCHA/denied pages) as a product title. Product names must come from a real page heading or the merchant's structured Product data; otherwise the supplied label is kept.
+- Prefer each retailer's own structured data. Accept a sibling SKU/canonical Offer URL (same directory and shared product-code token) and a shared SKU binding so valid Denon/Wolfbox/Fanttik/Shopify variant offers are not falsely rejected.
+- Walmart pages are read with a plain mobile request; Target's RedSky API retries HTTP 435 with backoff and falls back to the same merchant API through Jina Reader. Etsy/eBay retry with fresh sessions and Reader; when a merchant serves a bot wall, the same merchant page may be read through Google Translate's public proxy.
+- Jina Reader error/403 shells are rejected rather than used as page evidence.
+- If a live listing still cannot be verified, a recently verified History price (last 7 days) may be reused and labeled as `Last verified History price`; rejected or ambiguous structured-data results are never overridden.
+
 ## Exact product elsewhere
 
 - For every in-scope product, seek the exact same product at another merchant. Verify a reliable global identifier or brand/manufacturer model and all stated variants, pack contents and quantities.

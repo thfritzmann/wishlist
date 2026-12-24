@@ -124,6 +124,57 @@ def enroll(db, point):
          price if verified else None, total if verified else None, json.dumps(identity)))
 
 
+def last_verified_price(url, *, max_age_days=7, now=None, path=None):
+    """Return the most recent verified History price for a listing, if fresh.
+
+    Used only when a live page fetch is blocked or unavailable, so research can
+    retain a recently verified merchant price instead of showing a blank row.
+    """
+    if not url:
+        return None
+    cutoff_now = now or datetime.now(timezone.utc)
+    if cutoff_now.tzinfo is None:
+        cutoff_now = cutoff_now.replace(tzinfo=timezone.utc)
+    cutoff = cutoff_now - timedelta(days=max(0, float(max_age_days)))
+    with closing(history.connect(path)) as db:
+        rows = db.execute(
+            "SELECT url,title,baseline_price,baseline_total,currency,last_seen,identity_json "
+            "FROM watched_products WHERE removed=0 AND baseline_price IS NOT NULL "
+            "AND baseline_total IS NOT NULL ORDER BY last_seen DESC"
+        ).fetchall()
+    candidates = [dict(row) for row in rows]
+    match = next((row for row in candidates if row.get('url') == url), None)
+    if match is None:
+        try:
+            from web_research import urls_equivalent
+            match = next((row for row in candidates if urls_equivalent(row.get('url') or '', url)), None)
+        except Exception:
+            match = None
+    if not match or str(match.get('currency') or '').upper() != 'USD':
+        return None
+    price = _money(match.get('baseline_price'))
+    if price is None:
+        return None
+    seen = str(match.get('last_seen') or '')
+    try:
+        seen_at = datetime.fromisoformat(seen.replace('Z', '+00:00'))
+        if seen_at.tzinfo is None:
+            seen_at = seen_at.replace(tzinfo=timezone.utc)
+    except (TypeError, ValueError):
+        return None
+    if seen_at < cutoff or seen_at > cutoff_now + timedelta(minutes=5):
+        return None
+    return {
+        'url': match.get('url') or url,
+        'title': match.get('title') or '',
+        'price': price,
+        'total': _money(match.get('baseline_total')),
+        'currency': 'USD',
+        'last_seen': seen,
+        'identity_json': match.get('identity_json') or '{}',
+    }
+
+
 def list_tracked(query='', path=None):
     with closing(history.connect(path)) as db:
         rows = db.execute("SELECT * FROM watched_products WHERE removed=0 ORDER BY lower(section),lower(title)").fetchall()

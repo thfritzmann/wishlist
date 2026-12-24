@@ -62,6 +62,13 @@ _CHALLENGE_MARKERS = (
     "unusual traffic",
     "enable javascript and cookies to continue",
     "request unsuccessful",
+    "robot or human",
+    "access to this page has been denied",
+    "quick verification",
+    "press & hold to confirm",
+    "error page | ebay",
+    "something went wrong on our end",
+    "please enable js",
 )
 
 _CACHE: dict[str, tuple[float, dict[str, str]]] = {}
@@ -505,6 +512,9 @@ def _looks_blocked(title: str, document: str, url: str = "") -> bool:
     bare_hosts = {host, host.removeprefix("www."), "www." + host.removeprefix("www.")}
     if host and lowered in bare_hosts:
         # A page whose title is just the domain is an error/bot wall, not a product.
+        return True
+    if lowered and re.fullmatch(r"(?:www\.)?[a-z0-9-]+\.(?:com|net|org|co|shop|store)", lowered):
+        # A bare domain title (e.g. "etsy.com") is a bot/error shell, not a product.
         return True
     head = document[:4000].lower()
     if len(document) < 3500 and any(marker in head for marker in _CHALLENGE_MARKERS):

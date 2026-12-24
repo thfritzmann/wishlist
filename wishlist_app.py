@@ -48,7 +48,7 @@ from web_research import (
 
 
 APP_NAME = "Wishlist Researcher"
-APP_VERSION = "2.6.1"
+APP_VERSION = "2.6.2"
 ACCENT = "#176cba"
 APP_ICON_PNG = "assets/wishlist-48.png"
 APP_ICON_ICO = "assets/wishlist.ico"
@@ -204,9 +204,18 @@ def _display_product_title(row: dict, fallback: str = "") -> str:
         candidate = " ".join(str(row.get(key) or "").split())
         if not candidate:
             continue
-        if re.search(r"\b(?:error page|access denied|robot check|page not found|not found|captcha|blocked|forbidden)\b", candidate, re.IGNORECASE):
+        if re.search(
+            r"\b(?:error page|access denied|robot check|robot or human|page not found|not found|"
+            r"captcha|blocked|forbidden|something went wrong|please enable js|pardon our interruption|"
+            r"verify you are human|just a moment|attention required|access to this page has been denied|"
+            r"quick verification|request unsuccessful|unusual traffic)\b",
+            candidate, re.IGNORECASE,
+        ):
             continue
-        if candidate.lower() in {"amazon.com", "walmart.com", "target.com", "ebay.com"}:
+        lowered = candidate.lower().rstrip("/")
+        if lowered in {"amazon.com", "walmart.com", "target.com", "ebay.com", "etsy.com"}:
+            continue
+        if re.fullmatch(r"(?:www\.)?[a-z0-9-]+\.(?:com|net|org|co|shop|store)", lowered):
             continue
         return candidate
     return fallback
@@ -2509,6 +2518,69 @@ def ensure_option_result_coverage(markdown: str, evidence: list[dict], zipcode: 
     return ''.join(rendered)
 
 
+def _apply_history_price_fallback(url: str, page: dict) -> dict:
+    """Keep a recently verified History price when the live page is blocked.
+
+    Never overrides a rejected/ambiguous structured-data result (those mean the
+    live page contradicted the requested listing) and never invents a price for
+    a listing History has not verified.
+    """
+    if not isinstance(page, dict):
+        return page
+    if page.get('price_status') in {'rejected', 'ambiguous'}:
+        return page
+    if page.get('price') and page.get('price_status') not in {'unverified'} and _positive_price(page.get('price_value')) is not None:
+        return page
+    try:
+        import price_tracking
+        fallback = price_tracking.last_verified_price(url)
+    except Exception:
+        fallback = None
+    if not fallback or not fallback.get('price'):
+        return page
+    updated = dict(page)
+    title = _display_product_title(updated, '')
+    if not title:
+        try:
+            identity = json.loads(fallback.get('identity_json') or '{}')
+        except (TypeError, ValueError):
+            identity = {}
+        if not isinstance(identity, dict):
+            identity = {}
+        title = _display_product_title({'title': identity.get('title') or fallback.get('title') or ''}, '')
+        for key in ('identifiers', 'variants', 'brand'):
+            if identity.get(key) and not updated.get(key):
+                updated[key] = identity[key]
+    else:
+        try:
+            identity = json.loads(fallback.get('identity_json') or '{}')
+        except (TypeError, ValueError):
+            identity = {}
+        if isinstance(identity, dict):
+            for key in ('identifiers', 'variants', 'brand'):
+                if identity.get(key) and not updated.get(key):
+                    updated[key] = identity[key]
+    if title:
+        updated['title'] = title
+        updated['page_title'] = title
+    price = float(fallback['price'])
+    seen = str(fallback.get('last_seen') or '')[:10]
+    reason = str(updated.get('error') or updated.get('price_reason') or 'no live price was returned.')
+    updated.update({
+        'url': updated.get('url') or url,
+        'price': f'${price:,.2f}',
+        'price_value': f'{price:.2f}',
+        'currency': 'USD',
+        'price_status': 'verified',
+        'price_reason': f'Live listing could not be verified ({reason[:180]}); reused the last verified merchant price from History ({seen}).',
+        'source': f'Last verified History price ({seen})',
+        'verification_state': 'merchant',
+        'error': '',
+        'availability': updated.get('availability') or 'In stock (last verified History)',
+    })
+    return updated
+
+
 def preflight_product_pages(
     entries: list[dict[str, str]],
     zipcode: str,
@@ -2530,6 +2602,7 @@ def preflight_product_pages(
                 pages[index] = future.result()
             except Exception as exc:
                 pages[index] = {"url": entries[index]["url"], "error": str(exc)[:220]}
+            pages[index] = _apply_history_price_fallback(entries[index]["url"], pages[index])
             finished += 1
             if progress:
                 label = entries[index].get("name") or entries[index].get("url", "product")
