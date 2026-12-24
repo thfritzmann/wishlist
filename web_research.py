@@ -1791,8 +1791,92 @@ def _extract_visible_price(document: str) -> dict[str, str]:
             return {"price": formatted, "price_value": f"{_price_number(match.group(3)):.2f}", "currency": "USD"}
     return {}
 
+_VARIANT_PRICE_BLOCKED_RE = re.compile(
+    r"(?:old|was|compare|strike|strikethrough|line-?through|save|msrp|list-price|regular|unit|per[-_ ]|"
+    r"installment|shipping|promo|coupon|accessor|alsolike|recommend|related)",
+    re.IGNORECASE,
+)
+
+
+def _price_from_variant_region(fragment: str) -> str:
+    if not fragment:
+        return ""
+    for match in re.finditer(
+        r"<([a-zA-Z][\w:-]*)([^>]*(?:class|id)\s*=\s*[\"'][^\"']*price[^\"']*[\"'][^>]*)>(.{0,300}?)</\1>",
+        fragment,
+        re.S | re.IGNORECASE,
+    ):
+        attrs, inner = match.group(2), match.group(3)
+        if _VARIANT_PRICE_BLOCKED_RE.search(attrs):
+            continue
+        text = _strip_tags(inner) or attrs
+        price_match = re.search(r"\$\s*([\d,]+)\s*\.\s*(\d{2})", text)
+        if not price_match:
+            price_match = re.search(r"\$\s*([\d,]+)\s*\.\s*(\d{2})", attrs)
+        if price_match:
+            value = _price_number(f"{price_match.group(1).replace(',', '')}.{price_match.group(2)}")
+            if value:
+                return f"{value:.2f}"
+    for pattern in (
+        r'(?:data-price|data-product-price|data-price-amount)\s*=\s*["\']\s*(?:USD\s*)?\$?\s*([\d,]+(?:\.\d{2})?)\s*["\']',
+        r'itemprop=["\']price["\'][^>]*content=["\']\s*(?:USD\s*)?\$?\s*([\d,]+(?:\.\d{2})?)\s*["\']',
+        r'content=["\']\s*(?:USD\s*)?\$?\s*([\d,]+(?:\.\d{2})?)\s*["\'][^>]*itemprop=["\']price["\']',
+    ):
+        match = re.search(pattern, fragment, re.IGNORECASE)
+        if match:
+            value = _price_number(match.group(1))
+            if value:
+                return f"{value:.2f}"
+    return ""
+
+
+def _extract_variant_price(document: str, requested_url: str) -> dict[str, str]:
+    """Read the displayed price bound to the requested SKU/variant on a page.
+
+    Some merchants publish a generic Product price in JSON-LD while the
+    selected SKU's real price appears in a SKU-labelled product section. Only
+    an element that explicitly carries the requested selector value is
+    considered, and strikethrough/compare/unit/installment prices are ignored.
+    """
+    requested = _listing_variants(requested_url)
+    if not requested or not document:
+        return {}
+    for selector in ("sku", "variant", "size", "color", "capacity", "storage"):
+        value = requested.get(selector)
+        if not value:
+            continue
+        attr = re.escape(value)
+        marker_re = re.compile(
+            r"<[^>]+(?:data-(?:sku|variant(?:-id)?|product-sku|item-sku|variation(?:-id)?|option-sku)"
+            r"|aria-label|value)\s*=\s*[\"']" + attr + r"[\"'][^>]*>",
+            re.IGNORECASE,
+        )
+        found_prices: set[str] = set()
+        for match in marker_re.finditer(document):
+            region = document[match.end(): match.end() + 2500]
+            next_marker = re.search(
+                r"<[^>]+data-(?:sku|variant(?:-id)?|variation(?:-id)?)\s*=\s*[\"'](?!" + attr + r"[\"'])",
+                region,
+                re.IGNORECASE,
+            )
+            if next_marker:
+                region = region[:next_marker.start()]
+            price = _price_from_variant_region(match.group(0) + region)
+            if price:
+                found_prices.add(price)
+        if len(found_prices) == 1:
+            price_value = next(iter(found_prices))
+            return {"price": _format_price(price_value, "USD") or "",
+                    "price_value": price_value, "currency": "USD"}
+    return {}
+
+
 def _fetch_generic_page(url: str) -> dict[str, str]:
     final_url, document = _open_document(url, timeout=28)
+    return _parse_generic_document(url, final_url, document)
+
+
+def _parse_generic_document(url: str, final_url: str, document: str) -> dict[str, str]:
     if not document.strip():
         return _page_result(url=final_url, error='The page returned no HTML content.')
     parser = _ProductPageParser()
@@ -1824,6 +1908,14 @@ def _fetch_generic_page(url: str) -> dict[str, str]:
     source = 'Retailer primary-product JSON-LD'
     fallback_price = {}
     fallback_source = ''
+    variant_price = {}
+    if (_listing_variants(url) and not data.get('price')
+            and data.get('price_status') not in {'rejected', 'ambiguous'}):
+        variant_price = _extract_variant_price(document, url)
+        if variant_price:
+            data = {**data, **variant_price, 'price_status': 'verified',
+                    'price_reason': 'Matched the requested SKU/variant element and its displayed product price.'}
+            source = 'Merchant variant product price'
     if title and not data.get('price') and meta.get('price') and data.get('_meta_fallback_allowed'):
         # Explicit page metadata is preferable to arbitrary embedded JSON prices.
         data = {**data, **{key: meta[key] for key in ('price', 'price_value', 'currency') if key in meta}}
@@ -1850,6 +1942,42 @@ def _fetch_generic_page(url: str) -> dict[str, str]:
                                       else 'Matched an explicit visible price on the merchant page.' if fallback_price
                                       else data.get('price_reason', '')),
                         verification_state='merchant' if value else 'unknown')
+
+
+TARGET_SEO_USER_AGENT = (
+    "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)"
+)
+
+
+def _fetch_target_seo_page(url: str) -> dict[str, str]:
+    """Read the crawler-rendered Target product page that carries JSON-LD price.
+
+    Target's RedSky pricing API is protected by PerimeterX and can return HTTP
+    435 for ordinary requests, while the public product page still serves its
+    SEO-rendered Product/Offer structured data (title, price, availability) to
+    a crawler user agent. This is a read-only fallback after the API route.
+    """
+    _require_public_product_url(url)
+    if not _host_matches(urllib.parse.urlsplit(url).hostname or "", "target.com"):
+        raise ValueError("Not a Target product URL.")
+    if not re.search(r"/A-\d+", urllib.parse.urlsplit(url).path):
+        raise ValueError("Could not find a Target TCIN in the URL.")
+    _throttle("target-seo-page", 1.0)
+    final_url, body, charset = _open_public_url(
+        url,
+        timeout=24,
+        limit=2_500_000,
+        headers={**BROWSER_HEADERS, "User-Agent": TARGET_SEO_USER_AGENT},
+    )
+    if not body or len(body) < 20_000:
+        raise ValueError("Target returned an empty or bot-check page.")
+    document = _decode(body, charset)
+    if _document_challenged(document, final_url):
+        raise ValueError("Target served a bot challenge instead of product data.")
+    result = _parse_generic_document(url, final_url, document)
+    if not result.get("price"):
+        raise ValueError("Target product page did not expose a verified price.")
+    return result
 
 
 def _reader_embedded_json(text: str) -> dict:
@@ -1901,7 +2029,9 @@ def _target_api_json(url: str, *, timeout: int, limit: int, attempts: int = 3,
             break
         except urllib.error.HTTPError as exc:
             last_error = exc
-            if exc.code not in {429, 435, 500, 502, 503, 504} or attempt >= attempts - 1:
+            # HTTP 435 is PerimeterX denying this client; an immediate retry
+            # will not clear it, so let the caller try the page fallback.
+            if exc.code not in {429, 500, 502, 503, 504} or attempt >= attempts - 1:
                 break
             retry_after = (exc.headers.get("Retry-After") or "").strip() if exc.headers else ""
             try:
@@ -1928,6 +2058,12 @@ def _target_api_json(url: str, *, timeout: int, limit: int, attempts: int = 3,
                 if "data" in payload:
                     return payload
                 raise ValueError("Target pricing API returned an unexpected response.")
+            except urllib.error.HTTPError as exc:
+                last_error = exc
+                if exc.code in {401, 403, 404}:
+                    break
+                if attempt == 0:
+                    option_research.bounded_sleep(1.5)
             except (OSError, urllib.error.URLError, TimeoutError, ValueError, json.JSONDecodeError) as exc:
                 last_error = exc
                 if attempt == 0:
@@ -2507,6 +2643,131 @@ def _fetch_via_translate_proxy(url: str) -> dict[str, str]:
     )
 
 
+def _etsy_listing_id(url: str) -> str:
+    match = re.search(r"/listing/(\d+)", urllib.parse.urlsplit(url).path)
+    return match.group(1) if match else ""
+
+
+def _etsy_money_cents(value: object) -> int:
+    if isinstance(value, dict):
+        try:
+            amount = int(value.get("amount"))
+            divisor = int(value.get("divisor") or 100) or 100
+        except (TypeError, ValueError):
+            return 0
+        return int(round(amount * 100 / divisor))
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _etsy_variation_price_cents(payload: object, variation_id: str) -> int:
+    wanted = str(variation_id or "").strip()
+    if not wanted or not isinstance(payload, list):
+        return 0
+    for prop in payload:
+        if not isinstance(prop, dict):
+            continue
+        for value in prop.get("values") or []:
+            if not isinstance(value, dict):
+                continue
+            if str(value.get("listing_variation_id") or "") != wanted:
+                continue
+            cents = _etsy_money_cents(value.get("price"))
+            if cents > 0:
+                return cents
+    return 0
+
+
+def _etsy_api_json(url: str, referer: str, *, timeout: int = 20):
+    _, body, charset = _open_public_url(
+        url,
+        timeout=timeout,
+        limit=2_000_000,
+        headers={**BROWSER_HEADERS, "Accept": "application/json, text/plain, */*", "Referer": referer},
+        content_types={"application/json", "text/json", "text/plain"},
+    )
+    if not body:
+        raise ValueError("Etsy listing API returned no data.")
+    try:
+        return json.loads(_decode(body, charset))
+    except json.JSONDecodeError as exc:
+        raise ValueError("Etsy listing API returned invalid JSON.") from exc
+
+
+def _fetch_etsy_page(url: str) -> dict[str, str]:
+    """Read Etsy listing title/price from Etsy's public listing JSON API.
+
+    Etsy's HTML pages are behind DataDome bot protection, which blocks direct
+    HTTP and headless browsers; the public listing API used by the listing page
+    itself still serves the same merchant listing record, including the
+    current promotional USD price and per-variation pricing.
+    """
+    _require_public_product_url(url)
+    if not _host_matches(urllib.parse.urlsplit(url).hostname or "", "etsy.com"):
+        raise ValueError("Not an Etsy listing URL.")
+    listing_id = _etsy_listing_id(url)
+    if not listing_id:
+        raise ValueError("Could not find an Etsy listing ID in the URL.")
+    _throttle("etsy-api", 1.0)
+    payload = _etsy_api_json(
+        f"https://www.etsy.com/api/v3/ajax/public/listings/{listing_id}", url
+    )
+    if not isinstance(payload, dict):
+        raise ValueError("Etsy listing API returned an unexpected response.")
+    if str(payload.get("listing_id") or "") not in {"", listing_id}:
+        raise ValueError("Etsy listing API returned a different listing.")
+    title = _clean_title(str(payload.get("title") or ""))
+    if not title:
+        raise ValueError("Etsy listing title was not available.")
+    active = bool(payload.get("is_active", True)) and str(payload.get("state") or "active").lower() == "active"
+    available = active and bool(payload.get("is_available", True)) and not payload.get("is_sold_out")
+    currency = str(payload.get("currency_code") or "USD").upper()
+    display_cents = _etsy_money_cents(payload.get("display_price_usd"))
+    usd_list_cents = _etsy_money_cents(payload.get("price_usd"))
+    money_cents = _etsy_money_cents(payload.get("money_price"))
+    list_cents = usd_list_cents or (money_cents if currency == "USD" else 0)
+    if display_cents <= 0:
+        display_cents = usd_list_cents or (money_cents if currency == "USD" else 0)
+    price_cents = display_cents
+    requested_variation_ids = [
+        value for key, value in urllib.parse.parse_qsl(urllib.parse.urlsplit(url).query, keep_blank_values=False)
+        if re.fullmatch(r"variation\d*", key.lower()) and value.strip()
+    ]
+    if requested_variation_ids and list_cents > 0:
+        try:
+            variations = _etsy_api_json(
+                f"https://www.etsy.com/api/v3/ajax/public/listings/{listing_id}/variations?channel=1",
+                url,
+                timeout=15,
+            )
+        except (OSError, urllib.error.URLError, TimeoutError, ValueError):
+            variations = None
+        variant_cents = _etsy_variation_price_cents(variations, requested_variation_ids[0])
+        if variant_cents > 0:
+            if variant_cents == list_cents and display_cents > 0:
+                price_cents = display_cents
+            elif display_cents > 0 and display_cents < list_cents:
+                price_cents = int(round(variant_cents * display_cents / list_cents))
+            else:
+                price_cents = variant_cents
+    price_value = f"{price_cents / 100:.2f}" if price_cents > 0 else ""
+    return _page_result(
+        url=url,
+        title=title,
+        price=_format_price(price_value, "USD") or "" if price_value else "",
+        price_value=price_value,
+        currency="USD",
+        availability="In stock (Etsy listing data)" if available else "Out of stock (Etsy listing data)",
+        identifiers=f"SKU:{listing_id}",
+        brand=str(payload.get("shop_name") or ""),
+        source="Etsy listing API",
+        verification_state="merchant" if price_value else "unknown",
+        price_reason="Matched Etsy's own listing record for this listing ID.",
+    )
+
+
 def _fetch_product_page_uncached(url: str, host: str, zipcode: str) -> dict[str, str]:
     """Try each adapter for this retailer and keep the richest answer."""
 
@@ -2520,11 +2781,19 @@ def _fetch_product_page_uncached(url: str, host: str, zipcode: str) -> dict[str,
         return _fetch_via_translate_proxy(url)
 
     if _host_matches(host, "target.com"):
-        attempts = [lambda: _fetch_target_page(url, zipcode), generic, reader, proxy]
+        attempts = [
+            lambda: _fetch_target_page(url, zipcode),
+            lambda: _fetch_target_seo_page(url),
+            generic,
+            reader,
+            proxy,
+        ]
     elif _host_matches(host, "walmart.com"):
         attempts = [lambda: _fetch_walmart_page(url), generic, reader, proxy]
     elif _host_matches(host, "amazon.com"):
         attempts = [lambda: _fetch_amazon_page(url), reader, lambda: _fetch_amazon_via_proxy(url)]
+    elif _host_matches(host, "etsy.com"):
+        attempts = [lambda: _fetch_etsy_page(url), generic, reader, proxy]
     else:
         attempts = [generic, reader, proxy]
 

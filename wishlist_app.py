@@ -48,7 +48,7 @@ from web_research import (
 
 
 APP_NAME = "Wishlist Researcher"
-APP_VERSION = "2.6.3"
+APP_VERSION = "2.6.4"
 ACCENT = "#176cba"
 APP_ICON_PNG = "assets/wishlist-48.png"
 APP_ICON_ICO = "assets/wishlist.ico"

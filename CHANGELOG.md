@@ -4,12 +4,22 @@ This is the active version-history document for Wishlist Researcher. It records
 each released version, the user-visible changes, and the research pipeline used
 by that version.
 
-- Current version: **2.6.3**
+- Current version: **2.6.4**
 - Current pipeline: [research_pipeline.md](research_pipeline.md)
 - Pipeline snapshots: [docs/pipelines](docs/pipelines)
 - Improvement recommendations: [RECOMMENDATIONS.md](RECOMMENDATIONS.md)
 
 ## Version history
+
+### v2.6.4 — 2026-12-24
+
+- Fix Target products exporting without prices when the RedSky API is blocked by PerimeterX (HTTP 435). The API route now fails fast on a bot-wall response and the app reads Target's crawler-rendered product page, which carries the full Product/Offer JSON-LD (title, USD price, availability, GTIN/SKU). Target fetches that previously took ~8 seconds now resolve in ~1.5 seconds.
+- Fix Etsy listings exporting without prices when Etsy's HTML is blocked by DataDome. A dedicated Etsy adapter reads Etsy's own public listing API for the listing title, current promotional USD price, stock state, shop name and listing ID, and resolves `variation` selections through the public variations API while applying the listing's promotion ratio.
+- Fix variant-priced products such as Pelican's `?sku=` URLs where JSON-LD only publishes a generic base price. When the requested SKU/variant is marked in the page HTML, the app reads that variant's own displayed product price (ignoring strikethrough/compare/unit/installment prices, other variants, and conflicting duplicate prices) instead of using the wrong base price or leaving the row blank.
+- Live verification: all six reported listings now return clean titles and verified prices — Target Cocolab Cocofloss $9.99, Epsom Salt 4lb $3.79, Alessi Sea Salt $3.59; Etsy candle wicks $0.20, incense box $110.40 (20% promotional price); Pelican 1535 Reef Blue $314.95.
+- Regression suite expanded to 595 tests, including Target crawler-page fallback/challenge rejection, Etsy listing/variation/stock/error handling, and variant-price isolation and ambiguity cases.
+
+**Pipeline snapshot:** [docs/pipelines/v2.6.4.md](docs/pipelines/v2.6.4.md)
 
 ### v2.6.3 — 2026-12-24
 

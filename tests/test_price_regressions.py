@@ -9,6 +9,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+import urllib.error
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -291,6 +292,209 @@ class AmazonPriceFallbackTests(unittest.TestCase):
         no_price_bot = self.page('Currently unavailable', title='Robot Check')
         with self.assertRaises(ValueError):
             wr._parse_amazon_document(self.URL, no_price_bot, source='Amazon product page')
+
+
+class TargetSeoFallbackTests(unittest.TestCase):
+    URL = 'https://www.target.com/p/-/A-94643937'
+    CANONICAL = 'https://www.target.com/p/cocolab-cocofloss/-/A-94643937'
+
+    def page(self, price='9.99', *, title='Cocolab Cocofloss', challenge=False):
+        payload = {
+            '@context': 'https://schema.org', '@type': 'Product', 'name': title, 'sku': '94643937',
+            'offers': {'@type': 'Offer', 'price': price, 'priceCurrency': 'USD',
+                       'availability': 'https://schema.org/InStock', 'url': self.CANONICAL},
+        }
+        head = ('' if challenge else
+                '<link rel="canonical" href="' + self.CANONICAL + '">'
+                '<script type="application/ld+json">' + json.dumps(payload) + '</script>')
+        return (f'<html><head><title>{title}</title>{head}</head>'
+                f'<body>{"x" * 21_000}</body></html>')
+
+    def test_crawler_rendered_target_page_supplies_jsonld_price(self):
+        with patch.object(wr, '_open_public_url',
+                          return_value=(self.URL, self.page().encode(), 'utf-8')), \
+                patch.object(wr.option_research, 'bounded_sleep', return_value=None):
+            result = wr._fetch_target_seo_page(self.URL)
+        self.assertEqual(result['price_value'], '9.99')
+        self.assertEqual(result['price_status'], 'verified')
+        self.assertEqual(result['title'], 'Cocolab Cocofloss')
+        self.assertIn('SKU:94643937', result['identifiers'])
+
+    def test_target_seo_page_rejects_challenge_and_missing_price(self):
+        challenge = self.page(challenge=True).replace('<body>', '<body>Access to this page has been denied')
+        with patch.object(wr, '_open_public_url',
+                          return_value=(self.URL, challenge.encode(), 'utf-8')), \
+                patch.object(wr.option_research, 'bounded_sleep', return_value=None):
+            with self.assertRaises(ValueError):
+                wr._fetch_target_seo_page(self.URL)
+        unpriced = self.page(price='')
+        with patch.object(wr, '_open_public_url',
+                          return_value=(self.URL, unpriced.encode(), 'utf-8')), \
+                patch.object(wr.option_research, 'bounded_sleep', return_value=None):
+            with self.assertRaises(ValueError):
+                wr._fetch_target_seo_page(self.URL)
+
+    def test_target_dispatch_falls_back_to_seo_page_after_px_block(self):
+        priced = {'url': self.URL, 'title': 'Cocolab Cocofloss', 'price': '$9.99',
+                  'price_value': '9.99', 'price_status': 'verified', 'verification_state': 'merchant'}
+        with patch.object(wr, '_fetch_target_page', side_effect=urllib.error.HTTPError(
+                self.URL, 435, 'Unknown Error', {}, None)), \
+                patch.object(wr, '_fetch_target_seo_page', return_value=priced), \
+                patch.object(wr, '_fetch_generic_page', side_effect=AssertionError('generic should not run')):
+            result = wr._fetch_product_page_uncached(self.URL, 'www.target.com', '60646')
+        self.assertEqual(result['price_value'], '9.99')
+
+
+class EtsyListingApiTests(unittest.TestCase):
+    URL = 'https://www.etsy.com/listing/1045125380/crackling-wooden-candle-wicks-10-pcs'
+    VARIANT_URL = ('https://www.etsy.com/listing/4447478613/hand-carved-mountain-incense-box-with'
+                   '?variation0=6242127337')
+
+    @staticmethod
+    def listing(**overrides):
+        payload = {
+            'listing_id': 1045125380, 'title': 'Crackling Wooden Candle Wicks (10 pcs) + Metal Stand',
+            'state': 'active', 'is_active': True, 'is_available': True, 'is_sold_out': False,
+            'currency_code': 'USD', 'price': '0.20', 'price_usd': 20, 'display_price_usd': 20,
+            'shop_name': 'WoodenCandleWick',
+            'money_price': {'amount': 20, 'divisor': 100, 'currency_code': 'USD'},
+        }
+        payload.update(overrides)
+        return payload
+
+    def test_listing_api_supplies_title_and_current_usd_price(self):
+        body = json.dumps(self.listing()).encode()
+        with patch.object(wr, '_open_public_url', return_value=(self.URL, body, 'utf-8')), \
+                patch.object(wr.option_research, 'bounded_sleep', return_value=None):
+            result = wr._fetch_etsy_page(self.URL)
+        self.assertEqual(result['title'], 'Crackling Wooden Candle Wicks (10 pcs) + Metal Stand')
+        self.assertEqual(result['price_value'], '0.20')
+        self.assertEqual(result['price_status'], 'verified')
+        self.assertEqual(result['source'], 'Etsy listing API')
+        self.assertEqual(result['brand'], 'WoodenCandleWick')
+        self.assertEqual(result['identifiers'], 'SKU:1045125380')
+
+    def test_promotional_display_price_is_applied_to_requested_variation(self):
+        listing = self.listing(listing_id=4447478613, title='Japandi Mountain Incense Box',
+                               price='138.00', price_usd=13800, display_price_usd=11040,
+                               money_price={'amount': 13800, 'divisor': 100, 'currency_code': 'USD'})
+        variations = [{'name': 'Style / Wood Type', 'values': [
+            {'listing_variation_id': 6242127337, 'value': 'Black Walnut',
+             'price': {'amount': 13800, 'divisor': 100, 'currency_code': 'USD'}},
+        ]}]
+
+        def fake_open(url, **kwargs):
+            payload = variations if '/variations' in url else listing
+            return url, json.dumps(payload).encode(), 'utf-8'
+
+        with patch.object(wr, '_open_public_url', side_effect=fake_open), \
+                patch.object(wr.option_research, 'bounded_sleep', return_value=None):
+            result = wr._fetch_etsy_page(self.VARIANT_URL)
+        self.assertEqual(result['price_value'], '110.40')
+        self.assertEqual(result['price_status'], 'verified')
+
+    def test_variation_api_failure_falls_back_to_listing_price_and_bad_json_rejected(self):
+        listing = self.listing(listing_id=4447478613, title='Japandi Mountain Incense Box',
+                               price='138.00', price_usd=13800, display_price_usd=11040,
+                               money_price={'amount': 13800, 'divisor': 100, 'currency_code': 'USD'})
+
+        def fake_open(url, **kwargs):
+            if '/variations' in url:
+                return url, b'malformed', 'utf-8'
+            return url, json.dumps(listing).encode(), 'utf-8'
+
+        with patch.object(wr, '_open_public_url', side_effect=fake_open), \
+                patch.object(wr.option_research, 'bounded_sleep', return_value=None):
+            result = wr._fetch_etsy_page(self.VARIANT_URL)
+        self.assertEqual(result['price_value'], '110.40')
+        with patch.object(wr, '_open_public_url', return_value=(self.URL, b'not json', 'utf-8')), \
+                patch.object(wr.option_research, 'bounded_sleep', return_value=None):
+            with self.assertRaises(ValueError):
+                wr._fetch_etsy_page(self.URL)
+
+    def test_unavailable_listing_is_labeled_and_mismatched_listing_rejected(self):
+        sold_out = self.listing(is_sold_out=True, is_available=False)
+        with patch.object(wr, '_open_public_url',
+                          return_value=(self.URL, json.dumps(sold_out).encode(), 'utf-8')), \
+                patch.object(wr.option_research, 'bounded_sleep', return_value=None):
+            result = wr._fetch_etsy_page(self.URL)
+        self.assertEqual(result['availability'], 'Out of stock (Etsy listing data)')
+        wrong = self.listing(listing_id=999)
+        with patch.object(wr, '_open_public_url',
+                          return_value=(self.URL, json.dumps(wrong).encode(), 'utf-8')), \
+                patch.object(wr.option_research, 'bounded_sleep', return_value=None):
+            with self.assertRaises(ValueError):
+                wr._fetch_etsy_page(self.URL)
+
+    def test_etsy_dispatch_uses_listing_api_without_html_fetch(self):
+        priced = {'url': self.URL, 'title': 'Crackling Wooden Candle Wicks', 'price': '$0.20',
+                  'price_value': '0.20', 'price_status': 'verified', 'verification_state': 'merchant'}
+        with patch.object(wr, '_fetch_etsy_page', return_value=priced), \
+                patch.object(wr, '_fetch_generic_page', side_effect=AssertionError('HTML route should not run')):
+            result = wr._fetch_product_page_uncached(self.URL, 'www.etsy.com', '')
+        self.assertEqual(result['price_value'], '0.20')
+
+
+class VariantVisiblePriceTests(unittest.TestCase):
+    URL = 'https://www.pelican.com/us/en/product/cases/air/1535?sku=015350-0002-RBL'
+
+    @staticmethod
+    def document(sections, jsonld_price='269.95'):
+        payload = {'@context': 'https://schema.org', '@type': 'Product', 'name': '1535 Air Carry-On Case',
+                   'url': 'https://www.pelican.com/us/en/product/cases/air/1535',
+                   'offers': {'@type': 'Offer', 'price': jsonld_price, 'priceCurrency': 'USD',
+                              'availability': 'https://schema.org/InStock'}}
+        return ('<html><head><title>1535 Air Carry-On Case</title>'
+                '<script type="application/ld+json">' + json.dumps(payload) + '</script></head>'
+                '<body>' + sections + '</body></html>')
+
+    def test_selected_sku_section_price_overrides_generic_jsonld(self):
+        sections = ('<section id="cart-api-product-add-to-cart" aria-label="015350-0002-RBL" '
+                    'data-sku="015350-0002-RBL" data-colorname="Reef Blue">'
+                    '<span class="compare-at-price">$399.99</span>'
+                    '<span class="product-price h4 mb-0"> $314.95</span>'
+                    '<span class="shop-pay-installments">4 interest-free installments of $78.74</span>'
+                    '</section>')
+        with patch.object(wr, '_open_document', return_value=(self.URL, self.document(sections))):
+            page = wr._fetch_generic_page(self.URL)
+        self.assertEqual(page['price_value'], '314.95')
+        self.assertEqual(page['price_status'], 'verified')
+        self.assertEqual(page['source'], 'Merchant variant product price')
+
+    def test_other_variant_section_price_is_never_borrowed(self):
+        sections = ('<section data-sku="015350-0002-110"><span class="product-price">$999.99</span></section>'
+                    '<section data-sku="015350-0002-RBL"><span class="product-price">$314.95</span></section>')
+        with patch.object(wr, '_open_document', return_value=(self.URL, self.document(sections))):
+            page = wr._fetch_generic_page(self.URL)
+        self.assertEqual(page['price_value'], '314.95')
+        extracted = wr._extract_variant_price(self.document('<section data-sku="OTHER">'
+                                                             '<span class="product-price">$999.99</span></section>'),
+                                               self.URL)
+        self.assertEqual(extracted, {})
+
+    def test_strikethrough_only_and_unrequested_variant_are_ignored(self):
+        strikethrough = ('<section data-sku="015350-0002-RBL">'
+                         '<span class="old-price">$314.95</span></section>')
+        document = self.document(strikethrough)
+        self.assertEqual(wr._extract_variant_price(document, self.URL), {})
+        base_url = self.URL.split('?')[0]
+        self.assertEqual(wr._extract_variant_price(document, base_url), {})
+
+    def test_conflicting_prices_for_same_sku_are_not_guessed(self):
+        sections = ('<section data-sku="015350-0002-RBL"><span class="product-price">$314.95</span></section>'
+                    '<section data-sku="015350-0002-RBL"><span class="product-price">$299.00</span></section>')
+        self.assertEqual(wr._extract_variant_price(self.document(sections), self.URL), {})
+        with patch.object(wr, '_open_document', return_value=(self.URL, self.document(sections))):
+            page = wr._fetch_generic_page(self.URL)
+        self.assertEqual(page['price_value'], '')
+        self.assertNotEqual(page['price_status'], 'verified')
+
+    def test_variant_selector_without_matching_marker_keeps_structured_rejection(self):
+        document = self.document('', jsonld_price='')
+        with patch.object(wr, '_open_document', return_value=(self.URL, document)):
+            page = wr._fetch_generic_page(self.URL)
+        self.assertNotEqual(page['price_status'], 'verified')
+        self.assertEqual(page['price_value'], '')
 
 
 if __name__ == '__main__':
