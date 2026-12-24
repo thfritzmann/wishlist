@@ -241,16 +241,19 @@ def notify_research_complete(
     sections: int,
     warnings: int,
     provider: str,
+    joplin_status: str = "",
 ) -> None:
-    send_message(
-        token,
-        chat_id,
-        "Wishlist research finished\n"
-        f"Provider: {provider}\n"
-        f"Products: {product_count}\n"
-        f"Sections: {sections}\n"
+    lines = [
+        "Wishlist research finished",
+        f"Provider: {provider}",
+        f"Products: {product_count}",
+        f"Sections: {sections}",
         f"Validation notes: {warnings}",
-    )
+    ]
+    status = str(joplin_status or "").strip()
+    if status:
+        lines.append(f"Joplin: {status}")
+    send_message(token, chat_id, "\n".join(lines))
 
 
 def notify_update_available(token: str, chat_id: str, version: str) -> None:

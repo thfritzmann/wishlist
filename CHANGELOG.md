@@ -4,12 +4,20 @@ This is the active version-history document for Wishlist Researcher. It records
 each released version, the user-visible changes, and the research pipeline used
 by that version.
 
-- Current version: **2.6.5**
+- Current version: **2.6.6**
 - Current pipeline: [research_pipeline.md](research_pipeline.md)
 - Pipeline snapshots: [docs/pipelines](docs/pipelines)
 - Improvement recommendations: [RECOMMENDATIONS.md](RECOMMENDATIONS.md)
 
 ## Version history
+
+### v2.6.6 — 2026-12-24
+
+- Completed research now publishes the wishlist to Joplin automatically when Joplin is configured, with a new **Automatically publish the wishlist to Joplin when research completes** toggle on the Joplin tab (on by default). Notes keep the existing version-increment behavior, and a publish that is requested while another Joplin publish is running is queued instead of dropped.
+- The Telegram completion notification is sent after the automatic Joplin publish finishes and now includes the Joplin result (published note title and notebook, skipped reason, or failure detail). Automatic publish failures are reported in the status bar, Console and Telegram instead of blocking with a dialog.
+- Regression suite expanded to 606 tests, including automatic Joplin publish, queueing, failure/skip handling, toggle persistence and the Telegram message content.
+
+**Pipeline snapshot:** [docs/pipelines/v2.6.6.md](docs/pipelines/v2.6.6.md)
 
 ### v2.6.5 — 2026-12-24
 

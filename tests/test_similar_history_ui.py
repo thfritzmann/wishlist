@@ -745,6 +745,142 @@ class SimilarHistoryUITests(unittest.TestCase):
         fake = object.__new__(app.WishlistApp)
         self.assertEqual(fake._theme(), app.theme_palette(False))
 
+    def _research_done(self, output):
+        self.ui._handle_queue_event(("research_done", output, [], "markdown", app.MODE_LOCAL))
+
+    def test_completed_research_auto_publishes_to_joplin_and_notifies(self):
+        DeferredThread.jobs.clear()
+        self.ui.joplin_token_var.set("token")
+        output = "- [Widget](https://example.com/p/1) — $10.00 delivered\n"
+        published = {"id": "note1", "title": "wishlist v1"}
+        notebook = {"id": "nb1", "title": "02 notes"}
+
+        def fake_publish(base_url, token, target, base_name, body, versions):
+            versions[base_name] = 1
+            return published, "wishlist v1", notebook
+
+        with patch.object(app, "publish_markdown_to_joplin", side_effect=fake_publish) as publish, \
+             patch.object(app, "record_history", return_value={"points": 0}), \
+             patch.object(self.ui, "refresh_history"), \
+             patch.object(self.ui, "_notify_research_complete") as notify:
+            self._research_done(output)
+            self.assertTrue(self.ui.joplin_publishing)
+            self.assertEqual(self.ui.status_var.get(), "Research complete · publishing wishlist to Joplin…")
+            self.assertEqual(len(DeferredThread.jobs), 1)
+            notify.assert_not_called()
+            self.assertIn("Publishing completed wishlist to Joplin", self.ui.console_lines[-1])
+            DeferredThread.jobs.pop()()
+            publish.assert_called_once()
+            args = publish.call_args.args
+            self.assertEqual(args[:4], ("http://127.0.0.1:41184", "token", "02 notes", "wishlist"))
+            self.assertEqual(args[4], output.strip())
+            event = self.ui.bus.get_nowait()
+            self.assertEqual(event[0], "joplin_published")
+            self.ui._handle_queue_event(event)
+        self.assertFalse(self.ui.joplin_publishing)
+        self.assertEqual(self.ui.joplin_versions, {"wishlist": 1})
+        self.assertIn("published 'wishlist v1' to Joplin", self.ui.status_var.get())
+        self.assertIn("Auto-published 'wishlist v1' to 02 notes.", self.ui.console_lines[-1])
+        notify.assert_called_once()
+        self.assertEqual(notify.call_args.kwargs["joplin_status"], "Published 'wishlist v1' to 02 notes")
+        self.assertEqual(self.ui.joplin_status_var.get(), "Published 'wishlist v1' to 02 notes.")
+
+    def test_auto_publish_failure_notifies_without_modal_error(self):
+        DeferredThread.jobs.clear()
+        self.ui.joplin_token_var.set("token")
+        output = "- [Widget](https://example.com/p/1) — $10.00 delivered\n"
+        with patch.object(app, "publish_markdown_to_joplin", side_effect=RuntimeError("Joplin returned HTTP 500: boom")), \
+             patch.object(app, "record_history", return_value={"points": 0}), \
+             patch.object(self.ui, "refresh_history"), \
+             patch.object(self.ui, "_notify_research_complete") as notify, \
+             patch.object(app.messagebox, "showerror") as showerror:
+            self._research_done(output)
+            DeferredThread.jobs.pop()()
+            event = self.ui.bus.get_nowait()
+            self.assertEqual(event[0], "joplin_error")
+            self.ui._handle_queue_event(event)
+            showerror.assert_not_called()
+        self.assertFalse(self.ui.joplin_publishing)
+        self.assertIn("auto-publish failed", self.ui.status_var.get())
+        self.assertIn("Auto-publish failed: Joplin returned HTTP 500: boom", self.ui.console_lines[-1])
+        notify.assert_called_once()
+        self.assertEqual(notify.call_args.kwargs["joplin_status"], "Publish failed: Joplin returned HTTP 500: boom")
+
+    def test_auto_publish_skipped_when_joplin_is_not_configured(self):
+        DeferredThread.jobs.clear()
+        self.ui.joplin_token_var.set("")
+        output = "- [Widget](https://example.com/p/1) — $10.00 delivered\n"
+        with patch.object(app, "publish_markdown_to_joplin") as publish, \
+             patch.object(app, "record_history", return_value={"points": 0}), \
+             patch.object(self.ui, "refresh_history"), \
+             patch.object(self.ui, "_notify_research_complete") as notify:
+            self._research_done(output)
+        publish.assert_not_called()
+        self.assertEqual(DeferredThread.jobs, [])
+        notify.assert_called_once()
+        self.assertIn("missing API token", notify.call_args.kwargs["joplin_status"])
+        self.assertIn("Auto-publish skipped: missing API token.", self.ui.console_lines[-1])
+
+    def test_auto_publish_respects_toggle_and_empty_output(self):
+        DeferredThread.jobs.clear()
+        output = "- [Widget](https://example.com/p/1) — $10.00 delivered\n"
+        with patch.object(app, "publish_markdown_to_joplin") as publish, \
+             patch.object(app, "record_history", return_value={"points": 0}), \
+             patch.object(self.ui, "refresh_history"), \
+             patch.object(self.ui, "_notify_research_complete") as notify:
+            self.ui.joplin_token_var.set("token")
+            self.ui.joplin_auto_publish_var.set(False)
+            self._research_done(output)
+            publish.assert_not_called()
+            self.assertEqual(notify.call_args.kwargs["joplin_status"], "Not published — auto-publish is turned off")
+            self.ui.joplin_auto_publish_var.set(True)
+            notify.reset_mock()
+            self._research_done("") 
+            publish.assert_not_called()
+            self.assertEqual(notify.call_args.kwargs["joplin_status"], "Not published — output was empty")
+        self.assertEqual(DeferredThread.jobs, [])
+
+    def test_auto_publish_queues_while_another_joplin_publish_is_running(self):
+        DeferredThread.jobs.clear()
+        self.ui.joplin_token_var.set("token")
+        self.ui.joplin_publishing = True
+        output = "- [Widget](https://example.com/p/1) — $10.00 delivered\n"
+        with patch.object(app, "record_history", return_value={"points": 0}), \
+             patch.object(self.ui, "refresh_history"), \
+             patch.object(self.ui, "_notify_research_complete") as notify:
+            self._research_done(output)
+            self.assertEqual(len(self.ui._pending_auto_publish), 1)
+            self.assertEqual(DeferredThread.jobs, [])
+            notify.assert_not_called()
+            self.ui._handle_queue_event(("joplin_published", {"id": "manual"}, "manual v1", {"title": "02 notes"}, {}))
+            self.assertEqual(len(self.ui._pending_auto_publish), 0)
+            self.assertTrue(self.ui.joplin_publishing)
+            self.assertEqual(len(DeferredThread.jobs), 1)
+            self.assertIn("queued until the current Joplin publish finishes", self.ui.console_lines[-2])
+            DeferredThread.jobs.clear()
+            self.ui.joplin_publishing = False
+
+    def test_auto_publish_toggle_persists_in_settings(self):
+        self.ui.joplin_auto_publish_var.set(False)
+        self.ui._save_preferences()
+        self.assertEqual(self.ui.settings["joplin_auto_publish"], False)
+        self.assertEqual(self.save.call_args[0][0]["joplin_auto_publish"], False)
+
+    def test_telegram_research_notification_includes_joplin_status(self):
+        with patch.object(app.notifications, "send_message") as send:
+            app.notifications.notify_research_complete(
+                "tok", "chat", product_count=2, sections=1, warnings=0,
+                provider="Local model", joplin_status="Published 'wishlist v2' to 02 notes",
+            )
+        text = send.call_args.args[2]
+        self.assertIn("Wishlist research finished", text)
+        self.assertIn("Joplin: Published 'wishlist v2' to 02 notes", text)
+        with patch.object(app.notifications, "send_message") as send:
+            app.notifications.notify_research_complete(
+                "tok", "chat", product_count=2, sections=1, warnings=0, provider="Local model",
+            )
+        self.assertNotIn("Joplin:", send.call_args.args[2])
+
 
 if __name__ == "__main__":
     unittest.main()

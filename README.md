@@ -18,6 +18,7 @@ Wishlist Researcher is a desktop app for Windows and Linux with an optional [iPh
 - Includes a **Console** tab that continuously updates with current site-search and History activity, a timestamped event log, and a Schedule row showing when the next idle site search will run. Catalog requests are paced and back off automatically when the provider rate-limits, so site discovery and new-source checks keep making progress.
 - Keeps the Research tab usable on small and remote-desktop resolutions: the tab scrolls vertically, Research settings can be collapsed, Export and Publish stay visible on the primary action row, and the window re-fits itself on-screen when the display resolution changes.
 - Offers a **Dark mode** toggle in the header that restyles every tab, text editor, Console, History and the price chart, and remembers the choice between sessions.
+- Publishes each completed wishlist to Joplin automatically when Joplin is configured, then sends a Telegram completion alert that includes the Joplin note result.
 - Shows real research and History progress, including unavailable attempts, without inventing progress percentages during model waits.
 - Keeps the existing item-price, tax, shipping, delivered-total and section-total format. Each source product can have up to ten similar offers; pack prices are compared as quoted, without inventing per-unit prices.
 - Sorts products within each section from the cheapest verified delivered total to the most expensive.

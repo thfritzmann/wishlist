@@ -48,7 +48,7 @@ from web_research import (
 
 
 APP_NAME = "Wishlist Researcher"
-APP_VERSION = "2.6.5"
+APP_VERSION = "2.6.6"
 ACCENT = "#176cba"
 LIGHT_THEME = {
     "canvas": "#f0f4f8",
@@ -4326,6 +4326,10 @@ class WishlistApp:
         )
         saved_versions = self.settings.get("joplin_versions", {})
         self.joplin_versions = saved_versions if isinstance(saved_versions, dict) else {}
+        self.joplin_auto_publish_var = tk.BooleanVar(
+            value=bool(self.settings.get("joplin_auto_publish", True))
+        )
+        self._pending_auto_publish: list[dict] = []
         self.joplin_publishing = False
         self.joplin_testing = False
         self.joplin_tree_loaded = False
@@ -4837,7 +4841,7 @@ class WishlistApp:
     def _build_joplin_tab(self) -> None:
         ttk.Label(
             self.joplin_tab,
-            text="Publish the current Markdown output to Joplin Desktop. Each publish creates a new versioned note; duplicate titles get a timestamp.",
+            text="Publish the current Markdown output to Joplin Desktop. Completed research is published automatically when auto-publish is on. Each publish creates a new versioned note; duplicate titles get a timestamp.",
         ).pack(anchor="w", pady=(0, 8))
         card = ttk.LabelFrame(self.joplin_tab, text="Joplin Desktop connection", padding=10)
         card.pack(fill="x")
@@ -4853,6 +4857,13 @@ class WishlistApp:
         add_row("Joplin URL", self.joplin_url_var)
         add_row("API token (saved locally)", self.joplin_token_var, show="•")
         add_row("Target notebook", self.joplin_notebook_var)
+        self.joplin_auto_publish_check = ttk.Checkbutton(
+            card,
+            text="Automatically publish the wishlist to Joplin when research completes",
+            variable=self.joplin_auto_publish_var,
+            command=self._on_joplin_auto_publish_toggle,
+        )
+        self.joplin_auto_publish_check.pack(anchor="w", pady=(0, 6))
 
         controls = ttk.Frame(card)
         controls.pack(fill="x", pady=(4, 0))
@@ -5696,6 +5707,125 @@ class WishlistApp:
 
         threading.Thread(target=worker, daemon=True).start()
 
+    def _on_joplin_auto_publish_toggle(self) -> None:
+        enabled = bool(self.joplin_auto_publish_var.get())
+        self.settings["joplin_auto_publish"] = enabled
+        try:
+            save_settings(self.settings)
+        except OSError as exc:
+            self.status_var.set(f"Could not save settings: {exc}")
+            return
+        self.status_var.set(f"Joplin auto-publish {'enabled' if enabled else 'disabled'}.")
+
+    def _joplin_setting(self, name: str) -> str:
+        var = getattr(self, name, None)
+        if var is None:
+            return ""
+        try:
+            return str(var.get() or "").strip()
+        except Exception:
+            return ""
+
+    def _start_auto_publish(self, context: dict) -> None:
+        self.joplin_publishing = True
+        try:
+            self.joplin_publish_button.configure(state="disabled")
+            self.joplin_tab_publish_button.configure(state="disabled")
+        except Exception:
+            pass
+        try:
+            self.joplin_status_var.set("Publishing wishlist to Joplin…")
+        except Exception:
+            pass
+        self.status_var.set("Research complete · publishing wishlist to Joplin…")
+        self._append_console("Joplin", f"Publishing completed wishlist to Joplin notebook '{context['notebook']}'…")
+        versions = dict(getattr(self, "joplin_versions", {}) or {})
+        base_url = context["base_url"]
+        token = context["token"]
+        notebook = context["notebook"]
+        base_name = context["base_name"]
+        output = context["output"]
+        notify_context = {
+            "output": output,
+            "warnings": list(context.get("warnings") or []),
+            "provider": context.get("provider", ""),
+        }
+
+        def worker() -> None:
+            try:
+                note, title, notebook_item = publish_markdown_to_joplin(
+                    base_url,
+                    token,
+                    notebook,
+                    base_name,
+                    output,
+                    versions,
+                )
+                self.bus.put(("joplin_published", note, title, notebook_item, versions, notify_context))
+            except Exception as exc:
+                self.bus.put(("joplin_error", str(exc), notify_context))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _drain_pending_auto_publish(self) -> None:
+        if getattr(self, "joplin_publishing", False):
+            return
+        pending = getattr(self, "_pending_auto_publish", None)
+        if not pending:
+            return
+        context = pending.pop(0)
+        self._start_auto_publish(context)
+
+    def _auto_publish_to_joplin(self, output: str, warnings: list[str], provider: str) -> bool:
+        """Publish a completed wishlist in the background; return True when started or queued."""
+        auto_var = getattr(self, "joplin_auto_publish_var", None)
+        try:
+            auto_enabled = True if auto_var is None else bool(auto_var.get())
+        except Exception:
+            auto_enabled = True
+        if not auto_enabled:
+            self._append_console("Joplin", "Auto-publish is turned off.")
+            self._notify_research_complete(output, warnings, provider, joplin_status="Not published — auto-publish is turned off")
+            return False
+        base_url = self._joplin_setting("joplin_url_var")
+        token = self._joplin_setting("joplin_token_var")
+        notebook = self._joplin_setting("joplin_notebook_var")
+        missing = [label for label, value in (("Joplin URL", base_url), ("API token", token), ("target notebook", notebook)) if not value]
+        if missing:
+            detail = ", ".join(missing)
+            self._append_console("Joplin", f"Auto-publish skipped: missing {detail}.")
+            self._notify_research_complete(
+                output, warnings, provider,
+                joplin_status=f"Not published — missing {detail}",
+            )
+            return False
+        clean_output = (output or "").strip()
+        if not clean_output:
+            self._append_console("Joplin", "Auto-publish skipped: the research output was empty.")
+            self._notify_research_complete(output, warnings, provider, joplin_status="Not published — output was empty")
+            return False
+        document_path = getattr(self, "document_path", None)
+        base_name = (getattr(document_path, "stem", "") or "wishlist") if document_path else "wishlist"
+        context = {
+            "base_url": base_url,
+            "token": token,
+            "notebook": notebook,
+            "base_name": base_name,
+            "output": clean_output,
+            "warnings": list(warnings or []),
+            "provider": provider,
+        }
+        if getattr(self, "joplin_publishing", False):
+            pending = getattr(self, "_pending_auto_publish", None)
+            if pending is None:
+                pending = []
+                self._pending_auto_publish = pending
+            pending.append(context)
+            self._append_console("Joplin", "Auto-publish queued until the current Joplin publish finishes.")
+            return True
+        self._start_auto_publish(context)
+        return True
+
     def publish_to_joplin(self) -> None:
         if self.joplin_publishing:
             return
@@ -5818,7 +5948,7 @@ class WishlistApp:
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _notify_research_complete(self, output: str, warnings: list[str], provider: str) -> None:
+    def _notify_research_complete(self, output: str, warnings: list[str], provider: str, joplin_status: str = "") -> None:
         if not self.telegram_notify_var.get():
             return
         token = self.telegram_token_var.get().strip() or notifications.load_secret(TELEGRAM_SECRET_NAME)
@@ -5837,6 +5967,7 @@ class WishlistApp:
                     sections=sections,
                     warnings=len(warnings),
                     provider=provider,
+                    joplin_status=joplin_status,
                 )
             except Exception:
                 # A failed notification must never break a finished run.
@@ -5861,6 +5992,7 @@ class WishlistApp:
             "joplin_notebook": self.joplin_notebook_var.get().strip(),
             "joplin_token": self.joplin_token_var.get().strip(),
             "joplin_versions": self.joplin_versions,
+            "joplin_auto_publish": bool(self.joplin_auto_publish_var.get()) if hasattr(self, "joplin_auto_publish_var") else self.settings.get("joplin_auto_publish", True),
             "telegram_chat_id": self.telegram_chat_var.get().strip(),
             "telegram_notify": bool(self.telegram_notify_var.get()),
             "telegram_daily_summary": bool(self.telegram_daily_summary_var.get()),
@@ -6270,15 +6402,16 @@ class WishlistApp:
             elif saved.get("error"):
                 self._append_console("History", "Research finished, but History could not be saved: " + str(saved["error"])[:300])
             self.refresh_history()
-            self._notify_research_complete(output, warnings, provider_label)
+            auto_publish_started = self._auto_publish_to_joplin(output, warnings, provider_label)
             options_summary = "Up to 10 verified similar offers per product; review any reported shortfall"
             if warnings:
-                if output_mode == "web_research":
-                    self.status_var.set("Public web research finished; no AI model was used. Verify source pages before using the leads.")
-                else:
-                    self.status_var.set(f"{provider_label} finished · review the notes below before export.")
+                if not auto_publish_started:
+                    if output_mode == "web_research":
+                        self.status_var.set("Public web research finished; no AI model was used. Verify source pages before using the leads.")
+                    else:
+                        self.status_var.set(f"{provider_label} finished · review the notes below before export.")
                 messagebox.showwarning("Review research output", "\n".join(warnings))
-            else:
+            elif not auto_publish_started:
                 if output_mode == "web_research":
                     self.status_var.set("Public web research finished · no AI model was used; review the leads.")
                 else:
@@ -6377,26 +6510,61 @@ class WishlistApp:
             self.joplin_status_var.set("Joplin tree failed to load.")
             messagebox.showerror("Joplin error", item[1])
         elif kind == "joplin_published":
-            _, note, title, notebook_item, versions = item
+            _, note, title, notebook_item, versions = item[:5]
+            auto_context = item[5] if len(item) > 5 and isinstance(item[5], dict) else None
             self.joplin_publishing = False
             self.joplin_versions = versions
-            self.joplin_publish_button.configure(state="normal")
-            self.joplin_tab_publish_button.configure(state="normal")
+            try:
+                self.joplin_publish_button.configure(state="normal")
+                self.joplin_tab_publish_button.configure(state="normal")
+            except Exception:
+                pass
             self._save_preferences()
             notebook_title = str(notebook_item.get("title", ""))
-            self.joplin_status_var.set(f"Published '{title}' to {notebook_title}.")
-            messagebox.showinfo(
-                "Published to Joplin",
-                f"Created note:\n{title}\n\nNotebook: {notebook_title}\nNote ID: {note.get('id', '')}",
-            )
+            joplin_status = f"Published '{title}' to {notebook_title}"
+            self.joplin_status_var.set(joplin_status + ".")
+            if auto_context:
+                self.status_var.set(f"Research complete · published '{title}' to Joplin ({notebook_title}).")
+                self._append_console("Joplin", f"Auto-published '{title}' to {notebook_title}.")
+                self._notify_research_complete(
+                    auto_context.get("output", ""),
+                    auto_context.get("warnings") or [],
+                    auto_context.get("provider", ""),
+                    joplin_status=joplin_status,
+                )
+            else:
+                messagebox.showinfo(
+                    "Published to Joplin",
+                    f"Created note:\n{title}\n\nNotebook: {notebook_title}\nNote ID: {note.get('id', '')}",
+                )
+            self._drain_pending_auto_publish()
         elif kind == "joplin_error":
+            detail = str(item[1])
+            auto_context = item[2] if len(item) > 2 and isinstance(item[2], dict) else None
+            was_publishing = bool(getattr(self, "joplin_publishing", False))
             self.joplin_testing = False
             self.joplin_publishing = False
-            self.joplin_test_button.configure(state="normal")
-            self.joplin_publish_button.configure(state="normal")
-            self.joplin_tab_publish_button.configure(state="normal")
+            try:
+                self.joplin_test_button.configure(state="normal")
+                self.joplin_publish_button.configure(state="normal")
+                self.joplin_tab_publish_button.configure(state="normal")
+            except Exception:
+                pass
             self.joplin_status_var.set("Joplin request failed.")
-            messagebox.showerror("Joplin error", item[1])
+            if auto_context:
+                short = " ".join(detail.split())[:200]
+                self.status_var.set(f"Research complete · Joplin auto-publish failed: {short}")
+                self._append_console("Joplin", f"Auto-publish failed: {short}")
+                self._notify_research_complete(
+                    auto_context.get("output", ""),
+                    auto_context.get("warnings") or [],
+                    auto_context.get("provider", ""),
+                    joplin_status=f"Publish failed: {short}",
+                )
+            else:
+                messagebox.showerror("Joplin error", detail)
+            if was_publishing:
+                self._drain_pending_auto_publish()
         elif kind == "error":
             self.research_running = False
             self.research_button.configure(state="normal")
