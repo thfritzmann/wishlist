@@ -48,7 +48,7 @@ from web_research import (
 
 
 APP_NAME = "Wishlist Researcher"
-APP_VERSION = "2.6.6"
+APP_VERSION = "2.6.7"
 ACCENT = "#176cba"
 LIGHT_THEME = {
     "canvas": "#f0f4f8",

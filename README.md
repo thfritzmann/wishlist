@@ -6,7 +6,7 @@ Wishlist Researcher is a desktop app for Windows and Linux with an optional [iPh
 
 - Accepts pasted URLs and Markdown, plain-text, or CSV lists of links. It uses nearby labels for names and infers a name from the product page when a link has no label. A separate entry is created for every in-scope URL.
 - Reads product pages with a real headless Chromium browser (Selenium), so JavaScript-rendered prices and stock are visible; plain HTTP requests are only a fallback.
-- Offers public web searches without an API key, with retailer-specific price and stock extraction for Target, Walmart, and Amazon plus structured page data for other retailers.
+- Offers public web searches without an API key, with retailer-specific price and stock extraction for Target, Walmart, Amazon, Etsy, and eBay plus structured page data for other retailers.
 - Searches for the exact product at other sellers and up to ten verified alternates per product across retailers and brands. Verified exact and similar offers are combined into one list sorted by estimated delivered cost; the original listing URL and its aliases are excluded. If no alternates are verified, nothing is printed beneath the product.
 - Exports the compact Joplin `wishlist v6` format: product-page titles, `$item price -> $delivered total delivered` (with estimated tax and shipping when exact amounts are unavailable, and `each` for quantities above one), a blank price after the dash when no USD price can be determined, and indented numbered `(&)` alternate rows that re-runs ignore as source products.
 - Sends optional Telegram notifications, with a **Send test notification** button. The bot can only message the allow-listed chat and never reads incoming messages.

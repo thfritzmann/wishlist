@@ -4,12 +4,20 @@ This is the active version-history document for Wishlist Researcher. It records
 each released version, the user-visible changes, and the research pipeline used
 by that version.
 
-- Current version: **2.6.6**
+- Current version: **2.6.7**
 - Current pipeline: [research_pipeline.md](research_pipeline.md)
 - Pipeline snapshots: [docs/pipelines](docs/pipelines)
 - Improvement recommendations: [RECOMMENDATIONS.md](RECOMMENDATIONS.md)
 
 ## Version history
+
+### v2.6.7 — 2026-12-24
+
+- Fix eBay listings exporting without a price. eBay blocks ordinary direct and headless-browser requests with a bot wall, so the app now uses a dedicated eBay adapter: direct item page first, then the item page through Google Translate across rotating target languages (`es`, `fr`, `de`, `pt`), then eBay's own search results page filtered to the exact item ID, then the headless browser. Prices are read from the listing's JSON-LD Product/Offer first, then eBay's embedded BuyBox price model or primary `x-price-primary` buy-box block; shipping, related-item and recommended-product prices are ignored, mismatched item IDs and bot walls are rejected, and rejected/ambiguous structured offers are never rescued.
+- Fix missing prices persisting on reruns: page results with a verified price remain cached for 10 minutes, but failed or unpriced lookups now expire after 5 seconds instead of 10 minutes, so a transient bot wall, proxy throttle or timeout no longer poisons later stages of the same research run or an immediate rerun. Transient HTTP 408/425/429/5xx responses are retried with bounded backoff.
+- Live verification: the reported eBay listing (item 267823592825) now resolves to `$580.00 USD` from eBay's primary Product/Offer in ~2 seconds, with a synthetic buy-box-only page and an exact-ID search-page fallback also covered. Regression suite expanded to 617 tests.
+
+**Pipeline snapshot:** [docs/pipelines/v2.6.7.md](docs/pipelines/v2.6.7.md)
 
 ### v2.6.6 — 2026-12-24
 

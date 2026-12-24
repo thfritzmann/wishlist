@@ -497,5 +497,185 @@ class VariantVisiblePriceTests(unittest.TestCase):
         self.assertEqual(page['price_value'], '')
 
 
+class EbayPriceFallbackTests(unittest.TestCase):
+    URL = 'https://www.ebay.com/itm/267823592825'
+    TITLE = 'RØDE Stereo VideoMic X SVMX Stereo Camera Microphone Tested + Windscreens'
+
+    def ebay_document(self, body='', jsonld=None, title=None):
+        head = '<title>' + (title or (self.TITLE + ' | eBay')) + '</title>'
+        if jsonld is not None:
+            head += '<script type="application/ld+json">' + json.dumps(jsonld) + '</script>'
+        return '<html><head>' + head + '</head><body>' + body + '<!--' + ('x' * 20000) + '--></body></html>'
+
+    def jsonld_offer(self, price='580.0', condition='UsedCondition', availability='InStock', offers=None):
+        return {
+            '@context': 'https://schema.org', '@type': 'Product', 'name': self.TITLE,
+            'offers': offers if offers is not None else {
+                '@type': 'Offer', 'url': self.URL, 'price': price, 'priceCurrency': 'USD',
+                'itemCondition': 'https://schema.org/' + condition,
+                'availability': 'https://schema.org/' + availability,
+            },
+        }
+
+    def test_item_id_and_proxy_language_helpers(self):
+        self.assertEqual(wr._ebay_item_id(self.URL), '267823592825')
+        self.assertEqual(wr._ebay_item_id('https://www.ebay.com/itm/rode-mic/267823592825?hash=x'), '267823592825')
+        self.assertEqual(wr._ebay_item_id('https://www.amazon.com/dp/B0G7KM4HGF'), '')
+        self.assertIn('_x_tr_tl=de', wr._translate_proxy_url(self.URL, 'de'))
+        self.assertIn('_x_tr_tl=es', wr._translate_proxy_url(self.URL))
+
+    def test_jsonld_offer_supplies_price_title_and_condition(self):
+        page = wr._parse_ebay_document(self.URL, self.ebay_document(jsonld=self.jsonld_offer()), source='eBay test')
+        self.assertEqual(page['price_value'], '580.00')
+        self.assertEqual(page['currency'], 'USD')
+        self.assertEqual(page['price_status'], 'verified')
+        self.assertEqual(page['condition'], 'Used')
+        self.assertIn('VideoMic X', page['title'])
+        self.assertEqual(page['verification_state'], 'merchant')
+
+    def test_buybox_dom_used_when_jsonld_price_is_missing_and_other_prices_ignored(self):
+        body = (
+            '<div class="shipping">$52.07 shipping</div>'
+            '<div class="x-bin-price__content"><div class="x-price-primary" data-testid="x-price-primary">'
+            '<span data-testid="ux-textual-display" class="x-price-primary__price">'
+            '<span class="ux-textspans">US $580.00</span></span>'
+            '<span class="x-price-primary__orBestOffer"><span class="ux-textspans">or Best Offer</span></span>'
+            '</div></div>'
+            '<div class="related-items">$20.00 $624.89</div>'
+        )
+        page = wr._parse_ebay_document(self.URL, self.ebay_document(body=body), source='eBay test')
+        self.assertEqual(page['price_value'], '580.00')
+        self.assertEqual(page['price_status'], 'verified')
+        self.assertIn("buy-box price", page['price_reason'])
+
+    def test_embedded_buybox_model_used_when_dom_price_is_absent(self):
+        state = {
+            'BUY_BOX': {
+                '_type': 'BuyBoxModule',
+                'binModel': {
+                    'price': {
+                        '_type': 'TextualDisplayValue',
+                        'value': {'value': 580, 'currency': 'USD'},
+                        'textSpans': [{'_type': 'TextSpan', 'text': 'US $580.00'}],
+                    }
+                },
+            }
+        }
+        body = '<script>window.__state = ' + json.dumps(state) + ';</script><div>$20.00</div>'
+        page = wr._parse_ebay_document(self.URL, self.ebay_document(body=body), source='eBay test')
+        self.assertEqual(page['price_value'], '580.00')
+        self.assertEqual(page['price_status'], 'verified')
+
+    def test_rejected_structured_offer_is_not_rescued_by_buybox(self):
+        jsonld = self.jsonld_offer(offers={
+            '@type': 'AggregateOffer', 'lowPrice': '2', 'highPrice': '99', 'priceCurrency': 'USD'
+        })
+        body = '<div class="x-price-primary"><span class="ux-textspans">US $99.00</span></div>'
+        page = wr._parse_ebay_document(self.URL, self.ebay_document(body=body, jsonld=jsonld), source='eBay test')
+        self.assertEqual(page['price_status'], 'rejected')
+        self.assertEqual(page['price_value'], '')
+
+    def test_bot_wall_and_error_page_are_rejected(self):
+        for title in ('Pardon Our Interruption...', 'Error Page | eBay'):
+            with self.subTest(title=title), self.assertRaises(ValueError):
+                wr._parse_ebay_document(self.URL, self.ebay_document(title=title), source='eBay test')
+
+    def test_item_mismatch_is_detected(self):
+        self.assertTrue(wr._ebay_item_matches_document('267823592825', self.URL, ''))
+        self.assertTrue(wr._ebay_item_matches_document(
+            '267823592825', 'https://www-ebay-com.translate.goog/itm/267823592825?x=1', ''))
+        self.assertFalse(wr._ebay_item_matches_document(
+            '267823592825', 'https://www.ebay.com/itm/999999999999', '<link rel="canonical" href="https://www.ebay.com/itm/999999999999">'))
+
+    def test_search_page_fallback_reads_only_exact_item_card(self):
+        search_doc = (
+            '<html><head><title>267823592825 for sale | eBay</title></head><body>'
+            '<div class="s-card"><a href="https://www-ebay-com.translate.goog/itm/999999999999">img</a>'
+            '<span class="s-card__title">Unrelated Item</span><span class="s-card__price">$20.00</span></div>'
+            '<div class="s-card"><a href="https://www-ebay-com.translate.goog/itm/267823592825?_skw=x">img</a>'
+            '<span class="su-styled-text primary default s-card__title">' + self.TITLE + '</span>'
+            '<span class="su-styled-text secondary default">Pre-Owned</span>'
+            '<span class="su-styled-text primary bold large-1 s-card__price">$580.00</span></div>'
+            '</body></html>'
+        )
+        page = wr._parse_ebay_search_document(self.URL, search_doc, '267823592825')
+        self.assertEqual(page['price_value'], '580.00')
+        self.assertIn('VideoMic X', page['title'])
+        self.assertEqual(page['condition'], 'Used')
+        self.assertIn('search results', page['source'])
+        with self.assertRaises(ValueError):
+            wr._parse_ebay_search_document(self.URL, search_doc.replace('267823592825', '111111111111'), '267823592825')
+
+    def test_fetch_rotates_proxy_languages_until_price_is_found(self):
+        jsonld = self.jsonld_offer()
+        good_doc = self.ebay_document(body='<div class="x-price-primary">US $580.00</div>', jsonld=jsonld)
+        calls = []
+
+        def fake_open(url, **kwargs):
+            calls.append(url)
+            if 'translate.goog' not in url:
+                raise urllib.error.HTTPError(url, 403, 'Forbidden', None, None)
+            if '_x_tr_tl=es' in url:
+                raise urllib.error.HTTPError(url, 503, 'Service Unavailable', None, None)
+            return url, good_doc.encode('utf-8'), 'utf-8'
+
+        with patch.object(wr, '_open_public_url', side_effect=fake_open), \
+                patch.object(wr, '_throttle', return_value=None), \
+                patch.object(wr, '_browser_enabled', return_value=False):
+            result = wr._fetch_ebay_page(self.URL)
+        self.assertEqual(result['price_value'], '580.00')
+        self.assertEqual(result['price_status'], 'verified')
+        self.assertTrue(any('_x_tr_tl=es' in url for url in calls))
+        self.assertTrue(any('_x_tr_tl=fr' in url for url in calls))
+
+    def test_fetch_falls_back_to_exact_item_search_page(self):
+        search_doc = (
+            '<html><head><title>267823592825 for sale | eBay</title></head><body>'
+            '<div class="s-card"><a href="https://www-ebay-com.translate.goog/itm/267823592825">img</a>'
+            '<span class="s-card__title">' + self.TITLE + '</span>'
+            '<span class="s-card__price">$580.00</span></div>'
+            '<!--' + ('x' * 20000) + '--></body></html>'
+        )
+
+        def fake_open(url, **kwargs):
+            if '/sch/i.html' in url:
+                return url, search_doc.encode('utf-8'), 'utf-8'
+            if 'translate.goog' in url:
+                return url, self.ebay_document(title='Pardon Our Interruption...').encode('utf-8'), 'utf-8'
+            raise urllib.error.HTTPError(url, 403, 'Forbidden', None, None)
+
+        with patch.object(wr, '_open_public_url', side_effect=fake_open), \
+                patch.object(wr, '_throttle', return_value=None), \
+                patch.object(wr, '_browser_enabled', return_value=False):
+            result = wr._fetch_ebay_page(self.URL)
+        self.assertEqual(result['price_value'], '580.00')
+        self.assertIn('search results', result['source'])
+
+    def test_negative_cache_is_short_lived_but_verified_cache_is_reused(self):
+        key = (self.URL, '')
+        verified = {
+            'url': self.URL, 'title': self.TITLE, 'price': '$580.00', 'price_value': '580.00',
+            'price_status': 'verified', 'verification_state': 'merchant', 'currency': 'USD',
+        }
+        failed = {'url': self.URL, 'title': '', 'price': '', 'price_value': '',
+                  'price_status': 'unverified', 'verification_state': 'unknown', 'error': 'proxy blocked'}
+        self.assertEqual(wr._page_cache_seconds(verified), wr.PAGE_CACHE_SECONDS)
+        self.assertEqual(wr._page_cache_seconds(failed), wr.FAILED_PAGE_CACHE_SECONDS)
+        try:
+            with patch.object(wr, '_require_public_product_url', return_value=None), \
+                    patch.object(wr, '_PAGE_CACHE', {}), \
+                    patch.object(wr, '_fetch_product_page_uncached', return_value=dict(verified)) as fetch:
+                wr._PAGE_CACHE[key] = (__import__('time').monotonic() - 10, dict(failed))
+                result = wr.fetch_product_page(self.URL)
+                self.assertEqual(result['price_value'], '580.00')
+                fetch.assert_called_once()
+                wr._PAGE_CACHE[key] = (__import__('time').monotonic() - 10, dict(verified))
+                result = wr.fetch_product_page(self.URL)
+                self.assertEqual(result['price_value'], '580.00')
+                fetch.assert_called_once()
+        finally:
+            wr._PAGE_CACHE.clear()
+
+
 if __name__ == '__main__':
     unittest.main()

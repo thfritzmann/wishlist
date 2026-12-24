@@ -112,6 +112,10 @@ _TARGET_STORES: dict[str, str] = {}
 
 SEARCH_CACHE_SECONDS = 15 * 60
 PAGE_CACHE_SECONDS = 10 * 60
+# A failed or unpriced lookup may be transient (bot wall, proxy throttle), so it
+# must not poison retries or the next research run for the full cache window.
+FAILED_PAGE_CACHE_SECONDS = 5
+EBAY_TRANSLATE_LANGS = ("es", "fr", "de", "pt")
 
 
 
@@ -579,7 +583,7 @@ def _open_public_url(
                     return response.geturl(), b"", charset
                 return response.geturl(), response.read(limit), charset
         except urllib.error.HTTPError as exc:
-            if exc.code not in {429, 503} or attempt >= attempts - 1:
+            if exc.code not in {408, 425, 429, 500, 502, 503, 504} or attempt >= attempts - 1:
                 raise
             retry_after = (exc.headers.get("Retry-After") or "").strip() if exc.headers else ""
             try:
@@ -2572,20 +2576,21 @@ def _fetch_via_reader(url: str) -> dict[str, str]:
     return parsed
 
 
-def _translate_proxy_url(url: str) -> str:
+def _translate_proxy_url(url: str, target_lang: str = "es") -> str:
     parsed = urllib.parse.urlsplit(url)
     host = (parsed.hostname or "").lower()
     if not host or parsed.scheme not in {"http", "https"}:
         return ""
     proxy_host = host.replace(".", "-") + ".translate.goog"
     query = parsed.query
-    suffix = "_x_tr_sl=auto&_x_tr_tl=es&_x_tr_hl=en"
+    target = (target_lang or "es").strip().lower() or "es"
+    suffix = f"_x_tr_sl=auto&_x_tr_tl={target}&_x_tr_hl=en"
     return urllib.parse.urlunsplit(
         ("https", proxy_host, parsed.path or "/", f"{query}&{suffix}" if query else suffix, "")
     )
 
 
-def _fetch_via_translate_proxy(url: str) -> dict[str, str]:
+def _fetch_via_translate_proxy(url: str, target_lang: str = "es") -> dict[str, str]:
     """Last-resort public read of a merchant page through Google Translate.
 
     Used only after direct merchant routes fail (e.g. eBay returns its bot
@@ -2593,7 +2598,7 @@ def _fetch_via_translate_proxy(url: str) -> dict[str, str]:
     parsed and attributed to the original listing URL.
     """
     _require_public_product_url(url)
-    proxy_url = _translate_proxy_url(url)
+    proxy_url = _translate_proxy_url(url, target_lang)
     if not proxy_url:
         raise ValueError("No translation proxy URL is available for this listing.")
     final_url, body, charset = _open_public_url(
@@ -2768,6 +2773,324 @@ def _fetch_etsy_page(url: str) -> dict[str, str]:
     )
 
 
+def _ebay_item_id(url: str) -> str:
+    parsed = urllib.parse.urlsplit(url or "")
+    host = (parsed.hostname or "").lower()
+    if not _host_matches(host, "ebay.com"):
+        return ""
+    match = re.search(r"/itm/(?:[^/]+/)?(\d{9,})", urllib.parse.unquote(parsed.path or ""))
+    return match.group(1) if match else ""
+
+
+def _ebay_buybox_price(document: str) -> dict[str, str]:
+    """Read eBay's buy-box price from its embedded BuyBox model or visible block.
+
+    Only the primary listing price is used; shipping, strike-through, related
+    items and recommended products are outside the buy-box region and ignored.
+    """
+    if not document:
+        return {}
+
+    def make(raw_value: str, currency: str = "USD") -> dict[str, str]:
+        currency = (currency or "USD").strip().upper()
+        formatted = _format_price(raw_value, currency)
+        number = _price_number(raw_value)
+        if not formatted or number is None or number <= 0:
+            return {}
+        return {"price": formatted, "price_value": f"{number:.2f}", "currency": currency}
+
+    for anchor in ('"BUY_BOX"', '"binModel"'):
+        index = document.find(anchor)
+        if index < 0:
+            continue
+        region = document[index:index + 6000]
+        match = re.search(
+            r'"price"\s*:\s*\{.{0,1200}?"value"\s*:\s*\{\s*"value"\s*:\s*([\d,]+(?:\.\d+)?)\s*,\s*"currency"\s*:\s*"([A-Za-z]{3})"',
+            region,
+            re.S,
+        )
+        if match:
+            price = make(match.group(1), match.group(2))
+            if price:
+                return price
+    for marker in (
+        r'class=["\'][^"\']*\bx-price-primary\b[^"\']*["\']',
+        r'data-testid=["\']x-price-primary["\']',
+    ):
+        match = re.search(marker, document, re.IGNORECASE)
+        if not match:
+            continue
+        region = document[match.start():match.start() + 1600]
+        price_match = re.search(r'(?:US\s*)?\$\s*([\d,]+(?:\.\d{2})?)', _strip_tags(region))
+        if not price_match:
+            price_match = re.search(r'(?:US\s*)?\$\s*([\d,]+(?:\.\d{2})?)', region)
+        if price_match:
+            price = make(price_match.group(1), "USD")
+            if price:
+                return price
+    return {}
+
+
+def _parse_ebay_document(url: str, document: str, *, source: str) -> dict[str, str]:
+    """Parse an eBay item page, using its JSON-LD Product/Offer then buy-box price."""
+    if not (document or "").strip():
+        raise ValueError("eBay returned no HTML content.")
+    if _document_challenged(document, url):
+        raise ValueError("eBay served a bot challenge instead of the product page.")
+    parser = _ProductPageParser()
+    parser.feed(document)
+    parser.close()
+    meta = _extract_meta(parser)
+    raw_title = (meta.get("title") or parser.meta.get("twitter:title")
+                 or " ".join(" ".join(parser.title_parts).split()))
+    title = _clean_title(raw_title)
+    clean_h1 = _clean_title(" ".join(" ".join(parser.h1_parts).split()))
+    if clean_h1 and (not title or len(title) > 140):
+        title = clean_h1
+    if not title:
+        names = []
+        for root in parser.jsonld:
+            for node in _walk_dicts(root):
+                if "product" in _schema_types(node.get("@type")):
+                    candidate = _clean_title(node.get("name") or "")
+                    if candidate:
+                        names.append(candidate)
+        names = list(dict.fromkeys(names))
+        if len(names) == 1:
+            title = names[0]
+    primary = _select_primary_product(parser, title, url, requested_url=url)
+    data = _extract_jsonld(parser, title, url, primary_product=primary, requested_url=url)
+    if not title:
+        title = _clean_title(data.get("title") or meta.get("og:title") or "")
+    if not title:
+        raise ValueError("eBay product title was not available.")
+    fallback_price: dict[str, str] = {}
+    if not data.get("price") and data.get("price_status") == "unverified":
+        fallback_price = _ebay_buybox_price(document)
+    value = data.get("price", "") or fallback_price.get("price", "")
+    availability = data.get("availability", "") or meta.get("availability", "")
+    if not availability:
+        # Only the buy-box region describes this listing; the rest of the page
+        # can contain "out of stock" markers for recommended/related items.
+        marker = re.search(
+            r'class=["\'][^"\']*\bx-price-primary\b[^"\']*["\']|data-testid=["\']x-price-primary["\']',
+            document, re.IGNORECASE,
+        )
+        region = document[marker.start():marker.start() + 2500].lower() if marker else ""
+        if any(text in region for text in ("this listing sold", "listing ended", "out of stock")):
+            availability = "Out of stock (page data)"
+        elif any(text in region for text in ("add to cart", "buy it now", "place bid", "make offer")):
+            availability = "In stock (page data)"
+    return _page_result(
+        url=url,
+        title=title,
+        price=value,
+        price_value=data.get("price_value", "") or fallback_price.get("price_value", ""),
+        currency=data.get("currency", "") or fallback_price.get("currency", ""),
+        availability=availability,
+        condition=data.get("condition", ""),
+        identifiers=_extract_identifiers("", primary),
+        source=source,
+        price_status=(data.get("price_status", "unverified") if data.get("price")
+                      else "verified" if fallback_price else data.get("price_status", "unverified")),
+        price_reason=(data.get("price_reason", "") if data.get("price")
+                      else "Matched eBay's buy-box price for the requested listing." if fallback_price
+                      else data.get("price_reason", "")),
+        verification_state="merchant" if value else "unknown",
+        **_primary_product_fields(primary),
+    )
+
+
+def _ebay_item_matches_document(item_id: str, final_url: str, document: str) -> bool:
+    if item_id in (final_url or ""):
+        return True
+    for pattern in (
+        r'<link[^>]+rel=["\']canonical["\'][^>]+href=["\']([^"\']+)["\']',
+        r'<meta[^>]+property=["\']og:url["\'][^>]+content=["\']([^"\']+)["\']',
+    ):
+        match = re.search(pattern, document or "", re.IGNORECASE)
+        if match and "/itm/" in match.group(1):
+            return item_id in match.group(1)
+    return f"/itm/{item_id}" in (document or "") or f"%2Fitm%2F{item_id}" in (document or "")
+
+
+def _parse_ebay_search_document(url: str, document: str, item_id: str) -> dict[str, str]:
+    """Fallback: read the exact item card from eBay's own search results page."""
+    if not (document or "").strip():
+        raise ValueError("eBay search returned no HTML content.")
+    if _document_challenged(document, url):
+        raise ValueError("eBay search served a bot challenge.")
+    for link in re.finditer(r'/itm/(?:[^/"\'?]+/)?' + re.escape(item_id) + r'(?!\d)', document):
+        window = document[link.start():link.start() + 14000]
+        next_other = re.search(r'/itm/(?:[^/"\'?]+/)?(?!' + re.escape(item_id) + r')\d{9,}', window[12:])
+        if next_other:
+            window = window[:next_other.start() + 12]
+        price_block = re.search(
+            r'class=["\'][^"\']*\b(?:s-card__price|s-item__price)\b[^"\']*["\'][^>]*>',
+            window, re.IGNORECASE,
+        )
+        if not price_block:
+            continue
+        price_text = _strip_tags(window[price_block.end():price_block.end() + 400])
+        price_match = re.search(r'(?:US\s*)?\$\s*([\d,]+\.\d{2})', price_text)
+        if not price_match:
+            continue
+        value = price_match.group(1).replace(",", "")
+        formatted = _format_price(value, "USD")
+        if not formatted:
+            continue
+        title_match = re.search(
+            r'class=["\'][^"\']*\b(?:s-card__title|s-item__title)\b[^"\']*["\'][^>]*>(.{0,500}?)</(?:span|div|h\d)>',
+            window, re.S | re.IGNORECASE,
+        )
+        title = _clean_title(_strip_tags(title_match.group(1))) if title_match else ""
+        if not title:
+            continue
+        condition = ""
+        lowered = _strip_tags(window).lower()
+        if "pre-owned" in lowered or "preowned" in lowered:
+            condition = "Used"
+        elif "refurbished" in lowered:
+            condition = "Refurbished"
+        elif "brand new" in lowered or "new (other)" in lowered:
+            condition = "New"
+        return _page_result(
+            url=url,
+            title=title,
+            price=formatted,
+            price_value=f"{_price_number(value):.2f}",
+            currency="USD",
+            condition=condition,
+            source="eBay search results page via Google Translate proxy",
+            price_status="verified",
+            price_reason="Matched the exact eBay item ID and its price on eBay's search results page.",
+            verification_state="merchant",
+        )
+    raise ValueError("eBay search results did not show the requested item ID with a price.")
+
+
+def _fetch_ebay_page(url: str) -> dict[str, str]:
+    """eBay adapter: direct page, rotating-language proxy, then exact-ID search.
+
+    eBay blocks ordinary direct and headless-browser requests from many IPs.
+    Its item page usually remains readable through Google Translate, and the
+    same listing's price is also visible on eBay's own search results page.
+    """
+    _require_public_product_url(url)
+    host = (urllib.parse.urlsplit(url).hostname or "").lower()
+    if not _host_matches(host, "ebay.com"):
+        raise ValueError("Not an eBay.com product URL.")
+    item_id = _ebay_item_id(url)
+    if not item_id:
+        raise ValueError("Could not find an eBay item ID in the URL.")
+    _throttle("ebay-page", 1.0)
+    errors: list[str] = []
+    best: dict[str, str] | None = None
+    started = time.monotonic()
+    route_budget = 30.0
+
+    def time_left(default: float) -> float:
+        return max(1.0, min(default, route_budget - (time.monotonic() - started)))
+
+    def has_budget() -> bool:
+        return time.monotonic() - started < route_budget
+
+    try:
+        final_url, body, charset = _open_public_url(
+            url, timeout=time_left(15.0), limit=4_000_000, headers=BROWSER_HEADERS, use_session=False
+        )
+        document = _decode(body, charset)
+        if not body or len(body) < 20_000:
+            raise ValueError("eBay returned an empty or bot-check page.")
+        if _document_challenged(document, final_url):
+            raise ValueError("eBay served a bot challenge instead of the product page.")
+        if not _ebay_item_matches_document(item_id, final_url, document):
+            raise ValueError("eBay redirected to a different listing.")
+        parsed = _parse_ebay_document(url, document, source="eBay product page")
+        if parsed.get("price"):
+            return parsed
+        best = parsed
+    except Exception as exc:
+        errors.append(f"direct: {exc}"[:180])
+
+    langs = EBAY_TRANSLATE_LANGS if not option_research.network_limited() else EBAY_TRANSLATE_LANGS[:1]
+    for lang in langs:
+        if not has_budget():
+            errors.append("proxy: time budget reached")
+            break
+        try:
+            proxy_url = _translate_proxy_url(url, lang)
+            if not proxy_url:
+                raise ValueError("No translation proxy URL is available for this eBay listing.")
+            _, body, charset = _open_public_url(
+                proxy_url, timeout=time_left(18.0), limit=4_000_000, headers=BROWSER_HEADERS
+            )
+            document = _decode(body, charset)
+            if not body or len(body) < 20_000:
+                raise ValueError("The proxy returned an empty page.")
+            if _document_challenged(document, proxy_url):
+                raise ValueError("The proxy returned a bot challenge instead of product content.")
+            if not _ebay_item_matches_document(item_id, proxy_url, document):
+                raise ValueError("The proxy page did not identify the requested listing.")
+            parsed = _parse_ebay_document(
+                url, document, source="eBay product page via Google Translate proxy"
+            )
+            if parsed.get("price"):
+                return parsed
+            best = best or parsed
+        except Exception as exc:
+            errors.append(f"proxy {lang}: {exc}"[:160])
+
+    for lang in langs[:2]:
+        if not has_budget():
+            break
+        try:
+            search_url = _translate_proxy_url(
+                f"https://www.ebay.com/sch/i.html?_nkw={urllib.parse.quote(item_id)}", lang
+            )
+            if not search_url:
+                raise ValueError("No translation proxy URL is available for the eBay search.")
+            _, body, charset = _open_public_url(
+                search_url, timeout=time_left(18.0), limit=3_500_000, headers=BROWSER_HEADERS
+            )
+            document = _decode(body, charset)
+            if not body or len(body) < 20_000:
+                raise ValueError("The search page returned an empty page.")
+            if _document_challenged(document, search_url):
+                raise ValueError("The search page served a bot challenge.")
+            parsed = _parse_ebay_search_document(url, document, item_id)
+            if parsed.get("price"):
+                return parsed
+        except Exception as exc:
+            errors.append(f"search {lang}: {exc}"[:160])
+
+    if _browser_enabled() and has_budget():
+        try:
+            page = _browser.fetch_html(url, timeout=option_research.remaining_timeout(time_left(18.0)))
+            document = str(page.get("html") or "")
+            candidate_url = str(page.get("url") or url)
+            if (len(document) >= 20_000 and not _document_challenged(document, candidate_url)
+                    and _ebay_item_matches_document(item_id, candidate_url, document)):
+                parsed = _parse_ebay_document(url, document, source="eBay product page")
+                if parsed.get("price"):
+                    return parsed
+                best = best or parsed
+        except Exception as exc:
+            errors.append(f"browser: {exc}"[:160])
+
+    if best is not None:
+        return best
+    detail = "; ".join(dict.fromkeys(errors))[:220]
+    raise ValueError(detail or "eBay did not return a product page.")
+
+
+def _page_cache_seconds(result: dict) -> int:
+    """Cache verified prices longer than failed/unpriced lookups."""
+    if result.get("price") and result.get("price_status") == "verified":
+        return PAGE_CACHE_SECONDS
+    return FAILED_PAGE_CACHE_SECONDS
+
+
 def _fetch_product_page_uncached(url: str, host: str, zipcode: str) -> dict[str, str]:
     """Try each adapter for this retailer and keep the richest answer."""
 
@@ -2794,6 +3117,8 @@ def _fetch_product_page_uncached(url: str, host: str, zipcode: str) -> dict[str,
         attempts = [lambda: _fetch_amazon_page(url), reader, lambda: _fetch_amazon_via_proxy(url)]
     elif _host_matches(host, "etsy.com"):
         attempts = [lambda: _fetch_etsy_page(url), generic, reader, proxy]
+    elif _host_matches(host, "ebay.com"):
+        attempts = [lambda: _fetch_ebay_page(url), generic, reader, proxy]
     else:
         attempts = [generic, reader, proxy]
 
@@ -2851,7 +3176,7 @@ def fetch_product_page(url: str, zipcode: str = "") -> dict[str, str]:
     key = (url, zipcode or "")
     with _PAGE_LOCK:
         cached = _PAGE_CACHE.get(key)
-        if cached and time.monotonic() - cached[0] < PAGE_CACHE_SECONDS:
+        if cached and time.monotonic() - cached[0] < _page_cache_seconds(cached[1]):
             return dict(cached[1])
 
     host = (urllib.parse.urlsplit(url).hostname or "").lower()
@@ -2865,7 +3190,7 @@ def fetch_product_page(url: str, zipcode: str = "") -> dict[str, str]:
         option_research.check_deadline()
         with _PAGE_LOCK:
             cached = _PAGE_CACHE.get(key)
-            if cached and time.monotonic() - cached[0] < PAGE_CACHE_SECONDS:
+            if cached and time.monotonic() - cached[0] < _page_cache_seconds(cached[1]):
                 return dict(cached[1])
         result = _fetch_product_page_uncached(url, host, zipcode)
         retryable_host = any(_host_matches(host, domain) for domain in (
