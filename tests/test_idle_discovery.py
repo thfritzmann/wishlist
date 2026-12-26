@@ -163,7 +163,7 @@ class IdleDiscoveryTests(unittest.TestCase):
         def check_sources(added, *, cancelled, progress, settings):
             source_calls.append((list(added), cancelled(), dict(settings)))
             progress({'stage': 'source_check', 'host': 'newshop.com', 'completed': 0, 'total': 1})
-            return {'sources_checked': 1, 'better_prices': 1, 'history_added': 1, 'alerts_sent': 1}
+            return {'sources_checked': 1, 'better_prices': 1, 'alternatives_added': 1, 'alerts_sent': 1}
         def discover(**kwargs):
             return {'status': 'completed', 'added': 1,
                     'added_sites': [{'host': 'newshop.com', 'categories': ['home']}]}
@@ -177,10 +177,10 @@ class IdleDiscoveryTests(unittest.TestCase):
         self.assertEqual(source_calls,
                          [([{'host': 'newshop.com', 'categories': ['home']}], False, snapshot)])
         self.assertIn('Checking new source newshop.com for better prices…', self.statuses)
-        self.assertIn('Added 1 screened shopping site(s). Found 1 better price(s) and updated History.',
+        self.assertIn('Added 1 screened shopping site(s). Found 1 better price(s) added to wishlist alternatives.',
                       self.statuses[-1])
         self.assertEqual(len(completed), 1)
-        self.assertEqual(completed[0]['source_checks']['history_added'], 1)
+        self.assertEqual(completed[0]['source_checks']['alternatives_added'], 1)
     def test_cancelled_discovery_skips_source_check_and_completion_callback(self):
         source_calls, completed = [], []
         def discover(**kwargs):

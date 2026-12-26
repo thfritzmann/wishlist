@@ -96,8 +96,14 @@ def record_run(
     run_id: str | None = None,
     path: Path | None = None,
 ) -> dict:
-    """Insert one run and its observations.  Returns a small summary dict."""
-    usable = [point for point in points if point.get("product_key")]
+    """Insert one run and its observations.  Returns a small summary dict.
+
+    History contains only wishlist (original) products. Alternate/similar rows
+    are intentionally dropped here; they are published to the cumulative
+    wishlist alternatives note instead.
+    """
+    usable = [point for point in points
+              if point.get("product_key") and (point.get("kind") or KIND_ORIGINAL) == KIND_ORIGINAL]
     if not usable:
         return {"run_id": "", "points": 0, "products": 0}
     run_id = run_id or uuid.uuid4().hex
@@ -280,6 +286,6 @@ def clear(path: Path | None = None) -> None:
         connection.execute("DELETE FROM runs")
         connection.execute("UPDATE watched_products SET removed=1,revision=revision+1")
         connection.execute("DELETE FROM tracking_events")
-        connection.execute("DELETE FROM tracking_state WHERE key LIKE 'best_offer:%'")
+        connection.execute("DELETE FROM tracking_state WHERE key LIKE 'best_offer:%' OR key='alternative_urls'")
         connection.execute("DELETE FROM source_check_progress")
         connection.commit()

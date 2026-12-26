@@ -24,12 +24,12 @@ MARKDOWN = """## Bathroom
 
 
 class HistoryPointTests(unittest.TestCase):
-    def test_extracts_original_and_option_points(self):
+    def test_extracts_only_wishlist_original_points(self):
         points = wa.history_points(MARKDOWN)
-        self.assertEqual([point["kind"] for point in points], ["original", "same", "alternative"])
+        self.assertEqual([point["kind"] for point in points], ["original"])
         self.assertEqual(points[0]["product_key"], "target.com:10000001")
         self.assertEqual(points[0]["delivered_total"], 17.03)
-        self.assertEqual(points[1]["vendor"], "walmart.com")
+        self.assertEqual(points[0]["vendor"], "target.com")
 
     def test_unpriced_original_is_retained_for_independent_tracking(self):
         points = wa.history_points("- [x](https://example.com/p/1)\n")
@@ -48,25 +48,54 @@ class PriceHistoryStoreTests(unittest.TestCase):
         ph.record_run(points, provider="local", path=self.tmp)
         ph.record_run(points, provider="local", path=self.tmp)
         rows = ph.products(path=self.tmp)
-        self.assertEqual(len(rows), 2)
-        original_key, exact_key = points[0]['product_key'], points[1]['product_key']
-        self.assertNotEqual(original_key, exact_key)
-        self.assertEqual(points[1]['url'], 'https://www.walmart.com/ip/100000002')
-        self.assertEqual(exact_key, 'https://walmart.com/ip/100000002')
-        self.assertEqual({row['key'] for row in rows}, {original_key, exact_key})
+        self.assertEqual(len(rows), 1)
+        original_key = points[0]['product_key']
+        self.assertEqual({row['key'] for row in rows}, {original_key})
         self.assertTrue(all(row['observations'] == 2 for row in rows))
         original_series = ph.series(original_key, path=self.tmp)
-        exact_series = ph.series(exact_key, path=self.tmp)
-        self.assertEqual((len(original_series), len(exact_series)), (2, 2))
+        self.assertEqual(len(original_series), 2)
         for observation in original_series:
             self.assertEqual(observation['total'], 17.03)
-            self.assertEqual(observation['alternative'], 14.90)
-            self.assertIsNone(observation['same'])
-        for observation in exact_series:
-            self.assertEqual(observation['same'], 15.60)
-            self.assertEqual(observation['total'], 15.60)
             self.assertIsNone(observation['alternative'])
-        self.assertEqual(ph.stats(path=self.tmp)["points"], 6)
+            self.assertIsNone(observation['same'])
+        self.assertEqual(ph.stats(path=self.tmp)["points"], 2)
+
+    def test_record_run_drops_alternate_points(self):
+        result = ph.record_run([
+            {"product_key": "keep", "url": "https://shop.example/products/keep", "title": "Keep",
+             "kind": "original", "item_price": 10, "delivered_total": 12},
+            {"product_key": "drop-same", "url": "https://shop.example/products/same", "title": "Same",
+             "kind": "same", "item_price": 5, "delivered_total": 7},
+            {"product_key": "drop-similar", "url": "https://shop.example/products/sim", "title": "Sim",
+             "kind": "similar", "item_price": 6, "delivered_total": 8},
+        ], path=self.tmp)
+        self.assertEqual((result["points"], result["products"]), (1, 1))
+        self.assertEqual([row["key"] for row in ph.products(path=self.tmp)], ["keep"])
+
+    def test_legacy_database_cleanup_removes_non_original_history(self):
+        ph.connect(self.tmp).close()
+        import sqlite3
+        conn = sqlite3.connect(self.tmp)
+        # Simulate a pre-upgrade database whose cleanup has not run yet.
+        conn.execute("DELETE FROM tracking_state WHERE key='history_originals_only'")
+        conn.execute("INSERT INTO runs VALUES('r1','2026-01-01','p','s',2)")
+        for key, kind, url, title in (
+            ("orig", "original", "https://shop.example/p/orig", "Original"),
+            ("alt", "similar", "https://other.example/p/alt", "Alternate"),
+            ("same", "same", "https://other.example/p/same", "Same"),
+        ):
+            conn.execute("INSERT INTO points(run_id,captured_at,product_key,url,title,kind,item_price,delivered_total) VALUES('r1','2026-01-01',?,?,?,?,10,12)",
+                         (key, url, title, kind))
+        conn.execute("INSERT INTO watched_products(product_key,title,url) VALUES('orig','Original','https://shop.example/p/orig')")
+        conn.execute("INSERT INTO watched_products(product_key,title,url) VALUES('alt','Alternate','https://other.example/p/alt')")
+        conn.execute("INSERT INTO watched_products(product_key,title,url) VALUES('same','Same','https://other.example/p/same')")
+        conn.commit()
+        conn.close()
+        rows = ph.products(path=self.tmp)
+        self.assertEqual([row["key"] for row in rows], ["orig"])
+        self.assertEqual(ph.stats(path=self.tmp)["points"], 1)
+        import price_tracking
+        self.assertEqual([row["key"] for row in price_tracking.list_tracked(path=self.tmp)], ["orig"])
 
     def test_duplicate_points_in_one_run_are_ignored(self):
         points = wa.history_points(MARKDOWN)

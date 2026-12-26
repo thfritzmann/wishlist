@@ -47,16 +47,40 @@ def ensure_schema(db):
             except sqlite3.OperationalError:
                 pass  # Another connection added the column first.
     # One migration only; never reconstruct removed products from old observations.
-    if db.execute("SELECT 1 FROM tracking_state WHERE key='migrated'").fetchone():
+    if not db.execute("SELECT 1 FROM tracking_state WHERE key='migrated'").fetchone():
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            if not db.execute("SELECT 1 FROM tracking_state WHERE key='migrated'").fetchone():
+                db.execute("""INSERT OR IGNORE INTO watched_products(product_key,title,url,section,currency)
+                  SELECT p.product_key,p.title,p.url,p.section,COALESCE(p.currency,'') FROM points p
+                  WHERE p.kind='original' AND COALESCE(p.url,'')!='' AND p.id=(
+                    SELECT MAX(q.id) FROM points q WHERE q.product_key=p.product_key AND q.kind='original')""")
+                db.execute("INSERT INTO tracking_state VALUES('migrated','true')")
+            db.commit()
+        except Exception:
+            db.rollback()
+            raise
+    _remove_non_original_history(db)
+
+
+def _remove_non_original_history(db):
+    """One-time cleanup: the History tab keeps only the wishlist's own products."""
+    if db.execute("SELECT 1 FROM tracking_state WHERE key='history_originals_only'").fetchone():
         return
     db.execute("BEGIN IMMEDIATE")
     try:
-        if not db.execute("SELECT 1 FROM tracking_state WHERE key='migrated'").fetchone():
-            db.execute("""INSERT OR IGNORE INTO watched_products(product_key,title,url,section,currency)
-              SELECT p.product_key,p.title,p.url,p.section,COALESCE(p.currency,'') FROM points p
-              WHERE p.kind='original' AND COALESCE(p.url,'')!='' AND p.id=(
-                SELECT MAX(q.id) FROM points q WHERE q.product_key=p.product_key AND q.kind='original')""")
-            db.execute("INSERT INTO tracking_state VALUES('migrated','true')")
+        if not db.execute("SELECT 1 FROM tracking_state WHERE key='history_originals_only'").fetchone():
+            originals = {str(row[0]) for row in db.execute(
+                "SELECT DISTINCT product_key FROM points WHERE kind='original'")}
+            stray = {str(row[0]) for row in db.execute(
+                "SELECT DISTINCT product_key FROM points WHERE kind!='original'")} - originals
+            db.execute("DELETE FROM points WHERE kind!='original'")
+            for key in stray:
+                db.execute("DELETE FROM watched_products WHERE product_key=?", (key,))
+                db.execute("DELETE FROM tracking_events WHERE product_key=?", (key,))
+                db.execute("DELETE FROM tracking_state WHERE key=?", ('best_offer:' + key,))
+            db.execute("DELETE FROM runs WHERE id NOT IN (SELECT DISTINCT run_id FROM points)")
+            db.execute("INSERT OR REPLACE INTO tracking_state VALUES('history_originals_only','true')")
         db.commit()
     except Exception:
         db.rollback()
@@ -82,16 +106,11 @@ def _money(value):
 
 def enroll(db, point):
     kind = point.get('kind', 'original')
-    if kind not in {'original', 'similar', 'same'} or not point.get('url'):
-        return
-    if kind == 'same' and point.get('verification_state') != 'merchant':
+    # History tracks only wishlist (original) products; alternates belong to the
+    # cumulative wishlist alternatives note instead of becoming tracked rows.
+    if kind != 'original' or not point.get('url'):
         return
     key = str(point['product_key'])
-    if kind == 'same':
-        grouped = db.execute('SELECT url FROM watched_products WHERE product_key=?', (key,)).fetchone()
-        if grouped and grouped['url'] != point['url']:
-            # Legacy grouped history keys must not replace the original watch.
-            key = str(point['url'])
     old = db.execute("SELECT removed FROM watched_products WHERE product_key=?", (key,)).fetchone()
     if old and old['removed'] and not point.get('reenroll'):
         return
@@ -218,6 +237,53 @@ def best_offers(path=None):
         if isinstance(value, dict):
             output[str(key)[len('best_offer:'):]] = value
     return output
+
+
+def alternative_urls(path=None):
+    """URLs already saved to the wishlist alternatives note (for dedupe)."""
+    with closing(history.connect(path)) as db:
+        values = _get(db, 'alternative_urls', [])
+    return {str(url) for url in values if url} if isinstance(values, list) else set()
+
+
+def remember_alternative_urls(urls, path=None):
+    """Remember alternative offer URLs without adding them to History."""
+    clean = [str(url) for url in (urls or []) if url]
+    if not clean:
+        return
+    with closing(history.connect(path)) as db:
+        existing = _get(db, 'alternative_urls', [])
+        merged = list(dict.fromkeys(([str(url) for url in existing] if isinstance(existing, list) else []) + clean))
+        _put(db, 'alternative_urls', merged[-5000:])
+        db.commit()
+
+
+def pending_alternatives(path=None):
+    """Alternates that still need to reach the wishlist alternatives note."""
+    with closing(history.connect(path)) as db:
+        values = _get(db, 'pending_alternatives', [])
+    if not isinstance(values, list):
+        return []
+    return [dict(item) for item in values if isinstance(item, dict) and item.get('url')]
+
+
+def queue_pending_alternatives(records, path=None):
+    """Remember alternates until a Joplin alternatives update succeeds."""
+    clean = [dict(record) for record in (records or [])
+             if isinstance(record, dict) and record.get('url')]
+    if not clean:
+        return
+    with closing(history.connect(path)) as db:
+        existing = _get(db, 'pending_alternatives', [])
+        existing = [item for item in existing if isinstance(item, dict)] if isinstance(existing, list) else []
+        _put(db, 'pending_alternatives', (existing + clean)[-2000:])
+        db.commit()
+
+
+def clear_pending_alternatives(path=None):
+    with closing(history.connect(path)) as db:
+        _put(db, 'pending_alternatives', [])
+        db.commit()
 
 
 def record_best_offer(product_key, *, total, host, url, status=None, path=None):

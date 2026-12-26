@@ -1411,6 +1411,7 @@ class _ProductPageParser(HTMLParser):
         self.script_parts: list[str] = []
         self.jsonld: list[object] = []
         self.canonical_urls: list[str] = []
+        self.image_candidates: list[str] = []
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         values = {key.lower(): value or "" for key, value in attrs}
@@ -1420,6 +1421,24 @@ class _ProductPageParser(HTMLParser):
                 self.meta[key] = values["content"].strip()
         elif tag == 'link' and 'canonical' in values.get('rel', '').lower().split() and values.get('href'):
             self.canonical_urls.append(values['href'].strip())
+        elif tag == "img":
+            marker = " ".join((values.get("itemprop", ""), values.get("id", ""),
+                               values.get("class", ""), values.get("role", ""))).lower()
+            product_like = (
+                ("itemprop" in values and "image" in values.get("itemprop", "").lower())
+                or bool(re.search(r"\b(?:landingimage|main[-_]?image|product[-_]?image|primary[-_]?image|"
+                                  r"hero[-_]?image|pdp[-_]?image|gallery[-_]?image|feature[-_]?image)\b", marker))
+                or ("product" in marker and "image" in marker)
+                or ("gallery" in marker and "image" in marker)
+            )
+            if product_like:
+                candidate = (values.get("data-old-hires") or values.get("data-zoom-image")
+                             or values.get("data-src") or values.get("src") or "")
+                if not candidate:
+                    srcset = values.get("srcset") or values.get("data-srcset") or ""
+                    candidate = srcset.split(",")[0].strip().split(" ")[0] if srcset.strip() else ""
+                if candidate:
+                    self.image_candidates.append(candidate)
         elif tag == "title":
             self.in_title = True
         elif tag == "h1":
@@ -1482,6 +1501,96 @@ def _price_number(value: object) -> float | None:
     except ValueError:
         return None
     return number if number > 0 else None
+
+
+def _image_url(value: object, base_url: str = "") -> str:
+    """Normalize an image value (string, list or schema ImageObject) to an HTTP(S) URL."""
+    if isinstance(value, dict):
+        for key in ("url", "contentUrl", "url_570xN", "url_fullxfull", "primary_image",
+                    "primaryImage", "mainImage", "image", "images", "allImages",
+                    "thumbnailUrl", "@id", "src"):
+            if value.get(key):
+                found = _image_url(value[key], base_url)
+                if found:
+                    return found
+        return ""
+    if isinstance(value, (list, tuple)):
+        for item in value:
+            found = _image_url(item, base_url)
+            if found:
+                return found
+        return ""
+    if not isinstance(value, str):
+        return ""
+    text = html.unescape(value).strip()
+    if not text:
+        return ""
+    text = text.split()[0] if re.search(r"\s", text) else text
+    if text.startswith("//"):
+        text = "https:" + text
+    lowered = text.lower()
+    if lowered.startswith(("data:", "javascript:", "blob:")):
+        return ""
+    if base_url and not re.match(r"https?://", text, re.I):
+        try:
+            text = urllib.parse.urljoin(base_url, text)
+        except ValueError:
+            return ""
+    if not re.match(r"https?://", text, re.I) or len(text) > 2000:
+        return ""
+    return text
+
+
+def _image_from_payload(payload: object) -> str:
+    """Pick the primary image from a merchant JSON payload."""
+    for node in _walk_dicts(payload):
+        for key in ("primary_image_url", "primaryImage", "primary_image", "main_image_url",
+                    "large_image_url", "image_url", "url_570xN", "url_fullxfull",
+                    "imageInfo", "allImages", "images", "image", "thumbnailUrl"):
+            value = node.get(key)
+            if value:
+                found = _image_url(value)
+                if found:
+                    return found
+    return _image_url(payload.get("image") if isinstance(payload, dict) else None)
+
+
+def _document_image(document: str, base_url: str = "") -> str:
+    """Read the main product image from raw merchant HTML (Amazon-friendly)."""
+    if not document:
+        return ""
+    patterns = (
+        r'<meta[^>]+property=["\']og:image(?::secure_url|:url)?["\'][^>]+content=["\']([^"\']+)',
+        r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+property=["\']og:image(?::secure_url|:url)?["\']',
+        r'"hiRes"\s*:\s*"([^"]+)"',
+        r'"zoomImageUrl"\s*:\s*"([^"]+)"',
+        r'id=["\']landingImage["\'][^>]*data-old-hires=["\']([^"\']+)',
+        r'data-old-hires=["\']([^"\']+)["\'][^>]*id=["\']landingImage["\']',
+        r'id=["\']landingImage["\'][^>]*src=["\']([^"\']+)',
+    )
+    for pattern in patterns:
+        match = re.search(pattern, document, re.I | re.S)
+        if match:
+            found = _image_url(match.group(1), base_url)
+            if found:
+                return found
+    return ""
+
+
+def _product_image(parser: _ProductPageParser, meta: dict[str, str], primary: dict | None,
+                   data: dict | None = None, base_url: str = "", document: str = "") -> str:
+    candidates: list[object] = []
+    if isinstance(primary, dict):
+        candidates.append(primary.get("image"))
+    if isinstance(data, dict):
+        candidates.append(data.get("image"))
+    candidates.append(meta.get("image"))
+    candidates.extend(getattr(parser, "image_candidates", [])[:3])
+    for value in candidates:
+        found = _image_url(value, base_url)
+        if found:
+            return found
+    return _document_image(document, base_url) if document else ""
 
 
 def _availability(value: object) -> str | None:
@@ -1563,6 +1672,7 @@ def _extract_jsonld(page: _ProductPageParser, page_title: str, page_url: str = '
                 'price_reason': selection.get('reason') or 'No primary product price was established.',
                 '_meta_fallback_allowed': not variant_unknown and selection.get('status') == 'unverified'}
     base = {'title': str(product.get('name') or ''), 'identifiers': _extract_identifiers('', product),
+            'image': _image_url(product.get('image'), page_url),
             **_primary_product_fields(product), 'price_status': 'unverified',
             'price_reason': 'The matching Product does not expose a concrete fixed price.',
             '_meta_fallback_allowed': not bool(_listing_variants(requested_url))}
@@ -1667,8 +1777,14 @@ def _extract_jsonld(page: _ProductPageParser, page_title: str, page_url: str = '
     return base
 
 
-def _extract_meta(page: _ProductPageParser) -> dict[str, str]:
+def _extract_meta(page: _ProductPageParser, base_url: str = "") -> dict[str, str]:
     result: dict[str, str] = {}
+    for key in ("og:image:secure_url", "og:image:url", "og:image", "twitter:image",
+                "twitter:image:src", "image"):
+        image = _image_url(page.meta.get(key), base_url)
+        if image:
+            result["image"] = image
+            break
     raw_price = (
         page.meta.get("product:price:amount")
         or page.meta.get("og:price:amount")
@@ -1713,7 +1829,7 @@ def _page_result(*, url: str, title: str = '', price: str = '', price_value: str
                  identifiers: str = '', verification_state: str = 'unknown', evidence_url: str = '',
                  observed_at: str = '', brand: str = '', variants: dict | None = None,
                  category: str = '', product_type: str = '', price_status: str | None = None,
-                 price_reason: str = '') -> dict:
+                 price_reason: str = '', image: str = '') -> dict:
     if verification_state not in {'merchant', 'reader', 'lead', 'unknown'}:
         verification_state = 'unknown'
     if price_status not in {'verified', 'rejected', 'ambiguous', 'unverified'}:
@@ -1732,7 +1848,7 @@ def _page_result(*, url: str, title: str = '', price: str = '', price_value: str
             price_reason += ' Stock is not confirmed.'
     return {'url': url, 'title': _clean_title(title), 'price': price, 'price_value': price_value,
             'currency': currency, 'availability': availability, 'condition': condition,
-            'source': source, 'error': error, 'identifiers': identifiers,
+            'source': source, 'error': error, 'identifiers': identifiers, 'image': _image_url(image),
             'brand': brand, 'variants': dict(variants or {}), 'category': category, 'product_type': product_type,
             'price_status': price_status, 'price_reason': price_reason,
             'verification_state': verification_state, 'evidence_url': evidence_url or url,
@@ -1886,7 +2002,7 @@ def _parse_generic_document(url: str, final_url: str, document: str) -> dict[str
     parser = _ProductPageParser()
     parser.feed(document)
     parser.close()
-    meta = _extract_meta(parser)
+    meta = _extract_meta(parser, final_url)
     raw_title = (meta.get('title') or parser.meta.get('twitter:title')
                  or ' '.join(' '.join(parser.title_parts).split()))
     title = _clean_title(raw_title)
@@ -1935,6 +2051,7 @@ def _parse_generic_document(url: str, final_url: str, document: str) -> dict[str
     availability = data.get('availability') or meta.get('availability', '')
     value = data.get('price', '') or fallback_price.get('price', '')
     return _page_result(url=final_url, title=title or _clean_title(data.get('title', '')),
+                        image=_product_image(parser, meta, primary, data, final_url, document),
                         price=value, price_value=data.get('price_value', '') or fallback_price.get('price_value', ''),
                         currency=data.get('currency', '') or fallback_price.get('currency', ''), availability=availability,
                         condition=data.get('condition', ''), identifiers=_extract_identifiers('', primary),
@@ -2176,6 +2293,7 @@ def _fetch_target_page(url: str, zipcode: str) -> dict[str, str]:
         price_value=f"{float(price_value):.2f}" if price_value not in (None, "") else "",
         currency="USD",
         availability=availability,
+        image=_image_from_payload(product),
         source="Target product API",
         verification_state="merchant" if _format_price(price_value) else "unknown",
     )
@@ -2228,6 +2346,7 @@ def _fetch_walmart_page(url: str) -> dict[str, str]:
         currency="USD",
         availability=availability,
         condition="Used" if product.get("isPreowned") else "",
+        image=_image_from_payload(product),
         source="Walmart product data",
         identifiers=_extract_identifiers("", product),
         verification_state="merchant" if _format_price(price_value) else "unknown",
@@ -2366,6 +2485,7 @@ def _parse_amazon_document(url: str, document: str, *, source: str) -> dict[str,
         availability=availability,
         condition=condition,
         source=source,
+        image=_document_image(document, url),
         verification_state="merchant" if _format_price(price_value) else "unknown",
     )
 
@@ -2513,6 +2633,7 @@ def _parse_reader_text(text: str, url: str) -> dict[str, str]:
         availability = "In stock (page data)"
     if not title and not price_value:
         return {}
+    image_match = re.search(r'!\[[^\]]*\]\(\s*<?(https?://[^)\s>]+)', text)
     return _page_result(
         url=url,
         title=title,
@@ -2520,6 +2641,7 @@ def _parse_reader_text(text: str, url: str) -> dict[str, str]:
         price_value=price_value,
         currency="USD",
         availability=availability,
+        image=image_match.group(1) if image_match else "",
         source="Jina Reader",
         verification_state="reader",
     )
@@ -2610,7 +2732,7 @@ def _fetch_via_translate_proxy(url: str, target_lang: str = "es") -> dict[str, s
     parser = _ProductPageParser()
     parser.feed(document)
     parser.close()
-    meta = _extract_meta(parser)
+    meta = _extract_meta(parser, url)
     raw_title = (meta.get("title") or parser.meta.get("twitter:title")
                  or " ".join(" ".join(parser.title_parts).split()))
     title = _clean_title(raw_title)
@@ -2637,6 +2759,7 @@ def _fetch_via_translate_proxy(url: str, target_lang: str = "es") -> dict[str, s
         availability=data.get("availability", "") or meta.get("availability", ""),
         condition=data.get("condition", ""),
         identifiers=_extract_identifiers("", primary),
+        image=_product_image(parser, meta, primary, data, url, document),
         source="Merchant page via Google Translate proxy",
         price_status=(data.get("price_status", "unverified") if data.get("price")
                       else "verified" if fallback_price else data.get("price_status", "unverified")),
@@ -2767,6 +2890,7 @@ def _fetch_etsy_page(url: str) -> dict[str, str]:
         availability="In stock (Etsy listing data)" if available else "Out of stock (Etsy listing data)",
         identifiers=f"SKU:{listing_id}",
         brand=str(payload.get("shop_name") or ""),
+        image=_image_from_payload(payload),
         source="Etsy listing API",
         verification_state="merchant" if price_value else "unknown",
         price_reason="Matched Etsy's own listing record for this listing ID.",
@@ -2840,7 +2964,7 @@ def _parse_ebay_document(url: str, document: str, *, source: str) -> dict[str, s
     parser = _ProductPageParser()
     parser.feed(document)
     parser.close()
-    meta = _extract_meta(parser)
+    meta = _extract_meta(parser, url)
     raw_title = (meta.get("title") or parser.meta.get("twitter:title")
                  or " ".join(" ".join(parser.title_parts).split()))
     title = _clean_title(raw_title)
@@ -2890,6 +3014,7 @@ def _parse_ebay_document(url: str, document: str, *, source: str) -> dict[str, s
         availability=availability,
         condition=data.get("condition", ""),
         identifiers=_extract_identifiers("", primary),
+        image=_product_image(parser, meta, primary, data, url, document),
         source=source,
         price_status=(data.get("price_status", "unverified") if data.get("price")
                       else "verified" if fallback_price else data.get("price_status", "unverified")),
@@ -2954,6 +3079,9 @@ def _parse_ebay_search_document(url: str, document: str, item_id: str) -> dict[s
             condition = "Refurbished"
         elif "brand new" in lowered or "new (other)" in lowered:
             condition = "New"
+        image_match = re.search(
+            r'<img[^>]+(?:src|data-src)=["\']([^"\']+)["\'][^>]*>', window, re.IGNORECASE
+        )
         return _page_result(
             url=url,
             title=title,
@@ -2961,6 +3089,7 @@ def _parse_ebay_search_document(url: str, document: str, item_id: str) -> dict[s
             price_value=f"{_price_number(value):.2f}",
             currency="USD",
             condition=condition,
+            image=image_match.group(1) if image_match else "",
             source="eBay search results page via Google Translate proxy",
             price_status="verified",
             price_reason="Matched the exact eBay item ID and its price on eBay's search results page.",

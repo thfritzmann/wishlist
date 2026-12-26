@@ -48,7 +48,7 @@ from web_research import (
 
 
 APP_NAME = "Wishlist Researcher"
-APP_VERSION = "2.6.7"
+APP_VERSION = "2.7.0"
 ACCENT = "#176cba"
 LIGHT_THEME = {
     "canvas": "#f0f4f8",
@@ -852,6 +852,7 @@ def _offer_from_evidence(url: str, page: dict, original: dict, tax_rate: float, 
     cheaper = float(estimate["delivered_total"]) < float(original_estimate["delivered_total"]) - 0.005 if comparable else None
     original_title = str(original.get("title") or original.get("page_title") or original.get("name") or "")
     return {"title": title, "url": url, "price": f"${price:,.2f}", "price_value": price, "currency": "USD",
+            "image": page.get("image", ""),
             "verification_state": "merchant", "availability": page.get("availability", ""),
             "condition": page.get("condition", ""), "source": page.get("source", ""),
             "identifiers": page.get("identifiers", ""), "variants": _variant_fields(page),
@@ -1149,8 +1150,9 @@ def _vendor_of(url: str) -> str:
 def history_points(markdown: str, original: str = "", *, zipcode: str = '', tax_rate: float = 0) -> list[dict]:
     """Turn finished Markdown into price-history observations.
 
-    Originals, including unpriced references, and similar choices have their own
-    tracked URLs. Legacy same/alternative rows retain their historical grouping.
+    History contains only the wishlist's own (top-level) products, including
+    unpriced references. Alternate, similar, same-product and legacy option
+    rows belong to the wishlist alternatives note and are never recorded here.
     Only exact fresh app-output proof can mark a parsed observation as merchant evidence.
     """
     lines = markdown.splitlines()
@@ -1160,7 +1162,6 @@ def history_points(markdown: str, original: str = "", *, zipcode: str = '', tax_
         return []
     top_indent = min(indents)
     section = ""
-    current_key = ""
     points: list[dict] = []
     for index, line in enumerate(lines):
         heading = HEADING_RE.match(line)
@@ -1171,58 +1172,37 @@ def history_points(markdown: str, original: str = "", *, zipcode: str = '', tax_
         if not item:
             continue
         indent = len(item.group(1))
+        if indent != top_indent or _is_alternate_line(line) or _explicit_option_item(line):
+            continue
         label, url = _first_link(line)
         if not url:
             continue
         total = _line_delivered_total(line)
         price = _item_price(line)
-        is_alternate = _is_alternate_line(line)
-        if indent == top_indent and not is_alternate:
-            current_key = product_identity(url) or normalize_product_url(url)
-            quantity = quantity_from_name(label)
-            points.append(
-                {
-                    "product_key": current_key,
-                    "url": url,
-                    "title": label or url,
-                    "section": section,
-                    "kind": price_history.KIND_ORIGINAL,
-                    "vendor": _vendor_of(url),
-                    "item_price": price if total is not None else None,
-                    "delivered_total": total,
-                    "quantity": quantity, "zipcode": zipcode, "tax_rate": float(tax_rate),
-                    "currency": 'USD' if total is not None else '', "verification_state": 'unknown',
-                    "source_url": url, "origin_key": current_key, "reenroll": True,
-                }
-            )
-        elif (indent > top_indent or is_alternate) and current_key:
-            kind = _option_label(line)
-            if kind not in {"same", "alternative", "similar"} or total is None:
-                continue
-            points.append(
-                {
-                    "product_key": _similar_url_key(url) if kind in {'similar', 'same'} else current_key,
-                    "url": url,
-                    "title": label or url,
-                    "section": section,
-                    "kind": getattr(price_history, 'KIND_SIMILAR', 'similar') if kind == 'similar' else price_history.KIND_SAME
-                    if kind == "same"
-                    else price_history.KIND_ALTERNATIVE,
-                    "vendor": _vendor_of(url),
-                    "item_price": price,
-                    "delivered_total": total,
-                    "quantity": quantity, "zipcode": zipcode, "tax_rate": float(tax_rate),
-                    "currency": 'USD', "verification_state": 'unknown', "reenroll": True,
-                    "source_url": points[-1]['source_url'] if points else '', "origin_key": current_key,
-                }
-            )
+        key = product_identity(url) or normalize_product_url(url)
+        quantity = quantity_from_name(label)
+        points.append(
+            {
+                "product_key": key,
+                "url": url,
+                "title": label or url,
+                "section": section,
+                "kind": price_history.KIND_ORIGINAL,
+                "vendor": _vendor_of(url),
+                "item_price": price if total is not None else None,
+                "delivered_total": total,
+                "quantity": quantity, "zipcode": zipcode, "tax_rate": float(tax_rate),
+                "currency": 'USD' if total is not None else '', "verification_state": 'unknown',
+                "source_url": url, "origin_key": key, "reenroll": True,
+            }
+        )
     context = _research_context_for(markdown)
     for point in points:
         if context:
             point['zipcode'], point['tax_rate'] = context['zipcode'], context['tax_rate']
         fact = context.get('facts', {}).get(_similar_url_key(point['url']), {})
         if fact:
-            for key in ('identifiers', 'variants', 'currency', 'price_status', 'price_reason'):
+            for key in ('identifiers', 'variants', 'currency', 'price_status', 'price_reason', 'image'):
                 if key in fact:
                     point[key] = fact[key]
             if (point['item_price'] is not None and _usd_original(fact) and _available(fact)
@@ -1887,6 +1867,24 @@ SIMILAR_TARGET = 10
 SIMILAR_LIMITS = option_research.Limits(queries=4, candidate_pages=30, seconds=180, request_seconds=10)
 _RESEARCH_OUTPUT_CONTEXT: dict[str, tuple[float, dict]] = {}
 _RESEARCH_OUTPUT_LOCK = threading.Lock()
+_RENDERED_ALTERNATES = threading.local()
+
+
+def _reset_rendered_alternates() -> None:
+    _RENDERED_ALTERNATES.items = []
+
+
+def _record_rendered_alternate(item: dict) -> None:
+    items = getattr(_RENDERED_ALTERNATES, 'items', None)
+    if items is None:
+        items = _RENDERED_ALTERNATES.items = []
+    items.append(dict(item))
+
+
+def _take_rendered_alternates() -> list[dict]:
+    items = list(getattr(_RENDERED_ALTERNATES, 'items', None) or [])
+    _RENDERED_ALTERNATES.items = []
+    return items
 
 
 def _remember_research_output(output: str, evidence: list[dict], zipcode: str, tax_rate: float) -> str:
@@ -1898,15 +1896,19 @@ def _remember_research_output(output: str, evidence: list[dict], zipcode: str, t
         rows.extend(state.pages.values())
         rows.extend(offer for result in state.options.values() for offer in result.get('offers', []))
     fields = {'url', 'title', 'identifiers', 'variants', 'quantity', 'currency', 'price_value', 'price_status',
-              'price_reason', 'verification_state', 'availability', 'source', 'error'}
+              'price_reason', 'verification_state', 'availability', 'source', 'error', 'image'}
     facts = {_similar_url_key(str(row['url'])): {key: value for key, value in row.items() if key in fields}
              for row in rows if row.get('url')}
-    key = hashlib.sha256(output.encode('utf-8')).hexdigest()
+    context = {'facts': facts, 'zipcode': zipcode, 'tax_rate': float(tax_rate),
+               'alternates': _take_rendered_alternates()}
+    keys = {hashlib.sha256(output.encode('utf-8')).hexdigest(),
+            hashlib.sha256(output.strip().encode('utf-8')).hexdigest()}
     now = time.monotonic()
     with _RESEARCH_OUTPUT_LOCK:
-        for stale in [key for key, (stamp, _) in _RESEARCH_OUTPUT_CONTEXT.items() if now - stamp > 600]:
+        for stale in [entry for entry, (stamp, _) in _RESEARCH_OUTPUT_CONTEXT.items() if now - stamp > 600]:
             _RESEARCH_OUTPUT_CONTEXT.pop(stale, None)
-        _RESEARCH_OUTPUT_CONTEXT[key] = (now, {'facts': facts, 'zipcode': zipcode, 'tax_rate': float(tax_rate)})
+        for key in keys:
+            _RESEARCH_OUTPUT_CONTEXT[key] = (now, context)
         while len(_RESEARCH_OUTPUT_CONTEXT) > 8:
             _RESEARCH_OUTPUT_CONTEXT.pop(next(iter(_RESEARCH_OUTPUT_CONTEXT)))
     return output
@@ -1919,6 +1921,14 @@ def _research_context_for(output: str) -> dict:
     with _RESEARCH_OUTPUT_LOCK:
         item = _RESEARCH_OUTPUT_CONTEXT.get(key)
         return copy.deepcopy(item[1]) if item and time.monotonic() - item[0] <= 600 else {}
+
+
+def _research_context_for_note(body: str) -> dict:
+    """Context lookup for a published body (which may be trimmed at the edges)."""
+    context = _research_context_for(body)
+    if context:
+        return context
+    return _research_context_for(str(body or '').strip())
 
 
 def _similar_url_key(url: str) -> str:
@@ -2325,6 +2335,7 @@ def render_similar_product_results(markdown: str, evidence: list[dict], zipcode:
                                    progress=None, *, source: str | None = None) -> str:
     """Render v6 output: page-title products plus one compact `(&)` alternate list."""
     state = option_research.current_run()
+    _reset_rendered_alternates()
     _remember_similar_inputs(source if source is not None else markdown, evidence)
     output = []
     source_rows, occurrences = {}, {}
@@ -2350,6 +2361,9 @@ def render_similar_product_results(markdown: str, evidence: list[dict], zipcode:
             continue
         prefix, blocks = _l01_reference_section_blocks(section['text'])
         parts = [prefix]
+        section_heading = next((HEADING_RE.match(line) for line in reversed(prefix.splitlines())
+                                if HEADING_RE.match(line)), None)
+        section_title = _heading_text(section_heading.group(2)) if section_heading else ''
         for block in blocks:
             lines = block['text'].splitlines()
             if not lines:
@@ -2449,6 +2463,19 @@ def render_similar_product_results(markdown: str, evidence: list[dict], zipcode:
             chosen += by_price[:max(0, SIMILAR_TARGET - len(chosen))]
             ranked = sorted((unique[key] for key in chosen),
                             key=lambda item: (float(item['delivered_estimate']['delivered_total']), str(item.get('title') or '')))[:SIMILAR_TARGET]
+            for offer in ranked:
+                estimate = offer.get('delivered_estimate') or {}
+                _record_rendered_alternate({
+                    'section': section_title,
+                    'original_url': url,
+                    'original_title': display_title,
+                    'title': ' '.join(str(offer.get('title') or offer.get('page_title') or 'Product').split()),
+                    'url': str(offer.get('url') or ''),
+                    'image': str(offer.get('image') or ''),
+                    'price_value': _positive_price(offer.get('price_value')),
+                    'delivered_total': _positive_price(estimate.get('delivered_total')),
+                    'quantity': max(1, int(offer.get('quantity') or 1)),
+                })
             children = [_render_alternate_offer(offer, index, ' ' * (base + 4))
                         for index, offer in enumerate(ranked, 1)]
             rendered_lines = [lines[0], *children, *notes]
@@ -3917,6 +3944,480 @@ def _joplin_items(base_url: str, token: str, path: str, params: dict | None = No
     return items
 
 
+# --- Product-table layout (wishlist and cumulative wishlist alternatives) ---
+
+WISHLIST_ALTERNATIVES_NOTE_TITLE = "wishlist alternatives"
+WISHLIST_ALTERNATIVES_TITLES = (
+    "wishlist alternatives",
+    "wishlist alternates",
+    "wishlist alternative",
+    "wishlist alternate",
+)
+
+
+def _table_text(value: object) -> str:
+    return " ".join(str(value or "").split()).replace("|", "\\|")
+
+
+def _table_link_text(value: object) -> str:
+    return _table_text(value).replace("[", "(").replace("]", ")")
+
+
+def _table_url(value: object) -> str:
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    return (text.replace(" ", "%20").replace("(", "%28").replace(")", "%29")
+            .replace("|", "%7C").replace("<", "%3C").replace(">", "%3E"))
+
+
+def _table_image_url(value: object) -> str:
+    text = str(value or "").strip()
+    return _table_url(text) if re.match(r"https?://", text, re.IGNORECASE) else ""
+
+
+def _table_header_lines() -> list[str]:
+    return ["| Name | Image | Price |", "| --- | --- | --- |"]
+
+
+def _table_image_cell(title: str, image: str, url: str) -> str:
+    link = _table_url(url)
+    alt = _table_link_text(title)[:160] or "Product image"
+    image_url = _table_image_url(image)
+    if image_url:
+        return f"[![{alt}]({image_url})]({link})"
+    return f"[No image]({link})"
+
+
+def _table_product_row(title: str, url: str, price_text: str, image: str = "") -> str:
+    link = _table_url(url)
+    name = _table_link_text(title) or "Product"
+    price = _table_text(price_text) or "\u2014"
+    return f"| [{name}]({link}) | {_table_image_cell(title, image, url)} | [{price}]({link}) |"
+
+
+def _table_price_text(item_price, delivered_total, quantity=1) -> str:
+    price = _positive_price(item_price)
+    total = _positive_price(delivered_total)
+    try:
+        qty = max(1, int(quantity or 1))
+    except (TypeError, ValueError):
+        qty = 1
+    if price is not None:
+        text = f"${price:,.2f}" + (" each" if qty > 1 else "")
+        if total is not None:
+            text += f" -> ${total:,.2f} delivered"
+        return text
+    if total is not None:
+        return f"${total:,.2f} delivered"
+    return "\u2014"
+
+
+def _context_image_map(context: dict | None) -> dict[str, str]:
+    mapping: dict[str, str] = {}
+    if not isinstance(context, dict):
+        return mapping
+    for key, fact in (context.get("facts") or {}).items():
+        if isinstance(fact, dict) and fact.get("image"):
+            mapping[str(key)] = str(fact["image"])
+    for alt in context.get("alternates") or []:
+        if isinstance(alt, dict) and alt.get("image") and alt.get("url"):
+            mapping.setdefault(_similar_url_key(str(alt["url"])), str(alt["image"]))
+    return mapping
+
+
+def _lookup_image(images: dict[str, str] | None, url: str) -> str:
+    if not images or not url:
+        return ""
+    try:
+        key = _similar_url_key(url)
+    except Exception:
+        key = url
+    return images.get(key) or images.get(url) or ""
+
+
+def render_wishlist_note_table(markdown: str, images: dict[str, str] | None = None) -> str:
+    """Render a finished wishlist note as Name | Image | Price product tables.
+
+    Each cell links to the product page. `(&)` alternates are omitted here because
+    they live in the cumulative wishlist alternatives note. Non-product content
+    (section headings with totals, `need research` bullets, separators) is kept.
+    """
+    lines = str(markdown or "").splitlines()
+    rows = [(index, LIST_ITEM_RE.match(line)) for index, line in enumerate(lines)]
+    product_indents = [
+        len(match.group(1)) for index, match in rows
+        if match and _first_link(lines[index])[1]
+        and not _is_alternate_line(lines[index]) and not _explicit_option_item(lines[index])
+    ]
+    if not product_indents:
+        return markdown
+    top_indent = min(product_indents)
+    output: list[str] = []
+    table: list[str] = []
+
+    def flush_table() -> None:
+        nonlocal table
+        if not table:
+            return
+        while output and not output[-1].strip():
+            output.pop()
+        if output:
+            output.append("")
+        output.extend(_table_header_lines())
+        output.extend(table)
+        output.append("")
+        table = []
+
+    for index, line in enumerate(lines):
+        item = rows[index][1]
+        if _is_alternate_line(line):
+            continue
+        is_product = bool(item and len(item.group(1)) == top_indent
+                          and _first_link(line)[1] and not _explicit_option_item(line))
+        if is_product:
+            title, url = _first_link(line)
+            match = LABELED_LINK_RE.search(line)
+            suffix = line[match.end():] if match else ""
+            suffix = re.sub(r"^\s*[\u2014\u2013-]\s*", "", suffix).strip()
+            suffix = suffix.replace("\\$", "$")
+            price_text = suffix if suffix and suffix not in {"\u2014", "-", "\u2013"} else "\u2014"
+            table.append(_table_product_row(title, url, price_text, _lookup_image(images, url)))
+            continue
+        if not line.strip():
+            if not table and output and output[-1].strip():
+                output.append("")
+            continue
+        flush_table()
+        output.append(line)
+    flush_table()
+    text = "\n".join(output).strip()
+    return text + "\n" if text else markdown
+
+
+def _split_table_cells(line: str) -> list[str]:
+    stripped = line.strip()
+    if stripped.startswith("|"):
+        stripped = stripped[1:]
+    if stripped.endswith("|") and not stripped.endswith("\\|"):
+        stripped = stripped[:-1]
+    return [cell.strip() for cell in re.split(r"(?<!\\)\|", stripped)]
+
+
+def _parse_table_price_cell(text: str) -> tuple[float | None, float | None, int]:
+    text = str(text or "")
+    total_match = DELIVERED_TOTAL_RE.search(text)
+    total = _money_value(total_match.group(1)) if total_match else None
+    without_total = text[:total_match.start()] if total_match else text
+    dollar = DOLLAR_AMOUNT_RE.search(without_total)
+    item_price = _money_value(dollar.group(1)) if dollar else None
+    quantity = 2 if re.search(r"\beach\b", without_total, re.IGNORECASE) else 1
+    return item_price, total, quantity
+
+
+def parse_alternatives_markdown(body: str) -> list[dict]:
+    """Read prior alternatives-note rows (new tables or legacy `(&)` bullets)."""
+    records: list[dict] = []
+    section = ""
+    for line in str(body or "").splitlines():
+        heading = HEADING_RE.match(line)
+        if heading:
+            section = _heading_text(heading.group(2))
+            continue
+        stripped = line.strip()
+        if stripped.startswith("|"):
+            cells = _split_table_cells(stripped)
+            if not cells:
+                continue
+            first = cells[0].strip().replace("\\|", "|")
+            if first.lower() == "name" or re.fullmatch(r":?-{2,}:?", first or ""):
+                continue
+            title, url = _first_link(first)
+            if not url:
+                continue
+            image = ""
+            for cell in cells[1:]:
+                match = re.search(r"!\[[^\]]*\]\(\s*<?(https?://[^)\s>]+)", cell)
+                if match:
+                    image = match.group(1)
+                    break
+            item_price, delivered_total, quantity = _parse_table_price_cell(cells[-1] if len(cells) >= 3 else "")
+            records.append({"section": section, "title": title or url, "url": url, "image": image,
+                            "item_price": item_price, "delivered_total": delivered_total,
+                            "quantity": quantity, "source_url": ""})
+            continue
+        if _is_alternate_line(line):
+            title, url = _first_link(line)
+            if not url:
+                continue
+            records.append({"section": section, "title": title or url, "url": url, "image": "",
+                            "item_price": _item_price(line), "delivered_total": _line_delivered_total(line),
+                            "quantity": 1, "source_url": ""})
+    return records
+
+
+def _alternative_keys(record: dict) -> set[str]:
+    url = str(record.get("url") or "").strip()
+    keys: set[str] = set()
+    if not url:
+        return keys
+    try:
+        keys.add("url:" + _similar_url_key(url))
+    except Exception:
+        keys.add("url:" + url)
+    identity = product_identity(url)
+    if identity:
+        keys.add("id:" + identity)
+    return keys
+
+
+def merge_alternatives(existing: list[dict], new: list[dict]) -> tuple[list[dict], int, int]:
+    """Keep previous alternatives, append new products once, refresh their details."""
+    result: list[dict] = []
+    index: dict[str, int] = {}
+    added = updated = 0
+
+    def register(record: dict) -> None:
+        position = len(result)
+        result.append(dict(record))
+        for key in _alternative_keys(record):
+            index.setdefault(key, position)
+
+    for record in existing or []:
+        if not isinstance(record, dict) or not str(record.get("url") or "").strip():
+            continue
+        keys = _alternative_keys(record)
+        match = next((index[k] for k in keys if k in index), None)
+        if match is None:
+            register(record)
+            continue
+        current = result[match]
+        for field in ("title", "image", "item_price", "delivered_total"):
+            if record.get(field) and not current.get(field):
+                current[field] = record[field]
+        if record.get("section") and not current.get("section"):
+            current["section"] = record["section"]
+    for record in new or []:
+        if not isinstance(record, dict) or not str(record.get("url") or "").strip():
+            continue
+        keys = _alternative_keys(record)
+        match = next((index[k] for k in keys if k in index), None)
+        if match is None:
+            register(record)
+            added += 1
+            continue
+        current = result[match]
+        changed = False
+        for field in ("title", "image", "item_price", "delivered_total", "quantity"):
+            value = record.get(field)
+            if value in (None, "", 0):
+                continue
+            if current.get(field) != value:
+                current[field] = value
+                changed = True
+        if record.get("section") and not current.get("section"):
+            current["section"] = record["section"]
+            changed = True
+        if changed:
+            updated += 1
+    return result, added, updated
+
+
+def _alternatives_table_row(record: dict) -> str:
+    url = str(record.get("url") or "")
+    title = str(record.get("title") or url)
+    price_text = _table_price_text(record.get("item_price"), record.get("delivered_total"),
+                                   record.get("quantity"))
+    return _table_product_row(title, url, price_text, str(record.get("image") or ""))
+
+
+def render_alternatives_table(records: list[dict]) -> str:
+    sections: list[str] = []
+    grouped: dict[str, list[dict]] = {}
+    for record in records or []:
+        if not isinstance(record, dict) or not str(record.get("url") or "").strip():
+            continue
+        section = str(record.get("section") or "").strip()
+        if section not in grouped:
+            grouped[section] = []
+            sections.append(section)
+        grouped[section].append(record)
+    parts: list[str] = []
+    for section in sections:
+        rows = grouped[section]
+        if not rows:
+            continue
+        block: list[str] = []
+        if section:
+            block.append(f"## {section}")
+            block.append("")
+        block.extend(_table_header_lines())
+        block.extend(_alternatives_table_row(record) for record in rows)
+        parts.append("\n".join(block))
+    return "\n\n* * *\n\n".join(parts) + ("\n" if parts else "")
+
+
+def extract_alternates_from_markdown(markdown: str, context: dict | None = None) -> list[dict]:
+    images = _context_image_map(context)
+    parsed: list[dict] = []
+    section = ""
+    for line in str(markdown or "").splitlines():
+        heading = HEADING_RE.match(line)
+        if heading:
+            section = _heading_text(heading.group(2))
+            continue
+        if not _is_alternate_line(line):
+            continue
+        title, url = _first_link(line)
+        if not url:
+            continue
+        parsed.append({"section": section, "title": title or url, "url": url,
+                       "image": _lookup_image(images, url), "item_price": _item_price(line),
+                       "delivered_total": _line_delivered_total(line), "quantity": 1, "source_url": ""})
+    return parsed
+
+
+def alternates_from_research(output: str, context: dict | None = None) -> list[dict]:
+    """Collect the alternates found by a research run (with images and prices)."""
+    context = context if isinstance(context, dict) else {}
+    images = _context_image_map(context)
+    records: list[dict] = []
+    for item in context.get("alternates") or []:
+        if not isinstance(item, dict):
+            continue
+        url = str(item.get("url") or "").strip()
+        if not url:
+            continue
+        records.append({"section": str(item.get("section") or ""),
+                        "title": str(item.get("title") or url),
+                        "url": url,
+                        "image": str(item.get("image") or _lookup_image(images, url)),
+                        "item_price": _positive_price(item.get("price_value")),
+                        "delivered_total": _positive_price(item.get("delivered_total")),
+                        "quantity": max(1, int(item.get("quantity") or 1)),
+                        "source_url": str(item.get("original_url") or "")})
+    for record in extract_alternates_from_markdown(output, context):
+        key = _similar_url_key(record["url"])
+        existing = next((r for r in records if _similar_url_key(r["url"]) == key), None)
+        if existing is None:
+            records.append(record)
+            continue
+        if not existing.get("image") and record.get("image"):
+            existing["image"] = record["image"]
+        if existing.get("item_price") is None and record.get("item_price") is not None:
+            existing["item_price"] = record["item_price"]
+        if existing.get("delivered_total") is None and record.get("delivered_total") is not None:
+            existing["delivered_total"] = record["delivered_total"]
+        if record.get("section") and not existing.get("section"):
+            existing["section"] = record["section"]
+    return records
+
+
+def alternates_from_source_findings(findings: list[dict]) -> list[dict]:
+    records: list[dict] = []
+    for finding in findings or []:
+        if not isinstance(finding, dict):
+            continue
+        url = str(finding.get("offer_url") or "").strip()
+        if not url:
+            continue
+        records.append({"section": str(finding.get("section") or ""),
+                        "title": str(finding.get("offer_title") or url),
+                        "url": url,
+                        "image": str(finding.get("image") or ""),
+                        "item_price": _positive_price(finding.get("price")),
+                        "delivered_total": _positive_price(finding.get("new_total")),
+                        "quantity": max(1, int(finding.get("quantity") or 1)),
+                        "source_url": str(finding.get("product_url") or "")})
+    return records
+
+
+def joplin_find_note_by_titles(base_url: str, token: str, notebook_id: str,
+                               titles: tuple[str, ...]) -> dict | None:
+    notes = _joplin_items(base_url, token, "/notes", {"parent_id": notebook_id, "fields": "id,title"})
+    by_title: dict[str, dict] = {}
+    for item in notes:
+        key = str(item.get("title") or "").strip().lower()
+        if key:
+            by_title.setdefault(key, item)
+    for title in titles:
+        key = str(title or "").strip().lower()
+        if key in by_title:
+            return by_title[key]
+    return None
+
+
+def sync_wishlist_alternatives(base_url: str, token: str, notebook: str,
+                               alternates: list[dict]) -> dict:
+    """Append verified alternates to the cumulative wishlist alternatives note."""
+    records = [dict(record) for record in (alternates or [])
+               if isinstance(record, dict) and str(record.get("url") or "").strip()]
+    if not records:
+        return {"status": "skipped", "added": 0, "updated": 0, "total": 0, "title": ""}
+    notebook_item = joplin_find_notebook(base_url, token, notebook)
+    notebook_id = str(notebook_item["id"])
+    existing_note = joplin_find_note_by_titles(base_url, token, notebook_id, WISHLIST_ALTERNATIVES_TITLES)
+    existing_body = ""
+    existing_records: list[dict] = []
+    if existing_note:
+        note = joplin_get_note(base_url, token, str(existing_note["id"]))
+        existing_body = str(note.get("body") or "")
+        existing_records = parse_alternatives_markdown(existing_body)
+    merged, added, updated = merge_alternatives(existing_records, records)
+    if not merged:
+        return {"status": "skipped", "added": 0, "updated": 0, "total": 0, "title": ""}
+    body = render_alternatives_table(merged)
+    if existing_note:
+        title = str(existing_note.get("title") or WISHLIST_ALTERNATIVES_NOTE_TITLE)
+        if body.strip() == existing_body.strip():
+            return {"status": f"'{title}' is up to date ({len(merged)} total)", "added": 0,
+                    "updated": 0, "total": len(merged), "title": title, "created": False}
+        _joplin_request(base_url, token, "PUT",
+                        "/notes/" + urllib.parse.quote(str(existing_note["id"]), safe=""),
+                        payload={"body": body})
+        return {"status": f"Updated '{title}': {added} new, {len(merged)} total", "added": added,
+                "updated": updated, "total": len(merged), "title": title, "created": False}
+    title = WISHLIST_ALTERNATIVES_NOTE_TITLE
+    note = _joplin_request(base_url, token, "POST", "/notes", payload={
+        "title": title,
+        "body": body,
+        "parent_id": notebook_id,
+        "markup_language": 1,
+        "source_application": APP_NAME,
+    })
+    return {"status": f"Created '{title}': {len(merged)} product(s)", "added": added,
+            "updated": updated, "total": len(merged), "title": title, "created": True,
+            "note_id": str(note.get("id") or "")}
+
+
+def sync_and_persist_alternatives(base_url: str, token: str, notebook: str,
+                                 records: list[dict]) -> dict:
+    """Sync new alternates plus any persisted pending ones; queue on failure."""
+    import price_tracking
+    try:
+        pending = price_tracking.pending_alternatives()
+    except Exception:
+        pending = []
+    combined = list(pending) + [dict(record) for record in (records or [])
+                               if isinstance(record, dict) and record.get("url")]
+    if not combined:
+        return {"status": "skipped", "added": 0, "updated": 0, "total": 0, "title": ""}
+    try:
+        result = sync_wishlist_alternatives(base_url, token, notebook, combined)
+    except Exception:
+        try:
+            price_tracking.queue_pending_alternatives(records)
+        except Exception:
+            pass
+        raise
+    if pending:
+        try:
+            price_tracking.clear_pending_alternatives()
+        except Exception:
+            pass
+    return result
+
+
 def joplin_list_notebooks(base_url: str, token: str) -> list[dict]:
     return _joplin_items(base_url, token, "/folders", {"fields": "id,title,parent_id"})
 
@@ -4006,6 +4507,8 @@ def publish_markdown_to_joplin(
     title = f"{base} v{version}"
     if title in titles:
         title = f"{title} — {datetime.now():%Y-%m-%d %H-%M-%S}"
+    published_body = render_wishlist_note_table(
+        body, _context_image_map(_research_context_for_note(body)))
     note = _joplin_request(
         base_url,
         token,
@@ -4013,7 +4516,7 @@ def publish_markdown_to_joplin(
         "/notes",
         payload={
             "title": title,
-            "body": body,
+            "body": published_body,
             "parent_id": notebook_id,
             "markup_language": 1,
             "source_application": APP_NAME,
@@ -5150,6 +5653,9 @@ class WishlistApp:
             telegram_chat_id=self.telegram_chat_var.get().strip() if hasattr(self, "telegram_chat_var") else "",
             telegram_notify=bool(self.telegram_notify_var.get()) if hasattr(self, "telegram_notify_var") else True,
             browser_enabled=bool(self.browser_enabled_var.get()) if hasattr(self, "browser_enabled_var") else True,
+            joplin_url=self._joplin_setting("joplin_url_var"),
+            joplin_token=self._joplin_setting("joplin_token_var"),
+            joplin_notebook=self._joplin_setting("joplin_notebook_var"),
         )
         return snapshot
 
@@ -5182,11 +5688,44 @@ class WishlistApp:
                 self.bus.put(("console_log", "Source check", str(message)[:600]))
 
         try:
-            return source_price_checks.check_new_sources(
+            result = source_price_checks.check_new_sources(
                 added, settings=settings, cancelled=cancelled, progress=report)
         except Exception as exc:
             self.bus.put(("console_log", "Source check", f"New-source price check failed: {str(exc)[:200]}"))
             return {"error": "New-source price check failed."}
+        self._sync_source_findings_to_alternatives(result, settings)
+        return result
+
+
+    def _sync_source_findings_to_alternatives(self, result, settings) -> None:
+        """Append verified new-source better offers to the wishlist alternatives note."""
+        findings = result.get("findings") if isinstance(result, dict) else None
+        if not findings:
+            return
+        settings = settings if isinstance(settings, dict) else {}
+        base_url = str(settings.get("joplin_url") or "").strip()
+        token = str(settings.get("joplin_token") or "").strip()
+        notebook = str(settings.get("joplin_notebook") or "").strip()
+        records = alternates_from_source_findings(findings)
+        if not base_url or not token or not notebook:
+            try:
+                import price_tracking
+                price_tracking.queue_pending_alternatives(records)
+            except Exception:
+                pass
+            self.bus.put(("console_log", "Source check",
+                          "Wishlist alternatives update skipped: Joplin is not configured; saved for later."))
+            return
+        try:
+            status = sync_and_persist_alternatives(base_url, token, notebook, records)
+            if status.get("added") or status.get("created") or status.get("updated"):
+                self.bus.put(("console_log", "Source check",
+                              "Wishlist alternatives: " + str(status.get("status") or "updated")))
+                result["alternatives_added"] = int(status.get("added") or 0)
+                result["alternatives_note"] = str(status.get("title") or "")
+        except Exception as exc:
+            self.bus.put(("console_log", "Source check",
+                          "Wishlist alternatives update failed: " + str(exc)[:200]))
 
 
     def _on_discovery_complete(self, report) -> None:
@@ -5207,9 +5746,10 @@ class WishlistApp:
                 self._append_console(
                     "Source check",
                     f"Checked {checks.get('sources_checked', 0)} source(s), {checks.get('pages_checked', 0)} listing(s); "
-                    f"{checks.get('better_prices', 0)} better price(s), {checks.get('history_added', 0)} History update(s), "
+                    f"{checks.get('better_prices', 0)} better price(s), "
+                    f"{checks.get('alternatives_added', 0)} alternative(s) saved, "
                     f"{checks.get('alerts_sent', 0)} Telegram alert(s).")
-            if checks.get("history_added"):
+            if checks.get("history_added") or checks.get("alternatives_added"):
                 try:
                     self.refresh_history()
                 except Exception:
@@ -5761,9 +6301,20 @@ class WishlistApp:
                     output,
                     versions,
                 )
-                self.bus.put(("joplin_published", note, title, notebook_item, versions, notify_context))
             except Exception as exc:
                 self.bus.put(("joplin_error", str(exc), notify_context))
+                return
+            alternatives_status = ""
+            try:
+                alternates = alternates_from_research(output, _research_context_for(output))
+                result = sync_and_persist_alternatives(base_url, token, notebook, alternates)
+                if result and str(result.get("status") or "") != "skipped":
+                    alternatives_status = str(result.get("status") or "")
+            except Exception as exc:
+                alternatives_status = "Wishlist alternatives update failed: " + " ".join(str(exc).split())[:180]
+            if alternatives_status:
+                notify_context["alternatives_status"] = alternatives_status
+            self.bus.put(("joplin_published", note, title, notebook_item, versions, notify_context))
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -6524,7 +7075,12 @@ class WishlistApp:
             joplin_status = f"Published '{title}' to {notebook_title}"
             self.joplin_status_var.set(joplin_status + ".")
             if auto_context:
+                alternatives_status = str(auto_context.get("alternatives_status") or "").strip()
+                if alternatives_status:
+                    joplin_status = f"{joplin_status} · {alternatives_status}"
                 self.status_var.set(f"Research complete · published '{title}' to Joplin ({notebook_title}).")
+                if alternatives_status:
+                    self._append_console("Joplin", alternatives_status)
                 self._append_console("Joplin", f"Auto-published '{title}' to {notebook_title}.")
                 self._notify_research_complete(
                     auto_context.get("output", ""),

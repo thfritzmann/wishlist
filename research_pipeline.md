@@ -54,3 +54,9 @@
 - Keep section order. Sort source blocks by their cheapest delivered choice and add each section's cheapest delivered choices to its total in the heading: `## Section — $X total`. Unpriced references contribute no invented amount.
 - Retain unavailable or unknown original prices as references only; they cannot become purchasable choices without verification.
 - Return the complete updated Markdown without a preface or code fence. Never invent product URLs, prices, fees, stock or certificates.
+
+## Publishing layout and History scope
+
+- The Markdown above stays the working format. When publishing to Joplin, the wishlist note and the cumulative `wishlist alternatives` note use the same layout: one Markdown table per section with one product per row and `Name | Image | Price` columns, where every cell in a row (name, image, price) links to the product page. A product without an image shows a linked `No image` cell; an unpriced product shows a linked `—` cell.
+- The wishlist note contains only wishlist products; `(&)` alternates are omitted from it. Alternates are appended cumulatively to the `wishlist alternatives` note, keeping previous entries and never adding duplicates (deduped by canonical URL and retailer product identity).
+- History tracks wishlist products only. Alternate products and new-source better-price offers are never added to History as separate tracked rows; they go to the `wishlist alternatives` note, while the original History row shows the best price found.

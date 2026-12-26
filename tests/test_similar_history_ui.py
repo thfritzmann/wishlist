@@ -122,6 +122,9 @@ class SimilarHistoryUITests(unittest.TestCase):
         self.stack.enter_context(patch.object(app.wishlist_browser, "set_enabled"))
         self.stack.enter_context(patch.object(app.WishlistApp, "_browser_status_text", return_value="Ready"))
         self.listed = self.stack.enter_context(patch.object(price_tracking, "list_tracked", return_value=[]))
+        self.stack.enter_context(patch.object(price_tracking, "pending_alternatives", return_value=[]))
+        self.stack.enter_context(patch.object(price_tracking, "queue_pending_alternatives"))
+        self.stack.enter_context(patch.object(price_tracking, "clear_pending_alternatives"))
         self.stack.enter_context(patch.object(price_tracking, "get_settings", return_value={"enabled": True, "time": "07:00"}))
         self.state = self.stack.enter_context(patch.object(price_tracking, "status", return_value={"last_day": "", "status": "Ready"}))
         self.stack.enter_context(patch.object(app.price_history, "series", return_value=[]))
@@ -509,32 +512,55 @@ class SimilarHistoryUITests(unittest.TestCase):
         self.assertEqual(event[1], "Source check")
         self.assertIn("Better price found", event[2])
 
-    def test_discovery_completion_logs_new_sources_and_refreshes_history_after_updates(self):
+    def test_source_findings_go_to_alternatives_note_instead_of_history(self):
+        self.ui.joplin_url_var.set("http://127.0.0.1:41184")
+        self.ui.joplin_token_var.set("token")
+        self.ui.joplin_notebook_var.set("02 notes")
+        result = {"findings": [{
+            "offer_url": "https://newshop.com/products/mint", "offer_title": "Mint Floss",
+            "price": 10.0, "new_total": 12.0, "quantity": 1, "section": "Home",
+            "image": "https://img.example/mint.jpg", "product_url": "https://oldshop.com/p/x",
+        }]}
+        with patch.object(app, "sync_wishlist_alternatives", return_value={
+                "status": "Updated 'wishlist alternates': 1 new, 2 total", "added": 1,
+                "title": "wishlist alternates", "created": False}) as sync:
+            self.ui._sync_source_findings_to_alternatives(result, {
+                "joplin_url": "http://127.0.0.1:41184", "joplin_token": "token",
+                "joplin_notebook": "02 notes"})
+        sync.assert_called_once()
+        records = sync.call_args.args[3]
+        self.assertEqual(records[0]["url"], "https://newshop.com/products/mint")
+        self.assertEqual(records[0]["image"], "https://img.example/mint.jpg")
+        self.assertEqual(records[0]["section"], "Home")
+        self.assertEqual(result["alternatives_added"], 1)
+        self.assertNotIn("history_added", result)
+
+    def test_discovery_completion_logs_new_sources_and_alternatives(self):
         self.ui.discovery.running = True
         self.ui.discovery.token = 9
         report = {"status": "completed", "added": 1,
                   "added_sites": [{"host": "newshop.com", "title": "New Shop",
                                    "url": "https://newshop.com/products/x", "categories": ["home"]}],
                   "source_checks": {"sources_checked": 1, "pages_checked": 2, "better_prices": 1,
-                                    "history_added": 1, "alerts_sent": 1}}
+                                    "alternatives_added": 1, "alerts_sent": 1}}
         with patch.object(self.ui, "refresh_history") as refresh:
             self.ui._handle_queue_event(("discovery_done", 9, report))
         refresh.assert_called_once()
         joined = "\n".join(self.ui.console_lines)
         self.assertIn("New library source(s): newshop.com", joined)
-        self.assertIn("1 better price(s), 1 History update(s), 1 Telegram alert(s)", joined)
-        self.assertIn("Found 1 better price(s) and updated History.", self.ui.discovery_status_var.get())
+        self.assertIn("1 better price(s), 1 alternative(s) saved, 1 Telegram alert(s)", joined)
+        self.assertIn("Found 1 better price(s) added to wishlist alternatives.", self.ui.discovery_status_var.get())
 
-    def test_discovery_completion_without_history_updates_does_not_refresh_history(self):
+    def test_discovery_completion_without_updates_does_not_refresh_history(self):
         self.ui.discovery.running = True
         self.ui.discovery.token = 10
         report = {"status": "completed", "added": 0, "added_sites": [],
                   "source_checks": {"sources_checked": 0, "pages_checked": 0, "better_prices": 0,
-                                    "history_added": 0, "alerts_sent": 0}}
+                                    "history_added": 0, "alternatives_added": 0, "alerts_sent": 0}}
         with patch.object(self.ui, "refresh_history") as refresh:
             self.ui._handle_queue_event(("discovery_done", 10, report))
         refresh.assert_not_called()
-        self.assertIn("0 History update(s)", "\n".join(self.ui.console_lines))
+        self.assertIn("0 alternative(s) saved", "\n".join(self.ui.console_lines))
 
     def test_console_schedule_row_reports_next_search_time_and_edge_inputs(self):
         var = self.ui.console_next_search_var
@@ -760,6 +786,7 @@ class SimilarHistoryUITests(unittest.TestCase):
             return published, "wishlist v1", notebook
 
         with patch.object(app, "publish_markdown_to_joplin", side_effect=fake_publish) as publish, \
+             patch.object(app, "sync_wishlist_alternatives") as sync, \
              patch.object(app, "record_history", return_value={"points": 0}), \
              patch.object(self.ui, "refresh_history"), \
              patch.object(self.ui, "_notify_research_complete") as notify:
@@ -771,6 +798,7 @@ class SimilarHistoryUITests(unittest.TestCase):
             self.assertIn("Publishing completed wishlist to Joplin", self.ui.console_lines[-1])
             DeferredThread.jobs.pop()()
             publish.assert_called_once()
+            sync.assert_not_called()
             args = publish.call_args.args
             self.assertEqual(args[:4], ("http://127.0.0.1:41184", "token", "02 notes", "wishlist"))
             self.assertEqual(args[4], output.strip())
@@ -784,6 +812,42 @@ class SimilarHistoryUITests(unittest.TestCase):
         notify.assert_called_once()
         self.assertEqual(notify.call_args.kwargs["joplin_status"], "Published 'wishlist v1' to 02 notes")
         self.assertEqual(self.ui.joplin_status_var.get(), "Published 'wishlist v1' to 02 notes.")
+
+    def test_auto_publish_appends_alternates_to_wishlist_alternatives_note(self):
+        DeferredThread.jobs.clear()
+        self.ui.joplin_token_var.set("token")
+        output = (
+            "## bathroom — $17.03 total\n\n"
+            "- [Widget](https://example.com/p/1) — $10.00 -> $15.00 delivered\n"
+            "    - (&) 1 -> [Widget Alt](https://example.com/p/2) — $5.00 -> $9.00 delivered\n"
+        )
+        published = {"id": "note1", "title": "wishlist v1"}
+        notebook = {"id": "nb1", "title": "02 notes"}
+
+        def fake_publish(base_url, token, target, base_name, body, versions):
+            versions[base_name] = 1
+            return published, "wishlist v1", notebook
+
+        with patch.object(app, "publish_markdown_to_joplin", side_effect=fake_publish), \
+             patch.object(app, "sync_wishlist_alternatives",
+                          return_value={"status": "Updated 'wishlist alternates': 1 new, 4 total",
+                                        "added": 1, "title": "wishlist alternates", "created": False}) as sync, \
+             patch.object(app, "record_history", return_value={"points": 0}), \
+             patch.object(self.ui, "refresh_history"), \
+             patch.object(self.ui, "_notify_research_complete") as notify:
+            self._research_done(output)
+            DeferredThread.jobs.pop()()
+            sync.assert_called_once()
+            args = sync.call_args.args
+            self.assertEqual(args[:3], ("http://127.0.0.1:41184", "token", "02 notes"))
+            self.assertEqual(len(args[3]), 1)
+            self.assertEqual(args[3][0]["url"], "https://example.com/p/2")
+            self.assertEqual(args[3][0]["section"], "bathroom")
+            event = self.ui.bus.get_nowait()
+            self.assertEqual(event[0], "joplin_published")
+            self.ui._handle_queue_event(event)
+        self.assertIn("Updated 'wishlist alternates': 1 new, 4 total", "\n".join(self.ui.console_lines))
+        self.assertIn("Updated 'wishlist alternates': 1 new, 4 total", notify.call_args.kwargs["joplin_status"])
 
     def test_auto_publish_failure_notifies_without_modal_error(self):
         DeferredThread.jobs.clear()

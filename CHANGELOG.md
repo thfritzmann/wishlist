@@ -4,12 +4,23 @@ This is the active version-history document for Wishlist Researcher. It records
 each released version, the user-visible changes, and the research pipeline used
 by that version.
 
-- Current version: **2.6.7**
+- Current version: **2.7.0**
 - Current pipeline: [research_pipeline.md](research_pipeline.md)
 - Pipeline snapshots: [docs/pipelines](docs/pipelines)
 - Improvement recommendations: [RECOMMENDATIONS.md](RECOMMENDATIONS.md)
 
 ## Version history
+
+### v2.7.0 — 2026-12-26
+
+- Add a cumulative **wishlist alternatives** note in Joplin. Every alternate product found during a run (wishlist similar alternates and better-price offers found while checking newly discovered library sources) is appended to the note, existing entries are kept across runs, and duplicate entries are never added. The note reuses an existing `wishlist alternates` note in the same notebook and migrates its legacy `(&)` bullets to the table layout on the next sync.
+- Publish the wishlist note and the wishlist alternatives note in the same layout: a Markdown table per section with one product per row and **Name | Image | Price** columns. Every cell in a product row (name, image, price) is hyperlinked to the product page. Product images are extracted from the merchant page's JSON-LD Product data, Open Graph/Twitter metadata, product image candidates and merchant payloads (Target, Walmart, Amazon, Etsy, eBay); a product without an image shows a linked `No image` cell and an unpriced product shows a linked `—` cell.
+- The canonical research output and Joplin version increment behavior are unchanged: `wishlist v6` bullet output with `(&)` alternates stays the working format, and the wishlist note itself now contains only wishlist products (alternates live in the alternatives note).
+- Scope History to wishlist products only: alternate and new-source offers are no longer added to History as tracked rows. Existing non-original History rows, events and best-offer state are removed once by an automatic database migration. Better prices found at newly discovered sources still update the original History product's best-price status and send Telegram alerts, and are saved to the wishlist alternatives note.
+- Alternative products that cannot be synced immediately (Joplin not configured or temporarily unavailable) are queued in the local History database and retried on the next sync. Headless `--joplin` publishes also sync the alternatives note.
+- Regression suite expanded to 641 tests, including image extraction, table rendering and round-trip parsing, cumulative merge and dedupe, Joplin create/update/skip handling, pending retry queue, History originals-only migration, and source findings routed to the alternatives note.
+
+**Pipeline snapshot:** [docs/pipelines/v2.7.0.md](docs/pipelines/v2.7.0.md)
 
 ### v2.6.7 — 2026-12-24
 

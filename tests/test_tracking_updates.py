@@ -154,7 +154,7 @@ class TrackingUpdateTests(unittest.TestCase):
         shown = message.count('DOWN: Camera')
         self.assertIn(f'And {100 - shown} more price change(s) in History.', message)
 
-    def test_verified_same_offer_enrolls_separately_and_alerts_on_its_own_url(self):
+    def test_verified_same_offer_is_not_added_to_history(self):
         self.enroll()
         other = 'https://other.example/products/camera?color=red'
         identity = {'gtin13': '1234567890123'}
@@ -163,15 +163,11 @@ class TrackingUpdateTests(unittest.TestCase):
                              'quantity': 2, 'currency': 'USD', 'verification_state': 'merchant',
                              'identifiers': identity, 'variants': {'color': 'red'}}], path=self.path)
         watches = tracking.list_tracked(path=self.path)
-        self.assertEqual({row['url'] for row in watches}, {URL, other})
-        self.assertEqual(len({row['key'] for row in watches}), 2)
-        def fetch(url, zipcode):
-            return self.facts(40, other, identifiers=identity, variants={'color': 'red'}) if url == other else self.facts(100)
+        self.assertEqual({row['url'] for row in watches}, {URL})
+        self.assertEqual(len({row['key'] for row in watches}), 1)
         tracking.run_daily(path=self.path, settings=self.settings, now=NOW, mode='hourly',
-                           fetcher=fetch, sender=self.sender)
-        self.assertEqual(self.sender.call_count, 1)
-        self.assertIn(other, self.sender.call_args.args[2])
-        self.assertIn('Delivered estimate (2 unit(s))', self.sender.call_args.args[2])
+                           fetcher=lambda url, zipcode: self.facts(100, url), sender=self.sender)
+        self.assertEqual(self.sender.call_count, 0)
 
     def test_mixed_delivered_drop_is_drained_immediately_before_next_fetch(self):
         self.enroll(title='A camera')

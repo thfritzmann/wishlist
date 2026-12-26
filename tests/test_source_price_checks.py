@@ -76,15 +76,15 @@ class SourcePriceCheckTests(unittest.TestCase):
         self.assertEqual(
             (summary['sources_checked'], summary['products_checked'], summary['pages_checked'],
              summary['better_prices'], summary['history_added'], summary['alerts_sent']),
-            (1, 1, 1, 1, 1, 1))
+            (1, 1, 1, 1, 0, 1))
+        self.assertEqual(summary['alternatives_added'], 1)
         finding = summary['findings'][0]
         self.assertEqual((finding['host'], finding['match'], finding['old_total'], finding['new_total']),
                          ('newshop.com', 'exact product match', 150.0, 100.0))
         self.assertEqual(finding['offer_key'], offer_url)
         rows = {row['key']: row for row in price_tracking.list_tracked(path=self.path)}
-        self.assertIn(offer_url, rows)
-        self.assertAlmostEqual(rows[offer_url]['baseline_total'], 100.0)
-        self.assertEqual(rows[offer_url]['url'], offer_url)
+        self.assertNotIn(offer_url, rows, 'alternates must never become History rows')
+        self.assertIn(offer_url, price_tracking.alternative_urls(self.path))
         original = rows['OLD-1']
         self.assertEqual(original['status'], 'Best found: $100.00 at newshop.com')
         self.assertEqual(price_tracking.best_offer('OLD-1', self.path),
@@ -141,12 +141,7 @@ class SourcePriceCheckTests(unittest.TestCase):
         self.assertNotEqual(self.tracked('OLD-2')['status'], 'Best found: $200.00 at newshop.com')
 
         existing = 'https://secondshop.com/products/already-recorded'
-        price_history.record_run([{
-            'product_key': existing, 'url': existing, 'title': 'Existing offer',
-            'kind': price_history.KIND_SIMILAR, 'vendor': 'secondshop.com',
-            'item_price': 90.0, 'delivered_total': 90.0, 'currency': 'USD',
-            'verification_state': 'merchant', 'quantity': 1, 'zipcode': '', 'tax_rate': 0,
-        }], provider='fixture', source_name='fixture', path=self.path)
+        price_tracking.remember_alternative_urls([existing], path=self.path)
         self.watch('OLD-3', 'Mint dental floss', 'https://othershop.com/products/floss', 180.0)
         fetcher = Mock()
         summary = source_price_checks.check_new_sources(
@@ -456,12 +451,14 @@ class SourcePriceCheckTests(unittest.TestCase):
                 fetcher=lambda target, zipcode: _page(target, 'Mint dental floss', 100.0,
                                                       identifiers={'gtin': '0123456789012'}),
                 sender=sender, progress=lambda event: None)
-        self.assertEqual((summary['better_prices'], summary['history_added'], summary['alerts_sent']), (1, 1, 0))
+        self.assertEqual((summary['better_prices'], summary['history_added'], summary['alerts_sent']), (1, 0, 0))
+        self.assertEqual(summary['alternatives_added'], 1)
         self.assertTrue(any('Telegram alert failed' in item for item in summary['errors']))
         sender.assert_called_once()
         self.assertEqual(self.tracked('OLD-TG')['status'], 'Best found: $100.00 at newshop.com')
         self.assertEqual(price_tracking.best_offer('OLD-TG', self.path)['total'], 100.0)
-        self.assertIn(url, {row['key'] for row in price_tracking.list_tracked(path=self.path)})
+        self.assertNotIn(url, {row['key'] for row in price_tracking.list_tracked(path=self.path)})
+        self.assertIn(url, price_tracking.alternative_urls(self.path))
 
     def test_best_offers_lower_within_one_call_and_checked_sources_are_not_reprocessed(self):
         self.watch('OLD-MULTI', 'Mint dental floss', 'https://oldshop.com/products/multi', 150.0,

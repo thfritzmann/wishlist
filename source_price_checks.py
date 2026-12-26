@@ -3,8 +3,9 @@
 When idle site discovery adds a shopping source, this module looks for the
 user's tracked History products at that source through Shopify's keyless Global
 Catalog, verifies each candidate product page with the same merchant-evidence
-rules used by research, records genuinely cheaper verified offers in History,
-and prepares Telegram alert payloads. It never touches Tk; the desktop owns
+rules used by research, queues genuinely cheaper verified offers for the
+cumulative wishlist alternatives note (never History), and prepares Telegram
+alert payloads. It never touches Tk; the desktop owns
 scheduling, cancellation and display.
 """
 from __future__ import annotations
@@ -174,19 +175,27 @@ def _candidate_title_relevant(app, query, candidate):
 
 
 def _recorded_urls(path=None):
-    """One query for every URL already stored in History points."""
+    """URLs already stored in History or saved as wishlist alternatives."""
+    urls = set()
     try:
         with closing(price_history.connect(path)) as db:
-            return {str(row[0]) for row in db.execute(
+            urls = {str(row[0]) for row in db.execute(
                 "SELECT DISTINCT url FROM points WHERE url IS NOT NULL AND url != ''")}
     except Exception:
-        return set()
+        pass
+    try:
+        urls |= price_tracking.alternative_urls(path)
+    except Exception:
+        pass
+    return urls
 
 
 def _already_recorded(url, path=None):
     target = ' '.join(str(url or '').split()).strip()
     if not target:
         return False
+    if target in _recorded_urls(path):
+        return True
     try:
         with closing(price_history.connect(path)) as db:
             return db.execute('SELECT 1 FROM points WHERE url=? LIMIT 1', (target,)).fetchone() is not None
@@ -343,7 +352,7 @@ def check_new_sources(sources, *, settings=None, path=None, progress=None, cance
     verified cheaper offers.
     """
     summary = dict(sources_checked=0, products_checked=0, pages_checked=0, better_prices=0,
-                   history_added=0, alerts_sent=0, skipped=0, errors=[], findings=[],
+                   history_added=0, alternatives_added=0, alerts_sent=0, skipped=0, errors=[], findings=[],
                    throttled=False, retry_after=0)
 
     def emit(message, **fields):
@@ -571,40 +580,24 @@ def check_new_sources(sources, *, settings=None, path=None, progress=None, cance
                     offer_title = _clean(page.get('title') or page.get('page_title')
                                          or candidate.get('title') or original['title']) or product_label
                     offer_key = _offer_key(app, url)
-                    kind = price_history.KIND_SAME if match == 'exact' else price_history.KIND_SIMILAR
-                    point = {
-                        'product_key': offer_key,
-                        'url': url,
-                        'title': offer_title,
-                        'section': watch.get('section') or '',
-                        'kind': kind,
-                        'vendor': host,
-                        'item_price': price,
-                        'delivered_total': new_total,
-                        'quantity': quantity,
-                        'zipcode': zipcode,
-                        'tax_rate': tax_rate,
-                        'shipping': shipping,
-                        'currency': 'USD',
-                        'verification_state': 'merchant',
-                        'reenroll': True,
-                        'identifiers': page.get('identifiers') or '',
-                        'variants': page.get('variants') if isinstance(page.get('variants'), dict) else {},
-                        'brand': str(page.get('brand') or ''),
-                        'source_url': str(watch.get('url') or ''),
-                    }
-                    saved = price_history.record_run([point], provider='New-source price check',
-                                                     source_name='New source · ' + host, path=path)
-                    if saved.get('points'):
-                        summary['history_added'] += int(saved.get('points') or 0)
+                    # Alternates never enter History (which is wishlist-only).
+                    # Remember the URL for dedupe and append it to the cumulative
+                    # wishlist alternatives note instead.
+                    try:
+                        price_tracking.remember_alternative_urls([url], path=path)
+                    except Exception:
+                        pass
+                    summary['alternatives_added'] += 1
                     recorded_urls.add(url)
                     finding = dict(
                         host=host,
                         source_host=host,
                         product=str(watch.get('title') or original['title']),
+                        section=str(watch.get('section') or ''),
                         product_url=str(watch.get('url') or ''),
                         offer_url=url,
                         offer_title=offer_title,
+                        image=str(page.get('image') or ''),
                         price=price,
                         old_total=previous_best,
                         new_total=new_total,
@@ -624,7 +617,7 @@ def check_new_sources(sources, *, settings=None, path=None, progress=None, cance
                     except Exception:
                         pass
                     emit(f'Better price found for {product_label} at {host}: '
-                         f'${previous_best:,.2f} -> ${new_total:,.2f} delivered; added to History.',
+                         f'${previous_best:,.2f} -> ${new_total:,.2f} delivered; added to wishlist alternatives.',
                          host=host, completed=source_index, total=total_sources)
                     if target:
                         try:

@@ -230,6 +230,19 @@ def run(args) -> int:
             log(f"Joplin: created '{title}' in {notebook_item.get('title', notebook)}", quiet=quiet)
         except Exception as exc:
             log(f"Joplin publish failed: {exc}", quiet=quiet)
+        try:
+            notebook = settings.get("joplin_notebook", app.JOPLIN_DEFAULT_NOTEBOOK)
+            alternates = app.alternates_from_research(output, app._research_context_for(output))
+            alt = app.sync_and_persist_alternatives(
+                settings.get("joplin_url", app.JOPLIN_DEFAULT_URL),
+                settings.get("joplin_token", ""),
+                notebook,
+                alternates,
+            )
+            if alt.get("status") and alt.get("status") != "skipped":
+                log("Joplin: " + str(alt.get("status")), quiet=quiet)
+        except Exception as exc:
+            log(f"Wishlist alternatives update failed: {exc}", quiet=quiet)
 
     if args.notify:
         try:

@@ -196,17 +196,21 @@ class IdleDiscovery:
             self.next_run = self.clock() + 1800
             self.status('The search provider is rate-limiting site discovery; it will retry later.')
         elif report.get('status') in {'error', 'budget_exhausted'} and not report.get('added'):
-            history_added = checks.get('history_added')
-            if type(history_added) is int and history_added > 0:
-                self.status(f'Found {history_added} better price(s) at new sources and updated History.')
+            saved = checks.get('alternatives_added')
+            if type(saved) is not int or saved <= 0:
+                saved = checks.get('history_added')
+            if type(saved) is int and saved > 0:
+                self.status(f'Found {saved} better price(s) at new sources and added them to wishlist alternatives.')
             else:
                 self.status('Site discovery could not complete; it will retry later.')
         else:
             count = report.get('added')
             count = count if type(count) is int and 0 <= count <= 3 else 0
-            history_added = checks.get('history_added')
-            if type(history_added) is int and history_added > 0:
-                self.status(f'Added {count} screened shopping site(s). Found {history_added} better price(s) and updated History.')
+            saved = checks.get('alternatives_added')
+            if type(saved) is not int or saved <= 0:
+                saved = checks.get('history_added')
+            if type(saved) is int and saved > 0:
+                self.status(f'Added {count} screened shopping site(s). Found {saved} better price(s) added to wishlist alternatives.')
             else:
                 self.status(f'Added {count} screened shopping site(s). Delivery and merchant safety remain unverified.')
         if (checks.get('throttled') and not self.cancel.is_set()

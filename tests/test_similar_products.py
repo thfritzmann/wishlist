@@ -257,16 +257,16 @@ class SimilarProductsTests(unittest.TestCase):
         with self.sources(pages)[0], self.sources(pages)[1], ThreadPoolExecutor(max_workers=1) as pool:
             output = pool.submit(app.finalize_research_output, TEXT, TEXT, [missing()], 10, '60646').result()
         points = app.history_points(output)
-        self.assertEqual(len(points), 11)
+        self.assertEqual(len(points), 1, 'History keeps only the wishlist product, never alternates')
+        self.assertEqual(points[0]['kind'], 'original')
+        self.assertEqual(points[0]['url'], SOURCE)
         self.assertIsNone(points[0]['item_price'])
         self.assertIsNone(points[0]['delivered_total'])
         self.assertEqual(points[0]['verification_state'], 'unknown')
-        choices = [point for point in points if point['kind'] == 'similar']
-        self.assertEqual(len({point['product_key'] for point in choices}), 10)
-        self.assertTrue(all(point['verification_state'] == 'merchant' for point in choices))
-        self.assertTrue(all(point['zipcode'] == '60646' and point['tax_rate'] == 10 for point in choices))
-        self.assertTrue(all(point['source_url'] == SOURCE for point in choices))
+        self.assertFalse(any(point['kind'] in {'similar', 'same', 'alternative'} for point in points))
         self.assertTrue(all(point['verification_state'] == 'unknown' for point in app.history_points(output + '\n')))
+        alternates = app.alternates_from_research(output, app._research_context_for(output))
+        self.assertEqual(len(alternates), 10, 'the ten alternates still feed the alternatives note')
 
     def test_output_proof_is_bounded_and_expires_instead_of_promoting_old_markup(self):
         pages = [floss(1)]
