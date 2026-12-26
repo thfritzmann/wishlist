@@ -40,15 +40,18 @@ from web_research import (
     duckduckgo_search,
     extract_product_links,
     fetch_product_page,
+    looks_like_image_url,
     marketplace_queries,
+    markdown_table_cells,
     normalize_product_url,
     product_identity,
+    scan_markdown_links,
     urls_equivalent,
 )
 
 
 APP_NAME = "Wishlist Researcher"
-APP_VERSION = "2.7.1"
+APP_VERSION = "2.7.2"
 ACCENT = "#176cba"
 LIGHT_THEME = {
     "canvas": "#f0f4f8",
@@ -232,9 +235,6 @@ def _is_alternate_line(line: str) -> bool:
 
 
 SECTION_BREAK_RE = re.compile(r"^ {0,3}(?:(?:\*\s*){3,}|(?:-\s*){3,}|(?:_\s*){3,})$")
-SECTION_TOTAL_RE = re.compile(
-    r"\s+[\u2014\u2013-]\s+\\?\$\s*([\d,]+(?:\.\d{1,2})?)\s+total\b", re.IGNORECASE
-)
 
 
 def _is_standalone_marker(line: str) -> bool:
@@ -1051,8 +1051,12 @@ def clean_url(url: str) -> str:
 
 
 def urls_in_text(text: str) -> list[str]:
-    urls = [clean_url(url) for url in LINK_RE.findall(text)]
-    urls.extend(clean_url(url) for url in RAW_URL_RE.findall(text))
+    links, spans = scan_markdown_links(text)
+    urls = [clean_url(url) for _, _, _, url in links if re.match(r"https?://", url, re.IGNORECASE)]
+    urls.extend(
+        clean_url(match.group(0)) for match in RAW_URL_RE.finditer(text)
+        if not any(start <= match.start() < end for start, end in spans)
+    )
     return urls
 
 
@@ -1132,10 +1136,18 @@ def option_coverage(markdown: str) -> dict[str, int]:
 
 
 def _first_link(line: str) -> tuple[str, str]:
-    match = LABELED_LINK_RE.search(line)
-    if not match:
-        return "", ""
-    return match.group(1).strip(), match.group(2).strip()
+    """Return the first product-page link's label and URL.
+
+    Markdown images are skipped, linked images resolve to their outer link,
+    and direct image-file URLs are never treated as products.
+    """
+    links, _ = scan_markdown_links(line)
+    for _, _, label, url in links:
+        url = url.strip()
+        if not re.match(r"https?://", url, re.IGNORECASE) or looks_like_image_url(url):
+            continue
+        return label.strip(), url
+    return "", ""
 
 
 def _item_price(line: str) -> float | None:
@@ -1726,12 +1738,11 @@ def sort_section_products(markdown: str) -> str:
     lines = markdown.splitlines()
     rows = [(index, LIST_ITEM_RE.match(line)) for index, line in enumerate(lines)]
     indents = [len(match.group(1)) for _, match in rows if match]
-    if not indents:
-        return markdown
-    top_indent = min(indents)
-    if not any(item and len(item.group(1)) == top_indent and urls_in_text(line)
-               and not _is_alternate_line(line) and not _explicit_option_item(line)
-               for line, (_, item) in zip(lines, rows)):
+    top_indent = min(indents) if indents else 0
+    has_bullet_products = any(item and len(item.group(1)) == top_indent and urls_in_text(line)
+                              and not _is_alternate_line(line) and not _explicit_option_item(line)
+                              for line, (_, item) in zip(lines, rows))
+    if not has_bullet_products and not any(_table_product_row_data(line) for line in lines):
         # No products to sort (for example a `* * *` separator section);
         # keep its spacing exactly as supplied.
         return markdown
@@ -1786,7 +1797,7 @@ def sort_section_products(markdown: str) -> str:
             if output and output[-1].strip():
                 output.append("")
             output.append(section["heading"])
-        output.extend(section["leading"])
+        output.extend(_sort_product_table_lines(section["leading"]))
         products = section["products"]
         products.sort(key=lambda item: (item[0] is None, item[0] if item[0] is not None else 0.0))
         for _, block in products:
@@ -1794,7 +1805,7 @@ def sort_section_products(markdown: str) -> str:
                 output.append("")
             output.extend(block)
         if section["trailing"]:
-            trailing = list(section["trailing"])
+            trailing = _sort_product_table_lines(list(section["trailing"]))
             if output and output[-1].strip() and trailing and trailing[0].strip():
                 output.append("")
             output.extend(trailing)
@@ -1802,150 +1813,122 @@ def sort_section_products(markdown: str) -> str:
     return text + ("\n\n" if sections and sections[-1]["trailing"] else "\n")
 
 
-def _section_sort_total(text: str) -> float | None:
-    """Return a section's delivered total from its heading or product rows."""
-    lines = str(text or "").splitlines()
-    if not lines:
+def _is_table_line(line: str) -> bool:
+    return str(line or "").strip().startswith("|")
+
+
+def _table_header_line(line: str) -> bool:
+    if not _is_table_line(line):
+        return False
+    cells = [cell.strip().lower() for cell in _split_table_cells(line)]
+    return len(cells) >= 3 and cells[0] == "name" and cells[-1] == "price"
+
+
+def _strip_orphan_product_headers(lines: list[str]) -> list[str]:
+    """Drop `Name | Image | Price` headers that have no product rows beneath them."""
+    result: list[str] = []
+    index = 0
+    while index < len(lines):
+        line = lines[index]
+        if _table_header_line(line):
+            look = index + 1
+            while (look < len(lines) and (_table_header_line(lines[look])
+                                          or _table_separator_line(lines[look])
+                                          or not lines[look].strip())):
+                look += 1
+            if not (look < len(lines) and _table_product_row_data(lines[look])):
+                index += 1
+                while index < len(lines) and (_table_separator_line(lines[index])
+                                              or _table_header_line(lines[index])):
+                    index += 1
+                continue
+        result.append(line)
+        index += 1
+    return result
+
+
+def _table_separator_line(line: str) -> bool:
+    stripped = str(line or "").strip()
+    return bool(stripped.startswith("|") and "-" in stripped
+                and re.fullmatch(r"\|?[\s:|-]+\|?", stripped))
+
+
+def _table_product_row_data(row: str) -> bool:
+    if not _is_table_line(row) or _table_header_line(row) or _table_separator_line(row):
+        return False
+    cells = _split_table_cells(row)
+    if not cells:
+        return False
+    return bool(_first_link(cells[0].replace("\\|", "|"))[1])
+
+
+def _table_row_price_value(row: str) -> float | None:
+    cells = _split_table_cells(row)
+    if len(cells) < 2:
         return None
-    for candidate in (lines[0], (add_section_totals(text).splitlines() or [""])[0]):
-        heading = HEADING_RE.match(candidate)
-        if not heading:
+    _, total, _ = _parse_table_price_cell(cells[-1])
+    if total is not None:
+        return total
+    item_price, _, _ = _parse_table_price_cell(cells[-1])
+    return item_price
+
+
+def _table_sort_key(row: str) -> tuple[int, int, float]:
+    """Sort key for a product table: headers first, priced rows by delivered total."""
+    if _table_header_line(row) or _table_separator_line(row):
+        return (0, 0, 0.0)
+    if not _table_product_row_data(row):
+        return (2, 0, 0.0)
+    value = _table_row_price_value(row)
+    return (1, 1 if value is None else 0, value or 0.0)
+
+
+def _sort_product_table_lines(lines: list[str]) -> list[str]:
+    """Sort product-table rows within each contiguous table by delivered total."""
+    output: list[str] = []
+    index = 0
+    while index < len(lines):
+        if not _is_table_line(lines[index]):
+            output.append(lines[index])
+            index += 1
             continue
-        match = SECTION_TOTAL_RE.search(heading.group(2))
-        if match:
-            value = _money_value(match.group(1))
-            if value is not None and value > 0:
-                return value
-    return None
-
-
-def _section_heading_depth(lines: list[str]) -> int | None:
-    """Pick the heading level that defines document sections."""
-    counts: dict[int, int] = {}
-    for line in lines:
-        heading = HEADING_RE.match(line)
-        if heading:
-            depth = len(heading.group(1))
-            counts[depth] = counts.get(depth, 0) + 1
-    for depth in sorted(counts):
-        if counts[depth] >= 2:
-            return depth
-    return None
-
-
-def sort_sections_by_total(markdown: str) -> str:
-    """Order sections from lowest to highest delivered total.
-
-    Sections without a verified total keep their relative order after priced
-    sections. Sections marked `need research` (and anything nested under them)
-    stay in place and are never moved.
-    """
-    text = str(markdown or "")
-    lines = text.splitlines(keepends=True)
-    depth = _section_heading_depth([line.rstrip("\r\n") for line in lines])
-    if depth is None:
-        return markdown
-    preamble: list[str] = []
-    sections: list[dict] = []
-    for line in lines:
-        heading = HEADING_RE.match(line.rstrip("\r\n"))
-        if heading and len(heading.group(1)) == depth:
-            sections.append({
-                "header": line,
-                "lines": [],
-                "protected": bool(NEED_RESEARCH_RE.search(heading.group(2))),
-            })
-            continue
-        if not sections:
-            preamble.append(line)
-            continue
-        sections[-1]["lines"].append(line)
-        if heading and NEED_RESEARCH_RE.search(heading.group(2)):
-            sections[-1]["protected"] = True
-    if len(sections) < 2:
-        return markdown
-    for section in sections:
-        section["total"] = _section_sort_total(section["header"] + "".join(section["lines"]))
-
-    ordered: list[dict] = []
-    pending: list[dict] = []
-    changed = False
-
-    def flush_pending() -> None:
-        nonlocal changed
-        ranked = sorted(pending, key=lambda item: (
-            item["total"] is None,
-            item["total"] if item["total"] is not None else 0.0,
-        ))
-        if any(before is not after for before, after in zip(pending, ranked)):
-            changed = True
-        ordered.extend(ranked)
-        pending.clear()
-
-    for section in sections:
-        if section["protected"]:
-            flush_pending()
-            ordered.append(section)
+        end = index
+        while end < len(lines) and _is_table_line(lines[end]):
+            end += 1
+        block = lines[index:end]
+        if any(_table_product_row_data(row) for row in block):
+            cleaned: list[str] = []
+            seen_headers: set[str] = set()
+            for row in block:
+                if _table_header_line(row) or _table_separator_line(row):
+                    normalized = row.strip()
+                    if normalized in seen_headers:
+                        continue
+                    seen_headers.add(normalized)
+                cleaned.append(row)
+            output.extend(sorted(cleaned, key=_table_sort_key))
         else:
-            pending.append(section)
-    flush_pending()
-    if not changed:
-        return markdown
-
-    def spacing_line(line: str) -> bool:
-        stripped = line.strip()
-        return not stripped or stripped.lower() == "&nbsp;" or bool(SECTION_BREAK_RE.match(stripped))
-
-    for section in sections:
-        body_lines = section["lines"]
-        cut = len(body_lines)
-        while cut > 0 and spacing_line(body_lines[cut - 1].rstrip("\r\n")):
-            cut -= 1
-        section["body"] = "".join(body_lines[:cut])
-        section["trailer"] = "".join(body_lines[cut:])
-    uses_break = any(
-        SECTION_BREAK_RE.match(line.strip())
-        for block in ("".join(preamble), *(section["trailer"] for section in sections))
-        for line in block.splitlines()
-    )
-    separator = "\n\n* * *\n\n" if uses_break else "\n\n"
-    trailing_end = ""
-    if sections:
-        trailing_end = "".join(
-            line for line in sections[-1]["trailer"].splitlines(keepends=True)
-            if line.strip() and not SECTION_BREAK_RE.match(line.strip())
-        )
-
-    output = "".join(preamble).rstrip("\n")
-    first_section = True
-    for section in ordered:
-        block = (section["header"] + section["body"]).rstrip("\n")
-        if not output:
-            output = block
-        else:
-            last_line = output.rsplit("\n", 1)[-1].strip()
-            if first_section or (last_line and SECTION_BREAK_RE.match(last_line)):
-                output += "\n\n" + block
-            else:
-                output += separator + block
-        first_section = False
-    if trailing_end:
-        if not output.endswith("\n"):
-            output += "\n"
-        if not trailing_end.startswith("\n") and not output.endswith("\n\n"):
-            output += "\n"
-        output += trailing_end
+            output.extend(block)
+        index = end
     return output
 
 
 def finalize_section_layout(markdown: str) -> str:
-    """Sort products and sections by price and add section totals."""
-    processed = ''.join(
+    """Sort products within each section by price and add section totals.
+
+    Section order is preserved exactly as supplied.
+    """
+    text = ''.join(
         section['text'] if section['protected']
         else add_section_totals(sort_section_products(section['text']))
         for section in _l01_reference_document_sections(markdown)
     )
-    return sort_sections_by_total(processed)
+    lines = text.splitlines()
+    cleaned = _strip_orphan_product_headers(lines)
+    if cleaned == lines:
+        return text
+    output = "\n".join(cleaned)
+    return output + ("\n" if text.endswith("\n") else "")
 
 
 @option_research.within_run
@@ -4120,27 +4103,32 @@ def _table_url(value: object) -> str:
 
 def _table_image_url(value: object) -> str:
     text = str(value or "").strip()
-    return _table_url(text) if re.match(r"https?://", text, re.IGNORECASE) else ""
+    if re.match(r"https?://", text, re.IGNORECASE):
+        return _table_url(text)
+    if re.fullmatch(r":/[A-Za-z0-9_-]+", text):
+        return text
+    return ""
 
 
 def _table_header_lines() -> list[str]:
     return ["| Name | Image | Price |", "| --- | --- | --- |"]
 
 
-def _table_image_cell(title: str, image: str, url: str) -> str:
-    link = _table_url(url)
+def _table_image_cell(title: str, image: str, url: str = "") -> str:
+    """Render the image cell without a link so rescans find one link per row."""
     alt = _table_link_text(title)[:160] or "Product image"
     image_url = _table_image_url(image)
     if image_url:
-        return f"[![{alt}]({image_url})]({link})"
-    return f"[No image]({link})"
+        return f"![{alt}]({image_url})"
+    return "No image"
 
 
 def _table_product_row(title: str, url: str, price_text: str, image: str = "") -> str:
+    """One product row; only the name cell hyperlinks to the product page."""
     link = _table_url(url)
     name = _table_link_text(title) or "Product"
     price = _table_text(price_text) or "\u2014"
-    return f"| [{name}]({link}) | {_table_image_cell(title, image, url)} | [{price}]({link}) |"
+    return f"| [{name}]({link}) | {_table_image_cell(title, image)} | {price} |"
 
 
 def _table_price_text(item_price, delivered_total, quantity=1) -> str:
@@ -4183,64 +4171,161 @@ def _lookup_image(images: dict[str, str] | None, url: str) -> str:
     return images.get(key) or images.get(url) or ""
 
 
+def _table_price_plain(text: str) -> str:
+    """Return plain price text from a table price cell or bullet suffix."""
+    value = str(text or "").strip()
+    if not value:
+        return "\u2014"
+    links, _ = scan_markdown_links(value)
+    if links and links[0][0] == 0:
+        value = links[0][2]
+    value = value.replace("\\$", "$").strip()
+    if not value or value in {"\u2014", "\u2013", "-"}:
+        return "\u2014"
+    return " ".join(value.split())
+
+
+def _table_price_total(text: str) -> float | None:
+    item_price, delivered_total, _ = _parse_table_price_cell(text)
+    if delivered_total is not None:
+        return delivered_total
+    return item_price
+
+
+def _bullet_product_record(line: str, images: dict[str, str] | None) -> dict:
+    title, url = _first_link(line)
+    links, _ = scan_markdown_links(line)
+    end = next((link_end for _, link_end, _, link_url in links if link_url == url), len(line))
+    suffix = re.sub(r"^\s*[\u2014\u2013-]\s*", "", line[end:]).strip().replace("\\$", "$")
+    if not suffix or suffix in {"\u2014", "\u2013", "-"} or ("$" not in suffix and "delivered" not in suffix.lower()):
+        price_text = "\u2014"
+    else:
+        price_text = suffix
+    return {"title": title, "url": url, "image": _lookup_image(images, url),
+            "price_text": price_text, "total": _table_price_total(price_text)}
+
+
+def _table_row_record(line: str, images: dict[str, str] | None) -> dict | None:
+    cells = _split_table_cells(line)
+    if not cells:
+        return None
+    title, url = _first_link(cells[0].replace("\\|", "|"))
+    if not url:
+        return None
+    image = _lookup_image(images, url)
+    if not image:
+        for cell in cells[1:]:
+            match = re.search(r"!\[[^\]]*\]\(\s*<?((?:https?://|:/)[^)\s>]+)", cell)
+            if match and _table_image_url(match.group(1)):
+                image = match.group(1)
+                break
+    price_text = _table_price_plain(cells[-1] if len(cells) >= 3 else "")
+    return {"title": title, "url": url, "image": image, "price_text": price_text,
+            "total": _table_price_total(price_text)}
+
+
 def render_wishlist_note_table(markdown: str, images: dict[str, str] | None = None) -> str:
     """Render a finished wishlist note as Name | Image | Price product tables.
 
-    Each cell links to the product page. `(&)` alternates are omitted here because
-    they live in the cumulative wishlist alternatives note. Non-product content
-    (section headings with totals, `need research` bullets, separators) is kept.
+    Only the product name is hyperlinked; image and price cells are plain so a
+    later scan finds exactly one product link per row. Products are sorted from
+    lowest to highest delivered total within each section, while section order
+    is preserved. Existing product tables are normalized instead of duplicated,
+    and `(&)` alternates are omitted because they live in the cumulative
+    wishlist alternatives note.
     """
-    markdown = sort_sections_by_total(str(markdown or ""))
-    lines = markdown.splitlines()
+    text_in = str(markdown or "")
+    lines = _strip_orphan_product_headers(text_in.splitlines())
     rows = [(index, LIST_ITEM_RE.match(line)) for index, line in enumerate(lines)]
     product_indents = [
         len(match.group(1)) for index, match in rows
         if match and _first_link(lines[index])[1]
         and not _is_alternate_line(lines[index]) and not _explicit_option_item(lines[index])
     ]
-    if not product_indents:
+    has_bullets = bool(product_indents)
+    if not has_bullets and not any(_table_product_row_data(line) for line in lines):
         return markdown
-    top_indent = min(product_indents)
+    top_indent = min(product_indents) if product_indents else 0
+
+    # Locate existing product-table blocks (headers may be split by blank lines).
+    table_skip: set[int] = set()
+    table_records: dict[int, dict] = {}
+    index = 0
+    while index < len(lines):
+        if not _is_table_line(lines[index]):
+            index += 1
+            continue
+        cursor, end = index, index
+        while cursor < len(lines):
+            if _is_table_line(lines[cursor]):
+                cursor += 1
+                end = cursor
+                continue
+            if not lines[cursor].strip():
+                look = cursor
+                while look < len(lines) and not lines[look].strip():
+                    look += 1
+                if look < len(lines) and _is_table_line(lines[look]):
+                    cursor = look
+                    continue
+            break
+        found = False
+        for position in range(index, end):
+            record = _table_row_record(lines[position], images) if _is_table_line(lines[position]) else None
+            if record is not None:
+                table_records[position] = record
+                found = True
+        if found:
+            for position in range(index, end):
+                if position not in table_records:
+                    table_skip.add(position)
+        index = end if end > index else index + 1
+
     output: list[str] = []
-    table: list[str] = []
+    pending: list[dict] = []
 
     def flush_table() -> None:
-        nonlocal table
-        if not table:
+        nonlocal pending
+        if not pending:
             return
         while output and not output[-1].strip():
             output.pop()
         if output:
             output.append("")
+        ordered = sorted(pending, key=lambda item: (
+            item["total"] is None,
+            item["total"] if item["total"] is not None else 0.0,
+        ))
         output.extend(_table_header_lines())
-        output.extend(table)
+        for record in ordered:
+            output.append(_table_product_row(record["title"], record["url"], record["price_text"], record["image"]))
         output.append("")
-        table = []
+        pending = []
 
     for index, line in enumerate(lines):
-        item = rows[index][1]
         if _is_alternate_line(line):
             continue
+        item = rows[index][1]
         is_product = bool(item and len(item.group(1)) == top_indent
                           and _first_link(line)[1] and not _explicit_option_item(line))
         if is_product:
-            title, url = _first_link(line)
-            match = LABELED_LINK_RE.search(line)
-            suffix = line[match.end():] if match else ""
-            suffix = re.sub(r"^\s*[\u2014\u2013-]\s*", "", suffix).strip()
-            suffix = suffix.replace("\\$", "$")
-            price_text = suffix if suffix and suffix not in {"\u2014", "-", "\u2013"} else "\u2014"
-            table.append(_table_product_row(title, url, price_text, _lookup_image(images, url)))
+            pending.append(_bullet_product_record(line, images))
+            continue
+        if index in table_skip:
+            continue
+        record = table_records.get(index)
+        if record is not None:
+            pending.append(record)
             continue
         if not line.strip():
-            if not table and output and output[-1].strip():
+            if not pending and output and output[-1].strip():
                 output.append("")
             continue
         flush_table()
         output.append(line)
     flush_table()
     text = "\n".join(output).strip()
-    return text + "\n" if text else markdown
+    return text + "\n" if text else text_in
 
 
 def _split_table_cells(line: str) -> list[str]:

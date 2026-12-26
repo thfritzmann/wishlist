@@ -106,16 +106,16 @@ class LocalBatchingReferenceTests(unittest.TestCase):
         total.assert_called_once()
         self.assertIn("$88.00 total", output)
 
-    def test_uneven_sections_sort_by_total_and_keep_one_heading_each(self):
+    def test_uneven_sections_keep_source_order_and_one_heading_each(self):
         source = source_list(2, headed=True).replace("Products", "A")
         source += source_list(4, headed=True, start=3).replace("Products", "B")
         source += source_list(1, headed=True, start=7).replace("Products", "C")
         with patch.object(wa, "_run_chat_research", side_effect=self.render_batch) as run:
             output = call_local(source)
         self.assertEqual([len(wa.extract_product_links(s)) for s in self.requested_markdown(run)], [2, 3, 1, 1])
-        # Totals: A $22, B $44, C $11; sections are ordered lowest to highest total.
-        self.assertLess(output.index("## C"), output.index("## A"))
+        # Section order stays as supplied; items within each section are sorted.
         self.assertLess(output.index("## A"), output.index("## B"))
+        self.assertLess(output.index("## B"), output.index("## C"))
         for title in "ABC":
             self.assertEqual(output.count(f"## {title}"), 1)
         self.assertEqual(len(wa.extract_product_links(output)), 7)

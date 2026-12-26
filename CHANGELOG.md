@@ -4,12 +4,21 @@ This is the active version-history document for Wishlist Researcher. It records
 each released version, the user-visible changes, and the research pipeline used
 by that version.
 
-- Current version: **2.7.1**
+- Current version: **2.7.2**
 - Current pipeline: [research_pipeline.md](research_pipeline.md)
 - Pipeline snapshots: [docs/pipelines](docs/pipelines)
 - Improvement recommendations: [RECOMMENDATIONS.md](RECOMMENDATIONS.md)
 
 ## Version history
+
+### v2.7.2 — 2026-12-26
+
+- Restore source section order: sections are no longer reordered by total price. Products within each section are sorted from the lowest delivered total to the highest (unpriced products last, ties keep source order). This applies to the research output, the published Joplin wishlist table, and tables imported from an earlier note.
+- Fix duplicate products appearing on re-runs. Published tables now hyperlink only the product name; the image and price cells are plain, so scanning a published note finds exactly one product link per row. Markdown link parsing now ignores image embeds and resolves linked images (`[![alt](img)](product)`) to the outer product link, direct image-file URLs are never treated as products, and each Markdown table row counts as one product. Previously the linked image cell added the image URL as a second product, producing `!(Title` rows in `wishlist v13`.
+- Existing product tables are normalized when published instead of duplicated: repeated `Name | Image | Price` header rows are collapsed to one, orphan header rows left from an earlier table layout are removed, rows are re-sorted by delivered total within each section, and image cells keep working (including Joplin `:/resource` images) without adding extra hyperlinks. Rendering is idempotent.
+- Regression suite expanded to 650 tests, including link/image scanning, one-product-per-row table extraction, legacy linked-image table normalization, section-order preservation, table-row sorting, and a 2,000-product round-trip/dedupe stress test.
+
+**Pipeline snapshot:** [docs/pipelines/v2.7.2.md](docs/pipelines/v2.7.2.md)
 
 ### v2.7.1 — 2026-12-26
 

@@ -122,11 +122,14 @@ class WishlistTableTests(unittest.TestCase):
         self.assertEqual(len(rows), 2)
         first, second = rows
         self.assertIn("[Cocolab Floss \\| Mint](" + ORIGINAL + ")", first)
-        self.assertIn("[![Cocolab Floss \\| Mint](https://img.example/floss.jpg)](" + ORIGINAL + ")", first)
-        self.assertIn("[$9.99 -> $17.03 delivered](" + ORIGINAL + ")", first)
-        self.assertEqual(first.count("](" + ORIGINAL + ")"), 3, "every product cell links to the product")
-        self.assertIn("[No image](https://www.pelican.com/us/en/product/cases/air/1535?sku=1)", second)
-        self.assertIn("[\u2014](https://www.pelican.com/us/en/product/cases/air/1535?sku=1)", second)
+        self.assertIn("| ![Cocolab Floss \\| Mint](https://img.example/floss.jpg) |", first)
+        self.assertIn("| $9.99 -> $17.03 delivered |", first)
+        self.assertEqual(len(wr.scan_markdown_links(first)[0]), 1, "only the product name is hyperlinked")
+        self.assertEqual(wr.scan_markdown_links(first)[0][0][3], ORIGINAL)
+        self.assertIn("| No image |", second)
+        self.assertIn("| \u2014 |", second)
+        self.assertEqual(len(wr.scan_markdown_links(second)[0]), 1, "only the product name is hyperlinked")
+        self.assertEqual(wr.scan_markdown_links(second)[0][0][3], "https://www.pelican.com/us/en/product/cases/air/1535?sku=1")
         self.assertNotIn("(&)", output)
         self.assertNotIn("walmart.com", output)
         self.assertIn("## need research", output)
@@ -193,12 +196,15 @@ class AlternativesMergeTests(unittest.TestCase):
         self.assertIn("## tools", body)
         self.assertIn("* * *", body)
         first_row = next(line for line in body.splitlines() if ALT_WALMART in line)
-        self.assertEqual(first_row.count("](" + ALT_WALMART + ")"), 3)
-        self.assertIn("[No image](" + ALT_WALMART + ")", first_row)
+        self.assertEqual(first_row.count("]("), 1)
+        self.assertIn("[Old Alt](" + ALT_WALMART + ")", first_row)
+        self.assertIn("| No image |", first_row)
+        self.assertNotIn("[No image](", first_row)
         new_row = next(line for line in body.splitlines() if "A-999" in line)
         self.assertIn("[New \\| Alt](https://www.target.com/p/-/A-999)", new_row)
-        self.assertIn("https://img.example/new.jpg", new_row)
-        self.assertIn("[$4.00 -> $10.00 delivered](https://www.target.com/p/-/A-999)", new_row)
+        self.assertIn("![New \\| Alt](https://img.example/new.jpg)", new_row)
+        self.assertIn("| $4.00 -> $10.00 delivered |", new_row)
+        self.assertNotIn("[$4.00 -> $10.00 delivered](", new_row)
         reparsed = app.parse_alternatives_markdown(body)
         self.assertEqual(len(reparsed), 3)
         self.assertEqual(reparsed[2]["title"], "New | Alt")
@@ -355,9 +361,8 @@ class JoplinAlternativesSyncTests(unittest.TestCase):
             app.publish_markdown_to_joplin("http://127.0.0.1:41184", "tok", "02 notes", "wishlist", output, {})
         body = captured["payload"]["body"]
         self.assertIn("| Name | Image | Price |", body)
-        self.assertIn("[![Cocolab Floss](https://img.example/floss.jpg)](" + ORIGINAL + ")", body)
-        self.assertIn("[$9.99 -> $17.03 delivered](" + ORIGINAL + ")", body)
-        self.assertEqual(body.count("](" + ORIGINAL + ")"), 3)
+        self.assertIn("| [Cocolab Floss](" + ORIGINAL + ") | ![Cocolab Floss](https://img.example/floss.jpg) | $9.99 -> $17.03 delivered |", body)
+        self.assertEqual(body.count("](" + ORIGINAL + ")"), 1)
         self.assertNotIn("(&)", body)
         self.assertNotIn("walmart.com", body)
 
@@ -375,6 +380,115 @@ class HistoryScopeEnforcementTests(unittest.TestCase):
                 })
             db.commit()
         self.assertEqual([row["key"] for row in price_tracking.list_tracked(path=path)], ["key-0"])
+
+
+class LinkAndTableParsingTests(unittest.TestCase):
+    def test_scan_markdown_links_skips_images_and_resolves_linked_images(self):
+        links, spans = wr.scan_markdown_links(
+            "![plain](https://img.example/a.jpg) [![alt](https://img.example/b.jpg)](https://shop.example/p/1)"
+        )
+        self.assertEqual([(label, url) for _, _, label, url in links],
+                         [("alt", "https://shop.example/p/1")])
+        self.assertEqual(len(spans), 2)
+        self.assertEqual(app._first_link("![plain](https://img.example/a.jpg)"), ("", ""))
+        self.assertEqual(app._first_link("[![alt](https://img.example/b.jpg)](https://shop.example/p/1)"),
+                         ("alt", "https://shop.example/p/1"))
+        self.assertEqual(app._first_link("[broken](https://img.example/a.jpg)"), ("", ""))
+        self.assertEqual(app.urls_in_text("[![alt](https://img.example/b.jpg)](https://shop.example/p/1)"),
+                         ["https://shop.example/p/1"])
+
+    def test_table_row_extracts_one_product_and_ignores_images(self):
+        markdown = (
+            "## bathroom\n\n"
+            "| Name | Image | Price |\n| --- | --- | --- |\n"
+            "| [Soap A](https://shop.example/a) | [![A](https://img.example/a.jpg)](https://shop.example/a) | [$2.00 -> $5.00 delivered](https://shop.example/a) |\n"
+            "| [Soap B](https://shop.example/b) | ![B](https://img.example/b.jpg) | $3.00 -> $6.00 delivered |\n"
+            "| [!(Image Row](https://img.example/c.jpg) | No image | \u2014 |\n"
+        )
+        entries = wr.extract_product_links(markdown)
+        self.assertEqual([(entry["name"], entry["url"]) for entry in entries],
+                         [("Soap A", "https://shop.example/a"), ("Soap B", "https://shop.example/b")])
+        rendered = app.render_wishlist_note_table(markdown)
+        self.assertEqual([entry["url"] for entry in wr.extract_product_links(rendered)],
+                         ["https://shop.example/a", "https://shop.example/b"])
+        self.assertEqual(wr.extract_product_links(rendered),
+                         wr.extract_product_links(app.render_wishlist_note_table(rendered)))
+
+    def test_existing_linked_image_tables_are_normalized_without_duplicates(self):
+        rows = []
+        for index in range(40):
+            url = f"https://shop.example/p/{index}"
+            total = 100.0 - index
+            rows.append(
+                f"| [Product {index}]({url}) | [![Product {index}](https://img.example/{index}.jpg)]({url}) | [$2.00 -> ${total:.2f} delivered]({url}) |"
+            )
+        markdown = (
+            "## section\n\n"
+            "| Name | Image | Price |\n| --- | --- | --- |\n\n"
+            "| Name | Image | Price |\n| --- | --- | --- |\n" + "\n".join(rows) + "\n"
+        )
+        output = app.render_wishlist_note_table(markdown)
+        self.assertEqual(output.count("| Name | Image | Price |"), 1)
+        data_rows = [line for line in output.splitlines() if line.startswith("| [")]
+        self.assertEqual(len(data_rows), 40)
+        self.assertTrue(all(len(wr.scan_markdown_links(row)[0]) == 1 for row in data_rows))
+        self.assertTrue(all("https://img.example/" in row for row in data_rows))
+        totals = [app._table_row_price_value(row) for row in data_rows]
+        self.assertEqual(totals, sorted(totals))
+        products = wr.extract_product_links(output)
+        self.assertEqual(len(products), 40)
+        self.assertEqual(len({entry["url"] for entry in products}), 40)
+        self.assertTrue(all(not entry["name"].startswith("!") for entry in products))
+        self.assertEqual(app.render_wishlist_note_table(output), output)
+
+    def test_stress_many_sections_products_round_trip_and_dedupe(self):
+        import random
+        rng = random.Random(7)
+        sections = [f"section {number}" for number in range(8)]
+        lines = []
+        for section_index, section in enumerate(sections):
+            lines.append(f"## {section}")
+            lines.append("")
+            for item_index in range(50):
+                index = section_index * 50 + item_index
+                price = round(rng.uniform(1, 2000), 2)
+                lines.append(
+                    f"- [Item {index} | Test](https://shop.example/p/{index}) \u2014 ${price:.2f} -> ${price * 1.105:.2f} delivered"
+                )
+            lines.append("")
+        source = "\n".join(lines)
+        rendered = app.render_wishlist_note_table(source)
+        positions = [rendered.index(f"## {section}") for section in sections]
+        self.assertEqual(positions, sorted(positions), "section order must be preserved")
+        rows = [line for line in rendered.splitlines() if line.startswith("| [")]
+        self.assertEqual(len(rows), 400)
+        self.assertTrue(all(len(wr.scan_markdown_links(row)[0]) == 1 for row in rows))
+        current = ""
+        blocks: dict[str, list[float | None]] = {}
+        for line in rendered.splitlines():
+            if line.startswith("## "):
+                current = line[3:].strip()
+                blocks[current] = []
+            elif line.startswith("| ["):
+                blocks[current].append(app._table_row_price_value(line))
+        for section in sections:
+            values = blocks[section]
+            self.assertEqual(values, sorted(values))
+        parsed = wr.extract_product_links(rendered)
+        self.assertEqual(len(parsed), 400)
+        self.assertEqual(len({entry["url"] for entry in parsed}), 400)
+        self.assertTrue(all(not entry["name"].startswith("!") for entry in parsed))
+        self.assertEqual(app.render_wishlist_note_table(rendered), rendered)
+        rescanned = wr.extract_product_links(rendered)
+        failures = 0
+        stable = 0
+        for attempt in range(25):
+            products = wr.extract_product_links(rendered)
+            if products == rescanned:
+                stable += 1
+            else:
+                failures += 1
+        self.assertEqual((stable, failures), (25, 0))
 
 
 if __name__ == "__main__":

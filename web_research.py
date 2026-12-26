@@ -50,6 +50,92 @@ PERSONAL_CARE_RE = re.compile(
 )
 LINK_RE = re.compile(r"\[([^\]]*)\]\((https?://[^)\s]+)\)", re.IGNORECASE)
 RAW_URL_RE = re.compile(r"(?<!\()https?://[^\s)>]+", re.IGNORECASE)
+IMAGE_EXTENSION_RE = re.compile(r"\.(?:jpe?g|png|gif|webp|avif|bmp|svg|ico)(?:$|[?#])", re.IGNORECASE)
+
+
+def looks_like_image_url(url: str) -> bool:
+    """True when a URL points at an image file rather than a product page."""
+    try:
+        path = urllib.parse.urlsplit(str(url or "")).path
+    except ValueError:
+        return False
+    return bool(IMAGE_EXTENSION_RE.search(path))
+
+
+def markdown_table_cells(line: str) -> list[str]:
+    """Split one Markdown table row, honoring escaped pipes inside cells."""
+    stripped = str(line or "").strip()
+    if stripped.startswith("|"):
+        stripped = stripped[1:]
+    if stripped.endswith("|") and not stripped.endswith("\\|"):
+        stripped = stripped[:-1]
+    return [cell.strip() for cell in re.split(r"(?<!\\)\|", stripped)]
+
+
+def scan_markdown_links(text: str) -> tuple[list[tuple[int, int, str, str]], list[tuple[int, int]]]:
+    """Find Markdown links while keeping image sources out of link results.
+
+    Returns ``(links, spans)`` where each link is ``(start, end, label, url)``
+    and ``spans`` covers every link or image construct in the text. A linked
+    image ``[![alt](img)](url)`` yields one link ``(alt, url)``; a plain image
+    ``![alt](img)`` yields no link. This prevents one table row from being
+    counted as multiple products and keeps image URLs from becoming products.
+    """
+    text = str(text or "")
+    links: list[tuple[int, int, str, str]] = []
+    spans: list[tuple[int, int]] = []
+    length = len(text)
+    index = 0
+    while index < length:
+        bracket = text.find("[", index)
+        if bracket < 0:
+            break
+        if bracket > 0 and text[bracket - 1] == "\\":
+            index = bracket + 1
+            continue
+        is_image = bracket > 0 and text[bracket - 1] == "!" and not (bracket > 1 and text[bracket - 2] == "\\")
+        depth = 0
+        cursor = bracket
+        close = -1
+        while cursor < length:
+            char = text[cursor]
+            if char == "\\":
+                cursor += 2
+                continue
+            if char == "[":
+                depth += 1
+            elif char == "]":
+                depth -= 1
+                if depth == 0:
+                    close = cursor
+                    break
+            cursor += 1
+        if close < 0:
+            break
+        if close + 1 >= length or text[close + 1] != "(":
+            index = bracket + 1
+            continue
+        dest_end = text.find(")", close + 2)
+        if dest_end < 0:
+            break
+        raw_dest = text[close + 2:dest_end].strip()
+        if raw_dest.startswith("<") and ">" in raw_dest:
+            destination = raw_dest[1:raw_dest.index(">")].strip()
+        else:
+            destination = raw_dest.split()[0] if raw_dest else ""
+        start = bracket - 1 if is_image else bracket
+        end = dest_end + 1
+        spans.append((start, end))
+        if not is_image and destination:
+            label = text[bracket + 1:close]
+            stripped_label = label.lstrip()
+            if stripped_label.startswith("!["):
+                inner = stripped_label[2:]
+                inner_close = inner.find("](")
+                label = inner[:inner_close] if inner_close >= 0 else inner
+            links.append((bracket, end, label.strip(), destination))
+        index = end
+    return links, spans
 LIST_ITEM_RE = re.compile(r"^( *)(?:[-*+]|\d+[.)])\s+(.+)$")
 HEADING_RE = re.compile(r"^ {0,3}(#{1,6})\s+(.+?)\s*#*\s*$")
 NEED_RESEARCH_RE = re.compile(r"\bneed\s+research\b", re.IGNORECASE)
@@ -863,6 +949,7 @@ def extract_product_links(markdown: str) -> list[dict[str, str]]:
         re.IGNORECASE,
     )
     raw_pattern = re.compile(r"https?://[^\s)>]+", re.IGNORECASE)
+    image_syntax = re.compile(r"!\[[^\]]*\]\([^)]*\)")
     reference_pattern = re.compile(r"\b(?:alternate|retailer|ewg|source|reference|listing|catalog)\b", re.IGNORECASE)
     rows = [LIST_ITEM_RE.match(line) for line in lines]
     indents = [len(row.group(1)) for row in rows if row]
@@ -894,7 +981,12 @@ def extract_product_links(markdown: str) -> list[dict[str, str]]:
             body = line
 
         cells = [body]
-        if "," in body and not link_pattern.search(body):
+        stripped_body = body.strip()
+        if stripped_body.startswith("|") and stripped_body.count("|") >= 2:
+            # One product table row is one product: the name cell carries the
+            # product link, while image and price cells must never add entries.
+            cells = markdown_table_cells(stripped_body)
+        elif "," in body and not link_pattern.search(body):
             try:
                 parsed = next(csv.reader([body], skipinitialspace=True))
                 if len(parsed) > 1 and any(raw_pattern.search(cell) for cell in parsed):
@@ -903,20 +995,24 @@ def extract_product_links(markdown: str) -> list[dict[str, str]]:
                 pass
         candidates: list[tuple[str, str]] = []
         for cell in cells:
-            links = list(link_pattern.finditer(cell))
-            located = [(match.start(), match.group(1).strip(), match.group(2) or match.group(3)) for match in links]
+            links, spans = scan_markdown_links(cell)
+            located = [(start, label.strip(), url) for start, _, label, url in links
+                       if re.match(r"https?://", url, re.IGNORECASE)]
             located.extend(
                 (match.start(), "", match.group(0))
                 for match in raw_pattern.finditer(cell)
-                if not any(link.start() <= match.start() < link.end() for link in links)
+                if not any(start <= match.start() < end for start, end in spans)
             )
             for _, label, raw_url in sorted(located):
                 url = raw_url.rstrip(".,;:)]}\"'")
+                if looks_like_image_url(url):
+                    continue
                 if candidates and reference_pattern.search(label):
                     continue
                 if url not in [existing_url for _, existing_url in candidates]:
                     candidates.append((label, url))
-        fallback = link_pattern.sub(lambda match: match.group(1), body)
+        fallback = image_syntax.sub("", body)
+        fallback = link_pattern.sub(lambda match: match.group(1), fallback)
         fallback = raw_pattern.sub("", fallback).strip(" -*+,:;()\t\"'")
         for label, url in candidates:
             entries.append({"name": label or fallback, "url": url, "section": section})

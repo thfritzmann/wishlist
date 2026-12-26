@@ -51,12 +51,12 @@
 - If no alternates are found, output nothing beneath the product.
 - Keep output minimal: no parenthetical tax/shipping/stock notes, no `Same product elsewhere`, `Similar product`, `Shortfall`, or search-status lines. Preserve user notes.
 - Multiply the full listed pack price by the requested quantity of packs. Do not divide a multipack price into an invented per-unit price.
-- Sort source blocks within each section by their cheapest delivered choice and add each section's cheapest delivered choices to its total in the heading: `## Section — $X total`. Unpriced references contribute no invented amount. Order sections from the lowest section total to the highest; sections with no verified total keep their relative order after priced sections, and sections marked "need research" stay in place.
+- Keep section order exactly as supplied. Sort source blocks within each section from the lowest delivered total to the highest (unpriced references last) and add each section's cheapest delivered choices to its total in the heading: `## Section — $X total`. Unpriced references contribute no invented amount.
 - Retain unavailable or unknown original prices as references only; they cannot become purchasable choices without verification.
 - Return the complete updated Markdown without a preface or code fence. Never invent product URLs, prices, fees, stock or certificates.
 
 ## Publishing layout and History scope
 
-- The Markdown above stays the working format. When publishing to Joplin, the wishlist note and the cumulative `wishlist alternatives` note use the same layout: one Markdown table per section with one product per row and `Name | Image | Price` columns, where every cell in a row (name, image, price) links to the product page. A product without an image shows a linked `No image` cell; an unpriced product shows a linked `—` cell.
+- The Markdown above stays the working format. When publishing to Joplin, the wishlist note and the cumulative `wishlist alternatives` note use the same layout: one Markdown table per section with one product per row and `Name | Image | Price` columns. Only the product name is hyperlinked to the product page; the image and price cells stay plain so re-scanning a published note finds exactly one product link per row and never duplicates products. A product without an image shows `No image`; an unpriced product shows `—`.
 - The wishlist note contains only wishlist products; `(&)` alternates are omitted from it. Alternates are appended cumulatively to the `wishlist alternatives` note, keeping previous entries and never adding duplicates (deduped by canonical URL and retailer product identity).
 - History tracks wishlist products only. Alternate products and new-source better-price offers are never added to History as separate tracked rows; they go to the `wishlist alternatives` note, while the original History row shows the best price found.
