@@ -51,7 +51,7 @@
 - If no alternates are found, output nothing beneath the product.
 - Keep output minimal: no parenthetical tax/shipping/stock notes, no `Same product elsewhere`, `Similar product`, `Shortfall`, or search-status lines. Preserve user notes.
 - Multiply the full listed pack price by the requested quantity of packs. Do not divide a multipack price into an invented per-unit price.
-- Keep section order. Sort source blocks by their cheapest delivered choice and add each section's cheapest delivered choices to its total in the heading: `## Section — $X total`. Unpriced references contribute no invented amount.
+- Sort source blocks within each section by their cheapest delivered choice and add each section's cheapest delivered choices to its total in the heading: `## Section — $X total`. Unpriced references contribute no invented amount. Order sections from the lowest section total to the highest; sections with no verified total keep their relative order after priced sections, and sections marked "need research" stay in place.
 - Retain unavailable or unknown original prices as references only; they cannot become purchasable choices without verification.
 - Return the complete updated Markdown without a preface or code fence. Never invent product URLs, prices, fees, stock or certificates.
 

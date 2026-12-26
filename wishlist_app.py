@@ -48,7 +48,7 @@ from web_research import (
 
 
 APP_NAME = "Wishlist Researcher"
-APP_VERSION = "2.7.0"
+APP_VERSION = "2.7.1"
 ACCENT = "#176cba"
 LIGHT_THEME = {
     "canvas": "#f0f4f8",
@@ -232,6 +232,9 @@ def _is_alternate_line(line: str) -> bool:
 
 
 SECTION_BREAK_RE = re.compile(r"^ {0,3}(?:(?:\*\s*){3,}|(?:-\s*){3,}|(?:_\s*){3,})$")
+SECTION_TOTAL_RE = re.compile(
+    r"\s+[\u2014\u2013-]\s+\\?\$\s*([\d,]+(?:\.\d{1,2})?)\s+total\b", re.IGNORECASE
+)
 
 
 def _is_standalone_marker(line: str) -> bool:
@@ -1799,6 +1802,152 @@ def sort_section_products(markdown: str) -> str:
     return text + ("\n\n" if sections and sections[-1]["trailing"] else "\n")
 
 
+def _section_sort_total(text: str) -> float | None:
+    """Return a section's delivered total from its heading or product rows."""
+    lines = str(text or "").splitlines()
+    if not lines:
+        return None
+    for candidate in (lines[0], (add_section_totals(text).splitlines() or [""])[0]):
+        heading = HEADING_RE.match(candidate)
+        if not heading:
+            continue
+        match = SECTION_TOTAL_RE.search(heading.group(2))
+        if match:
+            value = _money_value(match.group(1))
+            if value is not None and value > 0:
+                return value
+    return None
+
+
+def _section_heading_depth(lines: list[str]) -> int | None:
+    """Pick the heading level that defines document sections."""
+    counts: dict[int, int] = {}
+    for line in lines:
+        heading = HEADING_RE.match(line)
+        if heading:
+            depth = len(heading.group(1))
+            counts[depth] = counts.get(depth, 0) + 1
+    for depth in sorted(counts):
+        if counts[depth] >= 2:
+            return depth
+    return None
+
+
+def sort_sections_by_total(markdown: str) -> str:
+    """Order sections from lowest to highest delivered total.
+
+    Sections without a verified total keep their relative order after priced
+    sections. Sections marked `need research` (and anything nested under them)
+    stay in place and are never moved.
+    """
+    text = str(markdown or "")
+    lines = text.splitlines(keepends=True)
+    depth = _section_heading_depth([line.rstrip("\r\n") for line in lines])
+    if depth is None:
+        return markdown
+    preamble: list[str] = []
+    sections: list[dict] = []
+    for line in lines:
+        heading = HEADING_RE.match(line.rstrip("\r\n"))
+        if heading and len(heading.group(1)) == depth:
+            sections.append({
+                "header": line,
+                "lines": [],
+                "protected": bool(NEED_RESEARCH_RE.search(heading.group(2))),
+            })
+            continue
+        if not sections:
+            preamble.append(line)
+            continue
+        sections[-1]["lines"].append(line)
+        if heading and NEED_RESEARCH_RE.search(heading.group(2)):
+            sections[-1]["protected"] = True
+    if len(sections) < 2:
+        return markdown
+    for section in sections:
+        section["total"] = _section_sort_total(section["header"] + "".join(section["lines"]))
+
+    ordered: list[dict] = []
+    pending: list[dict] = []
+    changed = False
+
+    def flush_pending() -> None:
+        nonlocal changed
+        ranked = sorted(pending, key=lambda item: (
+            item["total"] is None,
+            item["total"] if item["total"] is not None else 0.0,
+        ))
+        if any(before is not after for before, after in zip(pending, ranked)):
+            changed = True
+        ordered.extend(ranked)
+        pending.clear()
+
+    for section in sections:
+        if section["protected"]:
+            flush_pending()
+            ordered.append(section)
+        else:
+            pending.append(section)
+    flush_pending()
+    if not changed:
+        return markdown
+
+    def spacing_line(line: str) -> bool:
+        stripped = line.strip()
+        return not stripped or stripped.lower() == "&nbsp;" or bool(SECTION_BREAK_RE.match(stripped))
+
+    for section in sections:
+        body_lines = section["lines"]
+        cut = len(body_lines)
+        while cut > 0 and spacing_line(body_lines[cut - 1].rstrip("\r\n")):
+            cut -= 1
+        section["body"] = "".join(body_lines[:cut])
+        section["trailer"] = "".join(body_lines[cut:])
+    uses_break = any(
+        SECTION_BREAK_RE.match(line.strip())
+        for block in ("".join(preamble), *(section["trailer"] for section in sections))
+        for line in block.splitlines()
+    )
+    separator = "\n\n* * *\n\n" if uses_break else "\n\n"
+    trailing_end = ""
+    if sections:
+        trailing_end = "".join(
+            line for line in sections[-1]["trailer"].splitlines(keepends=True)
+            if line.strip() and not SECTION_BREAK_RE.match(line.strip())
+        )
+
+    output = "".join(preamble).rstrip("\n")
+    first_section = True
+    for section in ordered:
+        block = (section["header"] + section["body"]).rstrip("\n")
+        if not output:
+            output = block
+        else:
+            last_line = output.rsplit("\n", 1)[-1].strip()
+            if first_section or (last_line and SECTION_BREAK_RE.match(last_line)):
+                output += "\n\n" + block
+            else:
+                output += separator + block
+        first_section = False
+    if trailing_end:
+        if not output.endswith("\n"):
+            output += "\n"
+        if not trailing_end.startswith("\n") and not output.endswith("\n\n"):
+            output += "\n"
+        output += trailing_end
+    return output
+
+
+def finalize_section_layout(markdown: str) -> str:
+    """Sort products and sections by price and add section totals."""
+    processed = ''.join(
+        section['text'] if section['protected']
+        else add_section_totals(sort_section_products(section['text']))
+        for section in _l01_reference_document_sections(markdown)
+    )
+    return sort_sections_by_total(processed)
+
+
 @option_research.within_run
 def auto_fill_cheaper_options(markdown: str, evidence: list[dict], tax_rate: float, zipcode: str,
                               progress=None, *, evidence_cache: dict | None = None) -> str:
@@ -2495,8 +2644,7 @@ def finalize_research_output(raw_output: str, original: str, evidence: list[dict
     repaired = restore_source_context(repaired, original, evidence, tax_rate)
     repaired = render_similar_product_results(repaired, evidence, zipcode, tax_rate, progress=progress, source=original)
     if finalize:
-        repaired = ''.join(section['text'] if section['protected'] else add_section_totals(sort_section_products(section['text']))
-                           for section in _l01_reference_document_sections(repaired))
+        repaired = finalize_section_layout(repaired)
     return _remember_research_output(repaired, evidence, zipcode, tax_rate)
 
 
@@ -3826,8 +3974,7 @@ def run_local_research(
     # the shared run cache prevents repeating discovery for successful batches.
     merged_evidence = list(state.originals.values()) if state is not None else []
     output = render_similar_product_results("".join(result), merged_evidence, zipcode, tax_float, progress=progress, source=markdown)
-    output = ''.join(section['text'] if section['protected'] else add_section_totals(sort_section_products(section['text']))
-                     for section in _l01_reference_document_sections(output))
+    output = finalize_section_layout(output)
     if unresolved:
         output = f"> Local research incomplete: {len(unresolved)} product(s) explicitly UNRESOLVED below. Completed products were retained.\n\n" + output
     return _remember_research_output(output, merged_evidence, zipcode, tax_float)
@@ -4043,7 +4190,8 @@ def render_wishlist_note_table(markdown: str, images: dict[str, str] | None = No
     they live in the cumulative wishlist alternatives note. Non-product content
     (section headings with totals, `need research` bullets, separators) is kept.
     """
-    lines = str(markdown or "").splitlines()
+    markdown = sort_sections_by_total(str(markdown or ""))
+    lines = markdown.splitlines()
     rows = [(index, LIST_ITEM_RE.match(line)) for index, line in enumerate(lines)]
     product_indents = [
         len(match.group(1)) for index, match in rows

@@ -4,12 +4,20 @@ This is the active version-history document for Wishlist Researcher. It records
 each released version, the user-visible changes, and the research pipeline used
 by that version.
 
-- Current version: **2.7.0**
+- Current version: **2.7.1**
 - Current pipeline: [research_pipeline.md](research_pipeline.md)
 - Pipeline snapshots: [docs/pipelines](docs/pipelines)
 - Improvement recommendations: [RECOMMENDATIONS.md](RECOMMENDATIONS.md)
 
 ## Version history
+
+### v2.7.1 — 2026-12-26
+
+- Sort wishlist sections from lowest to highest total price. Sections now appear in ascending order of their `— $X total` heading (computed from the section's verified delivered product totals when no heading total exists). Sections without a verified total keep their relative order after priced sections, equal totals keep their source order, and `need research` sections (and anything nested under them) stay in place and are never moved. Separators and trailing spacers move with their sections, so no dangling `* * *` markers are left behind.
+- The same section ordering applies to the published Joplin wishlist table layout, so a table published from an older, unsorted note is also ordered lowest to highest.
+- Regression suite expanded to 646 tests, including section ordering by heading total and product totals, ties, unpriced sections, `need research` protection, no-op behavior, and table sorting.
+
+**Pipeline snapshot:** [docs/pipelines/v2.7.1.md](docs/pipelines/v2.7.1.md)
 
 ### v2.7.0 — 2026-12-26
 

@@ -21,7 +21,7 @@ Wishlist Researcher is a desktop app for Windows and Linux with an optional [iPh
 - Publishes each completed wishlist to Joplin automatically when Joplin is configured, then sends a Telegram completion alert that includes the Joplin note result. Both the wishlist note and the cumulative wishlist alternatives note use the same linked product-table layout.
 - Shows real research and History progress, including unavailable attempts, without inventing progress percentages during model waits.
 - Keeps the existing item-price, tax, shipping, delivered-total and section-total format. Each source product can have up to ten similar offers; pack prices are compared as quoted, without inventing per-unit prices.
-- Sorts products within each section from the cheapest verified delivered total to the most expensive.
+- Sorts products within each section from the cheapest verified delivered total to the most expensive, and orders sections from the lowest section total to the highest (unpriced sections last, `need research` sections kept in place). The same ordering applies to the published Joplin wishlist table.
 - Collects and validates similar offers in the app even when a local model does not call research tools. If fewer than ten offers can be verified, the output explains the shortfall.
 - Publishes the current Markdown to Joplin Desktop with versioned note titles and no tags.
 - Supports local OpenAI-compatible models, including LM Studio, with model discovery and local tool calling.

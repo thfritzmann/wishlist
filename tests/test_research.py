@@ -197,6 +197,65 @@ class OutputCleanupTests(unittest.TestCase):
         self.assertLess(output.index("[cheap]"), output.index("[middle]"))
         self.assertLess(output.index("[middle]"), output.index("[expensive]"))
 
+    def test_sorts_sections_lowest_to_highest_total_and_keeps_need_research_in_place(self):
+        markdown = (
+            "* * *\n\n"
+            "## need research\n\n- future project idea\n\n"
+            "* * *\n\n"
+            "## server — $751.39 total\n\n"
+            "- [drive](https://a.example/1) — $679.99 -> $751.39 delivered\n\n"
+            "* * *\n\n"
+            "## tools — $162.76 total\n\n"
+            "- [ball](https://b.example/2) — $10.98 -> $162.76 delivered\n\n"
+            "* * *\n\n"
+            "## bath salts — $389.66 total\n\n"
+            "- [salt](https://c.example/3) — $3.59 -> $389.66 delivered\n"
+        )
+        output = wa.sort_sections_by_total(markdown)
+        self.assertTrue(output.startswith("* * *\n\n## need research"))
+        self.assertLess(output.index("## need research"), output.index("## tools"))
+        self.assertLess(output.index("## tools"), output.index("## bath salts"))
+        self.assertLess(output.index("## bath salts"), output.index("## server"))
+        self.assertIn("- future project idea", output)
+        self.assertTrue(output.endswith("delivered\n") or output.endswith("delivered"))
+
+    def test_section_sort_uses_product_totals_when_heading_has_no_total(self):
+        markdown = (
+            "## expensive\n\n- [a](https://a.example/1) — $1.00 -> $40.00 delivered\n\n"
+            "## cheap\n\n- [b](https://b.example/2) — $1.00 -> $5.00 delivered\n"
+        )
+        output = wa.sort_sections_by_total(markdown)
+        self.assertLess(output.index("## cheap"), output.index("## expensive"))
+
+    def test_unpriced_sections_go_last_and_ties_keep_source_order(self):
+        markdown = (
+            "## unpriced\n\n- [u](https://u.example/1) —\n\n"
+            "## tied one — $10.00 total\n\n- [a](https://a.example/1) — $1.00 -> $10.00 delivered\n\n"
+            "## tied two — $10.00 total\n\n- [b](https://b.example/2) — $1.00 -> $10.00 delivered\n\n"
+            "## cheap — $2.00 total\n\n- [c](https://c.example/3) — $1.00 -> $2.00 delivered\n"
+        )
+        output = wa.sort_sections_by_total(markdown)
+        self.assertLess(output.index("## cheap"), output.index("## tied one"))
+        self.assertLess(output.index("## tied one"), output.index("## tied two"))
+        self.assertLess(output.index("## tied two"), output.index("## unpriced"))
+
+    def test_section_sort_is_a_noop_for_single_or_unordered_sections(self):
+        self.assertEqual(wa.sort_sections_by_total("## only\n\n- [a](https://a.example/1)"),
+                         "## only\n\n- [a](https://a.example/1)")
+        markdown = "## first — $1.00 total\n\n- [a](https://a.example/1) — $1.00 -> $1.00 delivered\n\n## second — $2.00 total\n\n- [b](https://b.example/2) — $1.00 -> $2.00 delivered\n"
+        self.assertEqual(wa.sort_sections_by_total(markdown), markdown)
+
+    def test_wishlist_note_table_sorts_sections_by_total(self):
+        markdown = (
+            "## expensive — $20.00 total\n\n"
+            "- [A](https://a.example/1) — $2.00 -> $20.00 delivered\n\n"
+            "## cheap — $5.00 total\n\n"
+            "- [B](https://b.example/2) — $1.00 -> $5.00 delivered\n"
+        )
+        output = wa.render_wishlist_note_table(markdown)
+        self.assertLess(output.index("## cheap"), output.index("## expensive"))
+        self.assertLess(output.index("[B]"), output.index("[A]"))
+
     def test_restore_missing_section_heading(self):
         original = "## bathroom\n\n- [floss](https://www.target.com/p/-/A-94643937)\n"
         output = "- [floss](https://www.target.com/p/-/A-94643937) — $1.00 -> $2.00 delivered\n"
